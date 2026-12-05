@@ -1,0 +1,9 @@
+/target
+/dist/**
+!/dist/.gitkeep
+/android/.gradle
+/android/local.properties
+*.keystore
+*.jks
+.env
+.DS_Store

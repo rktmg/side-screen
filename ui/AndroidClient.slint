@@ -1,0 +1,124 @@
+// SideScreen Android client UI.
+// The decoded Mac screen is shown as an Image; a TouchArea on top of it turns
+// touches into pointer events (phase: 0 = down, 1 = move, 2 = up, 3 = cancel)
+// with coordinates normalised to 0..1 over the video rectangle.
+
+import { Button, LineEdit } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "SideScreen";
+    background: #0f172a;
+
+    in-out property <string> connection_status: "Not connected";
+    in-out property <string> detail_status: "Connect to the Mac with a USB data cable.";
+    in-out property <string> pairing_code: "";
+    in-out property <bool>   is_streaming: false;
+    in-out property <bool>   is_busy: false;
+    in property <image>      video_frame;
+    in property <float>      video_aspect: 16 / 9;
+
+    callback connect_requested();
+    callback disconnect_requested();
+    callback pointer(int, float, float);
+    callback scroll(float, float);
+    callback key(string, bool);
+
+    // Letter-boxed video rectangle.
+    property <float>  window_aspect: root.width / max(1px, root.height);
+    property <length> video_w: root.window_aspect > root.video_aspect ? root.height * root.video_aspect : root.width;
+    property <length> video_h: root.video_w / root.video_aspect;
+
+    if root.is_streaming : Rectangle {
+        background: #000000;
+
+        keys := FocusScope {
+            key-pressed(event) => { root.key(event.text, true); accept }
+            key-released(event) => { root.key(event.text, false); accept }
+
+            Image {
+                x: (parent.width - root.video_w) / 2;
+                y: (parent.height - root.video_h) / 2;
+                width: root.video_w;
+                height: root.video_h;
+                source: root.video_frame;
+                image-fit: fill;
+
+                TouchArea {
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) {
+                            keys.focus();
+                            root.pointer(0, self.mouse-x / self.width, self.mouse-y / self.height);
+                        } else if (e.kind == PointerEventKind.up) {
+                            root.pointer(2, self.mouse-x / self.width, self.mouse-y / self.height);
+                        } else if (e.kind == PointerEventKind.cancel) {
+                            root.pointer(3, self.mouse-x / self.width, self.mouse-y / self.height);
+                        }
+                    }
+                    moved => {
+                        root.pointer(1, self.mouse-x / self.width, self.mouse-y / self.height);
+                    }
+                    scroll-event(e) => {
+                        root.scroll(e.delta-x / 1px, e.delta-y / 1px);
+                        accept
+                    }
+                }
+            }
+        }
+
+        // Small disconnect button in the top-right corner.
+        Rectangle {
+            x: parent.width - self.width - 12px;
+            y: 12px;
+            width: 44px;
+            height: 44px;
+            border-radius: 22px;
+            background: disconnect-ta.pressed ? #ef4444cc : #00000080;
+            Text { text: "✕"; color: #ffffff; font-size: 20px; horizontal-alignment: center; vertical-alignment: center; }
+            disconnect-ta := TouchArea { clicked => { root.disconnect_requested(); } }
+        }
+    }
+
+    if !root.is_streaming : VerticalLayout {
+        padding: 28px;
+        spacing: 14px;
+        alignment: center;
+
+        Text { text: "SideScreen"; color: #f1f5f9; font-size: 30px; font-weight: 700; horizontal-alignment: center; }
+        Text { text: "Mac display over USB · encrypted"; color: #64748b; font-size: 13px; horizontal-alignment: center; }
+
+        Rectangle { height: 8px; }
+
+        Text { text: root.connection_status; color: #f1f5f9; font-size: 18px; font-weight: 600; horizontal-alignment: center; }
+        Text { text: root.detail_status; color: #94a3b8; font-size: 13px; wrap: word-wrap; horizontal-alignment: center; }
+
+        Rectangle { height: 8px; }
+
+        Text { text: "Pairing code shown on the Mac"; color: #475569; font-size: 12px; horizontal-alignment: center; }
+        HorizontalLayout {
+            alignment: center;
+            LineEdit {
+                width: 260px;
+                placeholder-text: "6 digits";
+                input-type: number;
+                font-size: 26px;
+                horizontal-alignment: center;
+                enabled: !root.is_busy;
+                text <=> root.pairing_code;
+                accepted => { root.connect_requested(); }
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            Button {
+                text: root.is_busy ? "Connecting…" : "Connect";
+                enabled: !root.is_busy;
+                clicked => { root.connect_requested(); }
+            }
+        }
+
+        Text {
+            text: "Requires: USB data cable · USB debugging enabled · SideScreen running on the Mac";
+            color: #334155; font-size: 11px; wrap: word-wrap; horizontal-alignment: center;
+        }
+    }
+}

@@ -1,0 +1,7 @@
+[toolchain]
+# Requires Rust 1.75+ for stable async fn in traits and edition 2021 features.
+# If you need Rust 1.85 for edition 2024, update channel to "1.85".
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
+targets = ["aarch64-linux-android"]

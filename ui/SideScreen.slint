@@ -1,0 +1,89 @@
+import { Button, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "SideScreen";
+    min-width: 560px;
+    min-height: 780px;
+    background: #0f172a;
+
+    in-out property <string>  connection_status:  "Not connected";
+    in-out property <string>  pairing_code:       "";
+    in-out property <string>  detail_status:      "Connect Android via USB cable.";
+    in-out property <string>  display_status:     "No displays enumerated.";
+    in-out property <string>  stream_stats:       "";
+    in-out property <bool>    is_streaming:       false;
+
+    callback refresh_requested();
+    callback connect_requested();
+    callback create_virtual_display_requested();
+    callback remove_virtual_display_requested();
+    callback enumerate_displays_requested();
+    callback set_mirror_requested();
+    callback set_extend_requested();
+
+    VerticalBox {
+        padding: 20px;
+        spacing: 10px;
+
+        HorizontalBox {
+            VerticalBox {
+                alignment: start;
+                Text { text: "SideScreen"; color: #f1f5f9; font-size: 26px; font-weight: 700; }
+                Text { text: "USB display link  ·  Mac → Android  ·  Encrypted"; color: #64748b; font-size: 11px; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.is_streaming ? "● LIVE" : "○ idle";
+                color: root.is_streaming ? #22c55e : #64748b;
+                font-size: 13px; font-weight: 700; vertical-alignment: center;
+            }
+        }
+
+        Rectangle { height: 1px; background: #1e293b; }
+
+        Text { text: "CONNECTION"; color: #475569; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
+        Text { text: root.connection_status; color: #f1f5f9; font-size: 17px; font-weight: 600; }
+        Text { text: root.detail_status; color: #94a3b8; font-size: 12px; wrap: word-wrap; }
+        HorizontalBox {
+            spacing: 8px;
+            Button { text: "Refresh USB";  clicked => { root.refresh_requested(); }  }
+            Button { text: "Connect";      clicked => { root.connect_requested(); }   }
+        }
+
+        Rectangle { height: 1px; background: #1e293b; }
+
+        Text { text: "PAIRING CODE"; color: #475569; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
+        Text {
+            text: root.pairing_code != "" ? root.pairing_code : "——————";
+            color: #60a5fa; font-size: 36px; font-weight: 800; letter-spacing: 8px;
+        }
+        Text { text: "Enter this code in the SideScreen app on the phone. It is never sent over the cable (SPAKE2)."; color: #475569; font-size: 10px; wrap: word-wrap; }
+
+        Rectangle { height: 1px; background: #1e293b; }
+
+        Text { text: "DISPLAYS"; color: #475569; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
+        Text { text: root.display_status; color: #cbd5e1; font-size: 12px; wrap: word-wrap; }
+        HorizontalBox {
+            spacing: 8px;
+            Button { text: "Enumerate";      clicked => { root.enumerate_displays_requested(); }       }
+            Button { text: "Create Virtual"; clicked => { root.create_virtual_display_requested(); }   }
+            Button { text: "Remove Virtual"; clicked => { root.remove_virtual_display_requested(); }   }
+        }
+        HorizontalBox {
+            spacing: 8px;
+            Button { text: "Extended Mode";  clicked => { root.set_extend_requested(); } }
+            Button { text: "Mirror Mode";    clicked => { root.set_mirror_requested(); } }
+        }
+
+        Rectangle { height: 1px; background: #1e293b; }
+
+        if root.stream_stats != "": Text {
+            text: root.stream_stats;
+            color: #94a3b8; font-size: 11px; wrap: word-wrap;
+        }
+
+        HorizontalBox {
+            Text { text: "USB only · No Wi-Fi · No LAN · SPAKE2 pairing · ChaCha20-Poly1305"; color: #334155; font-size: 10px; }
+        }
+    }
+}

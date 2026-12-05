@@ -1,0 +1,17 @@
+[package]
+name    = "sidescreen-integration-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "sidescreen_integration_tests"
+path = "src/lib.rs"
+
+[dev-dependencies]
+sidescreen-protocol    = { path = "../sidescreen-protocol" }
+sidescreen-security    = { path = "../sidescreen-security" }
+sidescreen-input       = { path = "../sidescreen-input" }
+sidescreen-video       = { path = "../sidescreen-video" }
+sidescreen-diagnostics = { path = "../sidescreen-diagnostics" }
+sidescreen-storage     = { path = "../sidescreen-storage" }
