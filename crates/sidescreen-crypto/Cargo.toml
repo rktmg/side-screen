@@ -1,0 +1,8 @@
+[package]
+name = "sidescreen-crypto"
+version = "0.4.0"
+edition = "2021"
+description = "Zero-dependency primitives: SHA-256, HMAC, HKDF, ChaCha20, Poly1305, ChaCha20-Poly1305, X25519"
+license = "MIT"
+
+[dependencies]

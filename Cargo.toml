@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sidescreen-crypto",
     "crates/sidescreen-protocol",
     "crates/sidescreen-usb",
     "crates/sidescreen-core",
