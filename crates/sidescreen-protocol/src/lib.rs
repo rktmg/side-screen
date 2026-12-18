@@ -1,20 +1,23 @@
 //! Versioned length-prefixed protocol.
 //!
 //! Wire frame: [4 magic][2 version][1 kind][4 payload_len][N payload]
-//! Control frames use JSON payload. Video frames use binary (VideoFrameHeader + NAL).
+//! Control frames use a JSON payload (see `sidescreen-json`). Video frames
+//! use a binary header followed by chunk metadata and NAL data.
 //!
 //! # Session security integration
-//! After pairing (HelloAck.accepted = true), both parties call
-//! `sidescreen_security::derive_session_keys(pairing_code, client_nonce, host_nonce)`.
-//! Subsequent frames can be encrypted with `SessionCipher::encrypt/decrypt`.
-//! The protocol framing itself carries the plaintext/ciphertext payload;
-//! encryption is applied at the session layer above this module.
+//! After pairing (HelloAck.accepted = true), both parties derive session keys
+//! with `sidescreen_security`. The framing here carries plaintext or sealed
+//! payloads; encryption is applied at the session layer above this module.
+//!
+//! # JSON encoding
+//! Byte fields (nonces, SPAKE2 messages) are lowercase hex strings. Enum
+//! values are lowercase snake_case strings. Unknown object keys are ignored.
 
 #![allow(clippy::match_like_matches_macro)]
 
-use serde::{Deserialize, Serialize};
+use sidescreen_json::Value;
+use std::fmt;
 use std::io::{Read, Write};
-use thiserror::Error;
 
 /// v3: SPAKE2 pairing (code never on the wire), key confirmation,
 /// dedicated CodecConfig message.
@@ -55,7 +58,7 @@ pub enum MessageKind {
 
 impl TryFrom<u8> for MessageKind {
     type Error = ProtocolError;
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
+    fn try_from(v: u8) -> Result<Self, ProtocolError> {
         Ok(match v {
             1  => Self::Hello, 2  => Self::HelloAck, 3  => Self::VideoConfig,
             4  => Self::VideoFrame, 5  => Self::InputEvent, 6  => Self::Ping,
@@ -68,10 +71,89 @@ impl TryFrom<u8> for MessageKind {
     }
 }
 
+// ── JSON conversion traits ────────────────────────────────────────────────
+
+/// Convert a protocol message into a JSON value.
+pub trait ToJson {
+    fn to_json(&self) -> Value;
+}
+
+/// Build a protocol message from a parsed JSON value.
+pub trait FromJson: Sized {
+    fn from_json(v: &Value) -> Result<Self, ProtocolError>;
+}
+
+fn field<'a>(v: &'a Value, key: &'static str) -> Result<&'a Value, ProtocolError> {
+    v.get(key).ok_or(ProtocolError::Schema(key))
+}
+
+fn str_field(v: &Value, key: &'static str) -> Result<String, ProtocolError> {
+    field(v, key)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(ProtocolError::Schema(key))
+}
+
+fn bool_field(v: &Value, key: &'static str) -> Result<bool, ProtocolError> {
+    field(v, key)?.as_bool().ok_or(ProtocolError::Schema(key))
+}
+
+fn f32_field(v: &Value, key: &'static str) -> Result<f32, ProtocolError> {
+    let n = field(v, key)?.as_f64().ok_or(ProtocolError::Schema(key))?;
+    Ok(n as f32)
+}
+
+fn uint_field<T: TryFrom<u64>>(v: &Value, key: &'static str) -> Result<T, ProtocolError> {
+    let n = field(v, key)?.as_u64().ok_or(ProtocolError::Schema(key))?;
+    T::try_from(n).map_err(|_| ProtocolError::Schema(key))
+}
+
+fn bytes_field(v: &Value, key: &'static str) -> Result<Vec<u8>, ProtocolError> {
+    hex_decode(field(v, key)?.as_str().ok_or(ProtocolError::Schema(key))?, key)
+}
+
+fn nonce_field(v: &Value, key: &'static str) -> Result<[u8; 32], ProtocolError> {
+    bytes_field(v, key)?
+        .try_into()
+        .map_err(|_| ProtocolError::Schema(key))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_decode(s: &str, key: &'static str) -> Result<Vec<u8>, ProtocolError> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return Err(ProtocolError::Schema(key));
+    }
+    b.chunks_exact(2)
+        .map(|pair| match (hex_nibble(pair[0]), hex_nibble(pair[1])) {
+            (Some(hi), Some(lo)) => Ok((hi << 4) | lo),
+            _ => Err(ProtocolError::Schema(key)),
+        })
+        .collect()
+}
+
 // ── Control message types ─────────────────────────────────────────────────
 
 /// Sent by Android → Mac to initiate a session.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
     pub protocol_version: u16,
     pub app_version:      String,
@@ -83,8 +165,32 @@ pub struct Hello {
     pub pake_message:     Vec<u8>,
 }
 
+impl ToJson for Hello {
+    fn to_json(&self) -> Value {
+        Value::object(vec![
+            ("protocol_version", self.protocol_version.into()),
+            ("app_version", self.app_version.as_str().into()),
+            ("device_name", self.device_name.as_str().into()),
+            ("client_nonce", hex_encode(&self.client_nonce).into()),
+            ("pake_message", hex_encode(&self.pake_message).into()),
+        ])
+    }
+}
+
+impl FromJson for Hello {
+    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            protocol_version: uint_field(v, "protocol_version")?,
+            app_version:      str_field(v, "app_version")?,
+            device_name:      str_field(v, "device_name")?,
+            client_nonce:     nonce_field(v, "client_nonce")?,
+            pake_message:     bytes_field(v, "pake_message")?,
+        })
+    }
+}
+
 /// Sent by Mac → Android in response to Hello.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloAck {
     pub protocol_version: u16,
     pub host_name:        String,
@@ -94,6 +200,32 @@ pub struct HelloAck {
     pub host_nonce:       [u8; 32],
     /// Host's SPAKE2 message. Empty when `accepted` is false.
     pub pake_message:     Vec<u8>,
+}
+
+impl ToJson for HelloAck {
+    fn to_json(&self) -> Value {
+        Value::object(vec![
+            ("protocol_version", self.protocol_version.into()),
+            ("host_name", self.host_name.as_str().into()),
+            ("accepted", self.accepted.into()),
+            ("message", self.message.as_str().into()),
+            ("host_nonce", hex_encode(&self.host_nonce).into()),
+            ("pake_message", hex_encode(&self.pake_message).into()),
+        ])
+    }
+}
+
+impl FromJson for HelloAck {
+    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            protocol_version: uint_field(v, "protocol_version")?,
+            host_name:        str_field(v, "host_name")?,
+            accepted:         bool_field(v, "accepted")?,
+            message:          str_field(v, "message")?,
+            host_nonce:       nonce_field(v, "host_nonce")?,
+            pake_message:     bytes_field(v, "pake_message")?,
+        })
+    }
 }
 
 /// Encode a CodecConfig payload.
@@ -114,7 +246,7 @@ pub fn parse_codec_config(payload: &[u8]) -> Result<(u8, &[u8]), ProtocolError> 
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoConfig {
     pub width:       u32,
     pub height:      u32,
@@ -123,26 +255,153 @@ pub struct VideoConfig {
     pub bitrate_bps: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
+impl ToJson for VideoConfig {
+    fn to_json(&self) -> Value {
+        Value::object(vec![
+            ("width", self.width.into()),
+            ("height", self.height.into()),
+            ("fps", self.fps.into()),
+            ("codec", self.codec.as_str().into()),
+            ("bitrate_bps", self.bitrate_bps.into()),
+        ])
+    }
+}
+
+impl FromJson for VideoConfig {
+    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            width:       uint_field(v, "width")?,
+            height:      uint_field(v, "height")?,
+            fps:         uint_field(v, "fps")?,
+            codec:       str_field(v, "codec")?,
+            bitrate_bps: uint_field(v, "bitrate_bps")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerAction { Down, Move, Up, Cancel }
+
+impl PointerAction {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Down => "down",
+            Self::Move => "move",
+            Self::Up => "up",
+            Self::Cancel => "cancel",
+        }
+    }
+
+    fn from_wire_name(s: &str) -> Option<Self> {
+        match s {
+            "down" => Some(Self::Down),
+            "move" => Some(Self::Move),
+            "up" => Some(Self::Up),
+            "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
     Pointer { x: f32, y: f32, action: PointerAction, pointer_id: u32 },
     Scroll  { delta_x: f32, delta_y: f32 },
     Key     { key_code: u32, pressed: bool },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PointerAction { Down, Move, Up, Cancel }
+impl ToJson for InputEvent {
+    fn to_json(&self) -> Value {
+        match *self {
+            Self::Pointer { x, y, action, pointer_id } => Value::object(vec![
+                ("type", "pointer".into()),
+                ("x", Value::from_f32(x)),
+                ("y", Value::from_f32(y)),
+                ("action", action.wire_name().into()),
+                ("pointer_id", pointer_id.into()),
+            ]),
+            Self::Scroll { delta_x, delta_y } => Value::object(vec![
+                ("type", "scroll".into()),
+                ("delta_x", Value::from_f32(delta_x)),
+                ("delta_y", Value::from_f32(delta_y)),
+            ]),
+            Self::Key { key_code, pressed } => Value::object(vec![
+                ("type", "key".into()),
+                ("key_code", key_code.into()),
+                ("pressed", pressed.into()),
+            ]),
+        }
+    }
+}
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+impl FromJson for InputEvent {
+    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+        match str_field(v, "type")?.as_str() {
+            "pointer" => {
+                let action_name = str_field(v, "action")?;
+                let action = PointerAction::from_wire_name(&action_name)
+                    .ok_or(ProtocolError::Schema("action"))?;
+                Ok(Self::Pointer {
+                    x:          f32_field(v, "x")?,
+                    y:          f32_field(v, "y")?,
+                    action,
+                    pointer_id: uint_field(v, "pointer_id")?,
+                })
+            }
+            "scroll" => Ok(Self::Scroll {
+                delta_x: f32_field(v, "delta_x")?,
+                delta_y: f32_field(v, "delta_y")?,
+            }),
+            "key" => Ok(Self::Key {
+                key_code: uint_field(v, "key_code")?,
+                pressed:  bool_field(v, "pressed")?,
+            }),
+            _ => Err(ProtocolError::Schema("type")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolErrorMessage {
     pub code:        String,
     pub message:     String,
     pub recoverable: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+impl ToJson for ProtocolErrorMessage {
+    fn to_json(&self) -> Value {
+        Value::object(vec![
+            ("code", self.code.as_str().into()),
+            ("message", self.message.as_str().into()),
+            ("recoverable", self.recoverable.into()),
+        ])
+    }
+}
+
+impl FromJson for ProtocolErrorMessage {
+    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            code:        str_field(v, "code")?,
+            message:     str_field(v, "message")?,
+            recoverable: bool_field(v, "recoverable")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamResetMessage { pub reason: String }
+
+impl ToJson for StreamResetMessage {
+    fn to_json(&self) -> Value {
+        Value::object(vec![("reason", self.reason.as_str().into())])
+    }
+}
+
+impl FromJson for StreamResetMessage {
+    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+        Ok(Self { reason: str_field(v, "reason")? })
+    }
+}
 
 // ── Video frame binary header — 27 bytes (byte 26 reserved, must be 0) ──
 
@@ -173,29 +432,77 @@ impl VideoFrameHeader {
     pub fn decode(b: &[u8]) -> Result<Self, ProtocolError> {
         if b.len() < Self::WIRE_LEN { return Err(ProtocolError::TruncatedHeader); }
         Ok(Self {
-            timestamp_micros: u64::from_be_bytes(b[0..8].try_into().unwrap()),
-            sequence:         u64::from_be_bytes(b[8..16].try_into().unwrap()),
+            timestamp_micros: u64::from_be_bytes(be_array(&b[0..8])),
+            sequence:         u64::from_be_bytes(be_array(&b[8..16])),
             keyframe:         b[16] != 0,
-            width:            u32::from_be_bytes(b[17..21].try_into().unwrap()),
-            height:           u32::from_be_bytes(b[21..25].try_into().unwrap()),
+            width:            u32::from_be_bytes(be_array(&b[17..21])),
+            height:           u32::from_be_bytes(be_array(&b[21..25])),
             codec:            b[25],
         })
     }
 }
 
+/// Copy a fixed-size slice into an array. Callers pass exactly `N` bytes.
+fn be_array<const N: usize>(s: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(s);
+    out
+}
+
 // ── Error ─────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ProtocolError {
-    #[error("I/O: {0}")] Io(#[from] std::io::Error),
-    #[error("unknown kind {0}")] UnknownKind(u8),
-    #[error("unsupported version {0}")] UnsupportedVersion(u16),
-    #[error("bad magic")] BadMagic,
-    #[error("frame too large: {0}")] FrameTooLarge(usize),
-    #[error("JSON: {0}")] Json(#[from] serde_json::Error),
-    #[error("header truncated")] TruncatedHeader,
-    #[error("invalid video chunk metadata")] InvalidChunkMetadata,
-    #[error("empty payload")] EmptyPayload,
+    Io(std::io::Error),
+    UnknownKind(u8),
+    UnsupportedVersion(u16),
+    BadMagic,
+    FrameTooLarge(usize),
+    Json(sidescreen_json::Error),
+    /// A JSON field is missing or has the wrong type or value.
+    Schema(&'static str),
+    TruncatedHeader,
+    InvalidChunkMetadata,
+    EmptyPayload,
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O: {e}"),
+            Self::UnknownKind(k) => write!(f, "unknown kind {k}"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported version {v}"),
+            Self::BadMagic => write!(f, "bad magic"),
+            Self::FrameTooLarge(n) => write!(f, "frame too large: {n}"),
+            Self::Json(e) => write!(f, "JSON: {e}"),
+            Self::Schema(field) => write!(f, "invalid or missing field `{field}`"),
+            Self::TruncatedHeader => write!(f, "header truncated"),
+            Self::InvalidChunkMetadata => write!(f, "invalid video chunk metadata"),
+            Self::EmptyPayload => write!(f, "empty payload"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Json(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ProtocolError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<sidescreen_json::Error> for ProtocolError {
+    fn from(e: sidescreen_json::Error) -> Self {
+        Self::Json(e)
+    }
 }
 
 // ── Frame I/O ─────────────────────────────────────────────────────────────
@@ -230,11 +537,14 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<(MessageKind, Vec<u8>), Protocol
     Ok((kind, payload))
 }
 
-pub fn json_payload<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, ProtocolError> {
-    Ok(serde_json::to_vec(v)?)
+/// Serialize a control message to its JSON payload bytes.
+pub fn json_payload<T: ToJson>(v: &T) -> Result<Vec<u8>, ProtocolError> {
+    Ok(v.to_json().to_json_string()?.into_bytes())
 }
-pub fn parse_json<T: for<'de> serde::Deserialize<'de>>(b: &[u8]) -> Result<T, ProtocolError> {
-    Ok(serde_json::from_slice(b)?)
+
+/// Parse a JSON payload into a control message.
+pub fn parse_json<T: FromJson>(b: &[u8]) -> Result<T, ProtocolError> {
+    T::from_json(&sidescreen_json::parse(b)?)
 }
 
 // ── Video payload helpers ─────────────────────────────────────────────────
@@ -270,9 +580,9 @@ impl VideoChunkHeader {
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         if bytes.len() < Self::WIRE_LEN { return Err(ProtocolError::TruncatedHeader); }
         let h = Self {
-            index: u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
-            count: u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
-            total_len: u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
+            index: u32::from_be_bytes(be_array(&bytes[0..4])),
+            count: u32::from_be_bytes(be_array(&bytes[4..8])),
+            total_len: u32::from_be_bytes(be_array(&bytes[8..12])),
         };
         if h.count == 0 || h.count > 64 || h.index >= h.count || h.total_len == 0
             || h.total_len as usize > MAX_VIDEO_FRAME {
@@ -355,8 +665,15 @@ pub fn split_video_payload(hdr: &VideoFrameHeader, nal: &[u8]) -> Result<Vec<Vec
 
 // ── Stream state machine ──────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamState { AwaitingConfig, AwaitingKeyframe, Running, Stopped, Error }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamState {
+    #[default]
+    AwaitingConfig,
+    AwaitingKeyframe,
+    Running,
+    Stopped,
+    Error,
+}
 
 #[derive(Debug, Default)]
 pub struct VideoStreamReceiver {
@@ -366,10 +683,6 @@ pub struct VideoStreamReceiver {
     pub frames_received:    u64,
     pub frames_dropped:     u64,
     pub keyframes_received: u64,
-}
-
-impl Default for StreamState {
-    fn default() -> Self { Self::AwaitingConfig }
 }
 
 impl VideoStreamReceiver {
@@ -410,11 +723,22 @@ impl VideoStreamReceiver {
     pub fn is_running(&self) -> bool { self.state == StreamState::Running }
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum StreamError {
-    #[error("video config not received")] ConfigNotReceived,
-    #[error("stream not running")]        NotRunning,
+    ConfigNotReceived,
+    NotRunning,
 }
+
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConfigNotReceived => write!(f, "video config not received"),
+            Self::NotRunning => write!(f, "stream not running"),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {}
 
 // ── Tests ─────────────────────────────────────────────────────────────────
 
@@ -480,16 +804,70 @@ mod tests {
         assert_eq!(rx.state, StreamState::AwaitingKeyframe);
     }
     #[test]
-    fn hello_serde() {
+    fn hello_json_roundtrip() {
         let h = Hello { protocol_version:PROTOCOL_VERSION, app_version:"0.4".into(), device_name:"Phone".into(),
             client_nonce:[1u8;32], pake_message: vec![9u8; 33] };
         assert_eq!(parse_json::<Hello>(&json_payload(&h).unwrap()).unwrap(), h);
     }
     #[test]
-    fn hello_ack_serde() {
+    fn hello_ack_json_roundtrip() {
         let a = HelloAck { protocol_version:PROTOCOL_VERSION, host_name:"Mac".into(), accepted:true,
             message:"OK".into(), host_nonce:[2u8;32], pake_message: vec![7u8; 33] };
         assert_eq!(parse_json::<HelloAck>(&json_payload(&a).unwrap()).unwrap(), a);
+    }
+    #[test]
+    fn hello_wire_format_is_hex_and_snake_case() {
+        let h = Hello { protocol_version:3, app_version:"a".into(), device_name:"d".into(),
+            client_nonce:[0xab;32], pake_message: vec![0x01, 0xff] };
+        let text = String::from_utf8(json_payload(&h).unwrap()).unwrap();
+        assert!(text.contains(&format!("\"client_nonce\":\"{}\"", "ab".repeat(32))));
+        assert!(text.contains("\"pake_message\":\"01ff\""));
+        assert!(text.contains("\"protocol_version\":3"));
+    }
+    #[test]
+    fn hello_rejects_missing_or_bad_fields() {
+        let missing = br#"{"protocol_version":3,"app_version":"a","device_name":"d","pake_message":""}"#;
+        assert!(matches!(parse_json::<Hello>(missing), Err(ProtocolError::Schema("client_nonce"))));
+        let short_nonce = br#"{"protocol_version":3,"app_version":"a","device_name":"d","client_nonce":"00","pake_message":""}"#;
+        assert!(matches!(parse_json::<Hello>(short_nonce), Err(ProtocolError::Schema("client_nonce"))));
+        let bad_hex = format!(r#"{{"protocol_version":3,"app_version":"a","device_name":"d","client_nonce":"{}","pake_message":"zz"}}"#, "00".repeat(32));
+        assert!(matches!(parse_json::<Hello>(bad_hex.as_bytes()), Err(ProtocolError::Schema("pake_message"))));
+        let too_big_version = format!(r#"{{"protocol_version":70000,"app_version":"a","device_name":"d","client_nonce":"{}","pake_message":""}}"#, "00".repeat(32));
+        assert!(matches!(parse_json::<Hello>(too_big_version.as_bytes()), Err(ProtocolError::Schema("protocol_version"))));
+    }
+    #[test]
+    fn rejects_malformed_json_payload() {
+        assert!(matches!(parse_json::<Hello>(b"{"), Err(ProtocolError::Json(_))));
+    }
+    #[test]
+    fn video_config_json_roundtrip() {
+        let c = VideoConfig { width:1920, height:1080, fps:60, codec:"h265".into(), bitrate_bps:12_000_000 };
+        assert_eq!(parse_json::<VideoConfig>(&json_payload(&c).unwrap()).unwrap(), c);
+    }
+    #[test]
+    fn input_events_json_roundtrip() {
+        let events = [
+            InputEvent::Pointer { x: 0.25, y: 0.875, action: PointerAction::Down, pointer_id: 0 },
+            InputEvent::Pointer { x: 1.0, y: 0.0, action: PointerAction::Cancel, pointer_id: 3 },
+            InputEvent::Scroll { delta_x: -1.5, delta_y: 40.0 },
+            InputEvent::Key { key_code: 66, pressed: true },
+        ];
+        for e in events {
+            assert_eq!(parse_json::<InputEvent>(&json_payload(&e).unwrap()).unwrap(), e);
+        }
+    }
+    #[test]
+    fn input_event_rejects_unknown_type_and_action() {
+        assert!(matches!(parse_json::<InputEvent>(br#"{"type":"tap"}"#), Err(ProtocolError::Schema("type"))));
+        let bad = br#"{"type":"pointer","x":0,"y":0,"action":"Down","pointer_id":0}"#;
+        assert!(matches!(parse_json::<InputEvent>(bad), Err(ProtocolError::Schema("action"))));
+    }
+    #[test]
+    fn error_and_reset_messages_roundtrip() {
+        let e = ProtocolErrorMessage { code: "busy".into(), message: "in use".into(), recoverable: false };
+        assert_eq!(parse_json::<ProtocolErrorMessage>(&json_payload(&e).unwrap()).unwrap(), e);
+        let r = StreamResetMessage { reason: "display changed".into() };
+        assert_eq!(parse_json::<StreamResetMessage>(&json_payload(&r).unwrap()).unwrap(), r);
     }
     #[test]
     fn new_kinds_roundtrip() {

@@ -118,7 +118,7 @@ fn stream_receiver_stopped_rejects_frames() {
 }
 
 #[test]
-fn hello_serde_roundtrip() {
+fn hello_json_roundtrip() {
     let h = Hello {
         protocol_version: PROTOCOL_VERSION,
         app_version: "0.3".into(),
@@ -130,7 +130,7 @@ fn hello_serde_roundtrip() {
 }
 
 #[test]
-fn hello_ack_serde_roundtrip() {
+fn hello_ack_json_roundtrip() {
     let a = HelloAck {
         protocol_version: PROTOCOL_VERSION,
         host_name: "Mac".into(),
@@ -143,7 +143,7 @@ fn hello_ack_serde_roundtrip() {
 }
 
 #[test]
-fn video_config_serde() {
+fn video_config_json() {
     let vc = VideoConfig { width:1920, height:1080, fps:60, codec:"h265".into(), bitrate_bps:20_000_000 };
     assert_eq!(parse_json::<VideoConfig>(&json_payload(&vc).unwrap()).unwrap(), vc);
 }
@@ -178,7 +178,7 @@ fn multiple_frames_sequence() {
 }
 
 #[test]
-fn error_message_serde() {
+fn error_message_json() {
     let e = sidescreen_protocol::ProtocolErrorMessage {
         code: "NO_DISPLAY".into(), message: "No display".into(), recoverable: false,
     };
