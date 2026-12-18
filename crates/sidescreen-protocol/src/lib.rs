@@ -71,83 +71,20 @@ impl TryFrom<u8> for MessageKind {
     }
 }
 
-// ── JSON conversion traits ────────────────────────────────────────────────
+// ── JSON helpers (traits and field accessors come from sidescreen-json) ──
 
-/// Convert a protocol message into a JSON value.
-pub trait ToJson {
-    fn to_json(&self) -> Value;
+pub use sidescreen_json::{FromJson, ToJson};
+use sidescreen_json::{
+    hex_encode, required_bool as bool_field, required_f64, required_hex as bytes_field,
+    required_str as str_field, required_uint as uint_field, SchemaError,
+};
+
+fn f32_field(v: &Value, key: &'static str) -> Result<f32, SchemaError> {
+    Ok(required_f64(v, key)? as f32)
 }
 
-/// Build a protocol message from a parsed JSON value.
-pub trait FromJson: Sized {
-    fn from_json(v: &Value) -> Result<Self, ProtocolError>;
-}
-
-fn field<'a>(v: &'a Value, key: &'static str) -> Result<&'a Value, ProtocolError> {
-    v.get(key).ok_or(ProtocolError::Schema(key))
-}
-
-fn str_field(v: &Value, key: &'static str) -> Result<String, ProtocolError> {
-    field(v, key)?
-        .as_str()
-        .map(str::to_owned)
-        .ok_or(ProtocolError::Schema(key))
-}
-
-fn bool_field(v: &Value, key: &'static str) -> Result<bool, ProtocolError> {
-    field(v, key)?.as_bool().ok_or(ProtocolError::Schema(key))
-}
-
-fn f32_field(v: &Value, key: &'static str) -> Result<f32, ProtocolError> {
-    let n = field(v, key)?.as_f64().ok_or(ProtocolError::Schema(key))?;
-    Ok(n as f32)
-}
-
-fn uint_field<T: TryFrom<u64>>(v: &Value, key: &'static str) -> Result<T, ProtocolError> {
-    let n = field(v, key)?.as_u64().ok_or(ProtocolError::Schema(key))?;
-    T::try_from(n).map_err(|_| ProtocolError::Schema(key))
-}
-
-fn bytes_field(v: &Value, key: &'static str) -> Result<Vec<u8>, ProtocolError> {
-    hex_decode(field(v, key)?.as_str().ok_or(ProtocolError::Schema(key))?, key)
-}
-
-fn nonce_field(v: &Value, key: &'static str) -> Result<[u8; 32], ProtocolError> {
-    bytes_field(v, key)?
-        .try_into()
-        .map_err(|_| ProtocolError::Schema(key))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(char::from(DIGITS[usize::from(b >> 4)]));
-        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
-    }
-    out
-}
-
-fn hex_nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn hex_decode(s: &str, key: &'static str) -> Result<Vec<u8>, ProtocolError> {
-    let b = s.as_bytes();
-    if b.len() % 2 != 0 {
-        return Err(ProtocolError::Schema(key));
-    }
-    b.chunks_exact(2)
-        .map(|pair| match (hex_nibble(pair[0]), hex_nibble(pair[1])) {
-            (Some(hi), Some(lo)) => Ok((hi << 4) | lo),
-            _ => Err(ProtocolError::Schema(key)),
-        })
-        .collect()
+fn nonce_field(v: &Value, key: &'static str) -> Result<[u8; 32], SchemaError> {
+    bytes_field(v, key)?.try_into().map_err(|_| SchemaError(key))
 }
 
 // ── Control message types ─────────────────────────────────────────────────
@@ -178,7 +115,7 @@ impl ToJson for Hello {
 }
 
 impl FromJson for Hello {
-    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
         Ok(Self {
             protocol_version: uint_field(v, "protocol_version")?,
             app_version:      str_field(v, "app_version")?,
@@ -216,7 +153,7 @@ impl ToJson for HelloAck {
 }
 
 impl FromJson for HelloAck {
-    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
         Ok(Self {
             protocol_version: uint_field(v, "protocol_version")?,
             host_name:        str_field(v, "host_name")?,
@@ -268,7 +205,7 @@ impl ToJson for VideoConfig {
 }
 
 impl FromJson for VideoConfig {
-    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
         Ok(Self {
             width:       uint_field(v, "width")?,
             height:      uint_field(v, "height")?,
@@ -335,12 +272,12 @@ impl ToJson for InputEvent {
 }
 
 impl FromJson for InputEvent {
-    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
         match str_field(v, "type")?.as_str() {
             "pointer" => {
                 let action_name = str_field(v, "action")?;
                 let action = PointerAction::from_wire_name(&action_name)
-                    .ok_or(ProtocolError::Schema("action"))?;
+                    .ok_or(SchemaError("action"))?;
                 Ok(Self::Pointer {
                     x:          f32_field(v, "x")?,
                     y:          f32_field(v, "y")?,
@@ -356,7 +293,7 @@ impl FromJson for InputEvent {
                 key_code: uint_field(v, "key_code")?,
                 pressed:  bool_field(v, "pressed")?,
             }),
-            _ => Err(ProtocolError::Schema("type")),
+            _ => Err(SchemaError("type")),
         }
     }
 }
@@ -379,7 +316,7 @@ impl ToJson for ProtocolErrorMessage {
 }
 
 impl FromJson for ProtocolErrorMessage {
-    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
         Ok(Self {
             code:        str_field(v, "code")?,
             message:     str_field(v, "message")?,
@@ -398,7 +335,7 @@ impl ToJson for StreamResetMessage {
 }
 
 impl FromJson for StreamResetMessage {
-    fn from_json(v: &Value) -> Result<Self, ProtocolError> {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
         Ok(Self { reason: str_field(v, "reason")? })
     }
 }
@@ -499,6 +436,12 @@ impl From<std::io::Error> for ProtocolError {
     }
 }
 
+impl From<SchemaError> for ProtocolError {
+    fn from(e: SchemaError) -> Self {
+        Self::Schema(e.0)
+    }
+}
+
 impl From<sidescreen_json::Error> for ProtocolError {
     fn from(e: sidescreen_json::Error) -> Self {
         Self::Json(e)
@@ -544,7 +487,8 @@ pub fn json_payload<T: ToJson>(v: &T) -> Result<Vec<u8>, ProtocolError> {
 
 /// Parse a JSON payload into a control message.
 pub fn parse_json<T: FromJson>(b: &[u8]) -> Result<T, ProtocolError> {
-    T::from_json(&sidescreen_json::parse(b)?)
+    let value = sidescreen_json::parse(b)?;
+    Ok(T::from_json(&value)?)
 }
 
 // ── Video payload helpers ─────────────────────────────────────────────────

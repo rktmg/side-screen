@@ -8,6 +8,9 @@
 
 use std::fmt;
 
+mod model;
+pub use model::*;
+
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_OBJECT_MEMBERS: usize = 512;
 

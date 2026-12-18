@@ -1,9 +1,8 @@
 //! Platform-neutral video contracts — codecs, formats, frame types, queues, ABR.
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+use std::fmt;
 use std::collections::VecDeque;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec { H264, H265 }
 
 impl Codec {
@@ -12,7 +11,7 @@ impl Codec {
     pub fn as_str(self)     -> &'static str { match self { Codec::H264 => "h264", Codec::H265 => "h265" } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoFormat {
     pub width:       u32,
     pub height:      u32,
@@ -58,17 +57,26 @@ pub struct CodecConfig {
     pub data:  Vec<u8>,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum VideoError {
-    #[error("invalid video dimensions or frame rate")]
     InvalidFormat,
-    #[error("encoded frame is empty")]
     EmptyFrame,
-    #[error("frame exceeds maximum size")]
     FrameTooLarge,
-    #[error("hardware encoder unavailable: {0}")]
     BackendUnavailable(&'static str),
 }
+
+impl fmt::Display for VideoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFormat => write!(f, "invalid video dimensions or frame rate"),
+            Self::EmptyFrame => write!(f, "encoded frame is empty"),
+            Self::FrameTooLarge => write!(f, "frame exceeds maximum size"),
+            Self::BackendUnavailable(m) => write!(f, "hardware encoder unavailable: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for VideoError {}
 
 /// Bounded frame queue — drops oldest when full.
 pub struct LatestFrameQueue<T> {

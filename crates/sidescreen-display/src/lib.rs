@@ -35,13 +35,16 @@
 
 #![allow(non_camel_case_types, dead_code, clippy::missing_safety_doc)]
 
-use serde::{Deserialize, Serialize};
+use sidescreen_json::{
+    required_bool, required_str, required_uint, FromJson, SchemaError, ToJson, Value,
+};
+#[cfg(target_os = "macos")]
 use std::sync::OnceLock;
-use thiserror::Error;
+use std::fmt;
 
 // ── Public types ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayDescriptor {
     pub id:          String,
     pub name:        String,
@@ -50,26 +53,70 @@ pub struct DisplayDescriptor {
     pub scale_milli: u32,
     pub is_virtual:  bool,
     pub refresh_hz:  u16,
-    /// True for the display that holds the menu bar.
-    #[serde(default)]
+    /// True for the display that holds the menu bar. Missing means false.
     pub is_main:     bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode { Extended, Mirror }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum DisplayError {
-    #[error("display API unavailable on this platform")]
     Unavailable,
-    #[error("CGVirtualDisplay class not present in this macOS version (needs macOS 10.15+)")]
     VirtualDisplayApiMissing,
-    #[error("virtual display creation failed: {0}")]
     VirtualDisplayFailed(String),
-    #[error("display operation failed: {0}")]
     Operation(String),
-    #[error("display ID not found: {0}")]
     NotFound(String),
+}
+
+impl fmt::Display for DisplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => write!(f, "display API unavailable on this platform"),
+            Self::VirtualDisplayApiMissing => write!(
+                f,
+                "CGVirtualDisplay class not present in this macOS version (needs macOS 10.15+)"
+            ),
+            Self::VirtualDisplayFailed(m) => write!(f, "virtual display creation failed: {m}"),
+            Self::Operation(m) => write!(f, "display operation failed: {m}"),
+            Self::NotFound(m) => write!(f, "display ID not found: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for DisplayError {}
+
+impl ToJson for DisplayDescriptor {
+    fn to_json(&self) -> Value {
+        Value::object(vec![
+            ("id", self.id.as_str().into()),
+            ("name", self.name.as_str().into()),
+            ("width", self.width.into()),
+            ("height", self.height.into()),
+            ("scale_milli", self.scale_milli.into()),
+            ("is_virtual", self.is_virtual.into()),
+            ("refresh_hz", self.refresh_hz.into()),
+            ("is_main", self.is_main.into()),
+        ])
+    }
+}
+
+impl FromJson for DisplayDescriptor {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
+        Ok(Self {
+            id: required_str(v, "id")?,
+            name: required_str(v, "name")?,
+            width: required_uint(v, "width")?,
+            height: required_uint(v, "height")?,
+            scale_milli: required_uint(v, "scale_milli")?,
+            is_virtual: required_bool(v, "is_virtual")?,
+            refresh_hz: required_uint(v, "refresh_hz")?,
+            is_main: match v.get("is_main") {
+                Some(_) => required_bool(v, "is_main")?,
+                None => false,
+            },
+        })
+    }
 }
 
 /// Capture configuration passed to the capture module.
@@ -517,13 +564,22 @@ mod macos {
 mod tests {
     use super::*;
     #[test]
-    fn display_descriptor_serde() {
+    fn display_descriptor_json_roundtrip() {
         let d = DisplayDescriptor {
             id: "1".into(), name: "Test".into(), width: 1920, height: 1080,
             scale_milli: 1000, is_virtual: false, refresh_hz: 60, is_main: true,
         };
-        let j = serde_json::to_string(&d).unwrap();
-        assert_eq!(serde_json::from_str::<DisplayDescriptor>(&j).unwrap(), d);
+        let text = d.to_json().to_json_string().unwrap();
+        let back = DisplayDescriptor::from_json(&sidescreen_json::parse(text.as_bytes()).unwrap()).unwrap();
+        assert_eq!(back, d);
+    }
+
+    #[test]
+    fn display_descriptor_is_main_defaults_to_false() {
+        let text = br#"{"id":"2","name":"Ext","width":1,"height":1,"scale_milli":1000,"is_virtual":true,"refresh_hz":60}"#;
+        let d = DisplayDescriptor::from_json(&sidescreen_json::parse(text).unwrap()).unwrap();
+        assert!(!d.is_main);
+        assert!(d.is_virtual);
     }
 
     #[test]
