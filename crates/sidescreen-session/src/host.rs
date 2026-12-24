@@ -328,7 +328,7 @@ fn greet<P: Platform>(mut stream: TcpStream, shared: &Shared<P>, pass: &Pass) ->
         write_frame(&mut stream, MessageKind::HelloAck, &ack(false, message, Vec::new())?)?;
         bail!("protocol version {} instead of {PROTOCOL_VERSION}", hello.protocol_version);
     }
-    if hello.handshake.len() != 32 || hello.passes.len() > PASSES * 32 {
+    if hello.handshake.len() != 32 || hello.passes.len() != PASSES * 32 {
         bail!("malformed Hello");
     }
     let passes: Vec<[u8; 32]> = hello.passes.chunks_exact(32).filter_map(|p| p.try_into().ok()).collect();

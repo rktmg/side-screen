@@ -201,7 +201,7 @@ fn connection_flood_does_not_disturb_a_running_session() {
 fn raw(host: &Host, me: &Me) -> (TcpStream, SessionKeys) {
     let mut s = TcpStream::connect(host.addr).unwrap();
     let mut hs = handshake(&me.identity, true);
-    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap(), passes: Vec::new() };
+    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap(), passes: vec![0; 256] };
     write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
     let ack: HelloAck = parse_json(&read_frame(&mut s).unwrap().1).unwrap();
     hs.read(&ack.handshake).unwrap();
@@ -268,7 +268,7 @@ fn broken_and_abandoned_attempts_do_not_block_the_user() {
         let mut hs = handshake(&Identity::generate(), true);
         // Malformed key exchange, or a valid one that is never finished.
         let message = if i % 2 == 0 { vec![0; 32] } else { hs.write(&[]).unwrap() };
-        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: message, passes: Vec::new() };
+        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: message, passes: vec![0; 256] };
         write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
         let _ = read_frame(&mut s);
     }

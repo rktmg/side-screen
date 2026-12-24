@@ -118,7 +118,8 @@ same file. A list that was edited, or that belongs to another key, trusts nobody
 | Connections that have said nothing valid | 64 |
 | Unknown devices whose handshake is not complete | 32 |
 | Devices that are not trusted | 8, each for 2 minutes |
-| Connections of one trusted phone | 8 |
+| With a trusted phone's pass, handshake not complete | 2 per phone |
+| Proven connections of one trusted phone | 8 |
 | Time to confirm the number | 60 s |
 | Time for each step before that | 10 s |
 | Message from a streaming phone | 64 KB |
@@ -138,8 +139,14 @@ to trust each other, both derive a secret from that handshake. The phone sends e
 *passes*, HMACs of its new handshake message, one for each Mac it has trusted last and
 random ones to fill up. The Mac recognizes its own and serves that phone before others:
 it does not wait while the handshakes of unknown devices are calculated, one at a time.
-A pass works once, tells others nothing, and only affects the order. The handshake must
-still prove the key. Noise itself is unchanged.
+A pass works once, tells others nothing, and only affects the order.
+
+A pass is not a proof. Whoever takes the Mac's port on the phone can collect first
+messages with passes that were never used, and send them to the Mac. They get no further
+than that, because the handshake can only be finished with the phone's private key. So
+they are given nothing that belongs to the phone: two places per phone, apart from those
+of proven connections, and if there are more, the oldest goes on as an unknown device.
+Only what the finished handshake proves decides who is trusted. Noise itself is unchanged.
 
 What remains: the system queues connections before the app sees them. A program that
 opens them faster than they can be accepted keeps this queue full, so a phone may need

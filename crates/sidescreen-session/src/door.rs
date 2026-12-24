@@ -10,12 +10,15 @@
 //!   a limited number of each. One more pushes out the oldest of its kind. The
 //!   genuine app needs milliseconds for either.
 //! * **Announced**: the first message carried a pass that only a trusted phone can
-//!   make ([`Admission`](sidescreen_security::Admission)). It never makes room for
-//!   others, and it does not wait while the handshakes of others are calculated.
+//!   make ([`Admission`](sidescreen_security::Admission)). It does not wait while the
+//!   handshakes of others are calculated. But a first message can be copied, so this
+//!   proves nothing yet: there are two places per phone, apart from those of proven
+//!   connections, and whoever loses one goes on as an unknown device.
 //! * **Strangers** (proven key, but not trusted): few places. They never count
 //!   against trusted phones. A new one gets the place of one that has waited for a
 //!   while without asking for trust.
-//! * **Trusted phones**: only the connections of the same phone are limited.
+//! * **Trusted phones** (proven key): only another proven connection of the same phone
+//!   can take the place of one.
 
 use crate::limits::{QuietLog, Rate};
 use sidescreen_base::warn;
@@ -33,7 +36,10 @@ pub const MAX_GREETED: usize = 32;
 pub const MAX_STRANGERS: usize = 8;
 /// Passes that were used, so that a copied first message is worth nothing.
 const PASSES_KEPT: usize = 1024;
-/// Connections of one trusted phone. It needs one; a pulled cable can leave
+/// Connections with a pass of the same phone whose handshake is not complete. The
+/// app makes one at a time.
+const MAX_ANNOUNCED: usize = 2;
+/// Proven connections of one trusted phone. It needs one; a pulled cable can leave
 /// others behind for some seconds.
 pub const MAX_PER_PHONE: usize = 8;
 /// Connections that were pushed out, but whose thread still runs. It ends as
@@ -48,7 +54,7 @@ enum Stage {
     New,
     /// The first message was valid.
     Greeted,
-    /// And it came with a trusted phone's pass.
+    /// And it came with a trusted phone's pass. Not proven yet.
     Announced(PhoneKey),
     Stranger,
     /// A stranger whose number is being compared.
@@ -105,12 +111,24 @@ impl State {
         }
     }
 
-    /// Of the same phone, except for `id`.
+    /// The connection `id` has proven to be this phone.
     fn limit_phone(&mut self, key: PhoneKey, id: u64) {
-        let waits = |x: &Stage| *x == Stage::Announced(key) || *x == Stage::Trusted(key);
-        let others = self.inside.iter().filter(|e| e.id != id && (waits(&e.stage) || e.stage == Stage::Streaming(key)));
-        if others.count() >= MAX_PER_PHONE {
-            self.push_out(|e| e.id != id && waits(&e.stage));
+        let is_other = |e: &Entry| e.id != id && matches!(e.stage, Stage::Trusted(k) | Stage::Streaming(k) if k == key);
+        if self.inside.iter().filter(|e| is_other(e)).count() >= MAX_PER_PHONE {
+            self.push_out(|e| e.id != id && e.stage == Stage::Trusted(key));
+        }
+    }
+
+    /// One more connection claims to be this phone. If there are too many, the
+    /// oldest claim loses its preference, but not its connection.
+    fn limit_claims(&mut self, key: PhoneKey) {
+        let claims = |e: &&Entry| e.stage == Stage::Announced(key);
+        if self.inside.iter().filter(claims).count() >= MAX_ANNOUNCED {
+            let oldest = self.inside.iter().filter(claims).map(|e| e.id).min();
+            self.make_room(Stage::Greeted, MAX_GREETED);
+            if let Some(e) = self.inside.iter_mut().find(|e| Some(e.id) == oldest) {
+                e.stage = Stage::Greeted;
+            }
         }
     }
 
@@ -196,7 +214,7 @@ impl Pass {
                         s.used.pop_front();
                     }
                     s.used.push_back(pass);
-                    s.limit_phone(key.0, self.id);
+                    s.limit_claims(key.0);
                     Stage::Announced(key.0)
                 }
                 None => {
@@ -357,6 +375,45 @@ mod tests {
         assert!(copy.greeted(Some((A, [5; 32]))).is_some());
         let stages: Vec<_> = t.door.inside().iter().map(|e| e.1).collect();
         assert_eq!(stages, [Stage::Announced(A.0), Stage::Greeted]);
+    }
+
+    /// Whoever collects first messages of a phone can send them to the Mac, each
+    /// with a pass that was never used. That must neither close the phone's own
+    /// connections nor hold more than a few places.
+    #[test]
+    fn copies_of_first_messages_get_no_places_of_the_phone() {
+        let mut t = Test::new();
+        let mine: Vec<_> = (0..MAX_PER_PHONE).map(|_| { let p = t.enter(); assert!(p.identified(&A, true)); p }).collect();
+        let genuine = t.enter();
+        assert!(genuine.greeted(Some((A, [200; 32]))).is_some());
+        let mut copies = Vec::new();
+        for i in 0..20 {
+            let p = t.enter();
+            assert!(p.greeted(Some((A, [i; 32]))).is_some());
+            copies.push(p);
+        }
+        let door = Arc::clone(&t.door);
+        let count = |is_one: fn(&Stage) -> bool| door.inside().iter().filter(|e| is_one(&e.1)).count();
+        assert!(mine.iter().all(|p| t.has(p)), "a proven connection was closed");
+        assert!(t.has(&genuine), "the phone's own attempt was closed");
+        assert_eq!(count(|s| matches!(s, Stage::Trusted(_))), MAX_PER_PHONE);
+        assert!(count(|s| matches!(s, Stage::Announced(_))) <= 2);
+        // The rest are ordinary unknown devices, of which there are not many.
+        for i in 20..100 {
+            let p = t.enter();
+            let _ = p.greeted(Some((A, [i; 32])));
+            copies.push(p);
+            copies.retain(|p| t.has(p)); // the threads of the others end
+        }
+        assert!(count(|s| matches!(s, Stage::Greeted)) <= MAX_GREETED);
+        assert!(mine.iter().all(|p| t.has(p)));
+        // None of them counts as trusted, whatever it has announced.
+        assert!(!copies.iter().any(|p| p.is_trusted()));
+        // Proven with another key, it is a stranger.
+        let p = t.enter();
+        assert!(p.greeted(Some((A, [201; 32]))).is_some());
+        assert!(p.identified(&PublicKey([9; 32]), false) && !p.is_trusted());
+        assert_eq!(count(|s| matches!(s, Stage::Stranger)), 1);
     }
 
     /// While others keep the processor busy, a trusted phone is served at once.

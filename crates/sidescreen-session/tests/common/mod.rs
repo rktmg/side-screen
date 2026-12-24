@@ -249,7 +249,7 @@ impl ByHand {
         use sidescreen_protocol::*;
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         let mut hs = sidescreen_security::handshake(&me.identity, true);
-        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap(), passes: Vec::new() };
+        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap(), passes: vec![0; 256] };
         write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
         let ack: HelloAck = parse_json(&read_frame(&mut s).unwrap().1).unwrap();
         hs.read(&ack.handshake).unwrap();

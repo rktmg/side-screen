@@ -351,4 +351,42 @@ mod tests {
         a.write(b"").unwrap();
         assert!(a.finish().is_err(), "unfinished");
     }
+
+    /// The third message of a phone that names another phone's public key as its
+    /// own. Everything else is done right, with the only private key it has.
+    fn write_third_message_as(hs: &mut Handshake, claimed: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        hs.encrypt_and_hash(claimed, &mut out);
+        hs.mix_key(hs.s, hs.re).unwrap();
+        hs.encrypt_and_hash(b"", &mut out);
+        out
+    }
+
+    /// Knowing a trusted device's public key is not enough: the last part of the
+    /// message can only be made with its private key.
+    #[test]
+    fn a_public_key_cannot_be_claimed_without_its_private_key() {
+        let victim = [77; 32];
+        for claimed in [x25519_public(&[1; 32]), x25519_public(&victim)] {
+            // `pair` gives the initiator a private key; find out which.
+            let (mut a, mut b) = pair(b"", b"");
+            let own = x25519_public(&a.s);
+            b.read(&a.write(b"").unwrap()).unwrap();
+            a.read(&b.write(b"").unwrap()).unwrap();
+            let third = write_third_message_as(&mut a, &claimed);
+            let result = b.read(&third);
+            assert_eq!(result.is_ok(), claimed == own, "{result:?}");
+            if claimed != own {
+                assert_eq!(result, Err(NoiseError::Authentication));
+                assert!(b.finish().is_err(), "no keys and no identity come out of it");
+            }
+        }
+        // The helper is right: with its own key the same message is accepted.
+        let (mut a, mut b) = pair(b"", b"");
+        let own = x25519_public(&a.s);
+        b.read(&a.write(b"").unwrap()).unwrap();
+        a.read(&b.write(b"").unwrap()).unwrap();
+        b.read(&write_third_message_as(&mut a, &own)).unwrap();
+        assert_eq!(b.finish().unwrap().remote_static, own);
+    }
 }

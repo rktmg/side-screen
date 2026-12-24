@@ -23,7 +23,7 @@ fn halfway(addr: SocketAddr) -> Option<TcpStream> {
     static FIRST: std::sync::LazyLock<Vec<u8>> =
         std::sync::LazyLock::new(|| handshake(&Identity::generate(), true).write(&[]).unwrap());
     let first = FIRST.clone();
-    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: first, passes: Vec::new() };
+    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: first, passes: vec![0; 256] };
     write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).ok()?;
     Some(s)
 }
