@@ -48,6 +48,8 @@ RESULTS="$OUT/results.txt"
 echo "Android $(adb shell getprop ro.build.version.release | tr -d '\r') (API $(adb shell getprop ro.build.version.sdk | tr -d '\r')), emulator" | tee "$RESULTS"
 shot() { adb exec-out screencap -p >"$OUT/$1.png"; }
 fail() { echo "FAIL: $*" | tee -a "$RESULTS"; FAILED=1; }
+# Which window has the focus, e.g. a system dialog in front of the app.
+focus() { adb shell dumpsys window | grep -E "mCurrentFocus|mFocusedWindow" | head -2 | tr -d '\r'; }
 pass() { echo "PASS: $*" | tee -a "$RESULTS"; }
 # The screenshot must match what the UI code draws on this computer.
 same_screen() { # screenshot, expected, minimum similarity
@@ -80,8 +82,16 @@ wait_screen() { # name, expected
         sleep 1
     done
     fail "$1: '$2' never appeared"
+    echo "in front: $(focus)" | tee -a "$RESULTS"
 }
 adb install -r "$APK"
+# Google's own services often stop responding on slow emulators. Android then
+# covers the screen with a dialog about them. Record it, then switch those
+# dialogs off. A hang of SideScreen itself is still found, through the log.
+echo "in front before the test: $(focus)" | tee -a "$RESULTS"
+adb logcat -d | grep "ANR in" | tee -a "$RESULTS" || true
+adb shell settings put global hide_error_dialogs 1
+adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null || true
 adb logcat -c
 stdbuf -oL target/release/examples/replay 482915 "$OUT/video.h264" 1920 1080 30 >"$OUT/host.txt" 2>"$OUT/host.log" &
 adb reverse tcp:54321 tcp:54321
