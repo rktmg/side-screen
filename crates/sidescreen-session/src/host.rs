@@ -1,10 +1,13 @@
 //! Mac side: accept a phone, pair, stream video and receive input.
 
-use crate::{split, Receiver, Sender, HANDSHAKE_TIMEOUT, PEER_SILENCE_LIMIT, PING_INTERVAL};
+use crate::{
+    clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_PHONE_MESSAGE, MAX_UNPAIRED_MESSAGE,
+    PEER_SILENCE_LIMIT, PING_INTERVAL,
+};
 use sidescreen_base::{bail, info, warn, Context, Error, Result};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{
-    codec_config_payload, json_payload, parse_json, read_frame, split_video_payload, write_frame,
+    codec_config_payload, json_payload, parse_json, read_frame_limited, split_video_payload, write_frame,
     Hello, HelloAck, InputEvent, MessageKind, ProtocolErrorMessage, VideoConfig, VideoFrameHeader,
     PROTOCOL_VERSION,
 };
@@ -18,6 +21,10 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+/// Connections that may be pairing at the same time. More are closed at once,
+/// so unpaired programs cannot use up threads or memory.
+pub const MAX_PAIRING_CONNECTIONS: usize = 8;
 
 /// Encoded frames that may be on their way (not yet confirmed by the phone)
 /// before capture skips frames. This bounds the delay on a slow phone: without
@@ -156,6 +163,24 @@ impl Drop for Slot {
     }
 }
 
+/// Counts a connection until it is paired or closed.
+struct PairingTicket(Arc<AtomicUsize>);
+
+impl PairingTicket {
+    fn try_new(count: &Arc<AtomicUsize>) -> Option<Self> {
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_PAIRING_CONNECTIONS).then_some(n + 1))
+            .ok()
+            .map(|_| Self(Arc::clone(count)))
+    }
+}
+
+impl Drop for PairingTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Listen on the loopback interface only.
 pub fn bind(port: u16) -> Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", port))
@@ -172,6 +197,7 @@ pub fn serve<P: Platform>(
     restart: Restart,
 ) -> Result<()> {
     let shared = Arc::new(Shared { platform, pairing, diagnostics, active, restart });
+    let pairing_connections = Arc::new(AtomicUsize::new(0));
     loop {
         let stream = match listener.accept() {
             Ok((s, _)) => s,
@@ -181,10 +207,14 @@ pub fn serve<P: Platform>(
                 continue;
             }
         };
+        let Some(ticket) = PairingTicket::try_new(&pairing_connections) else {
+            warn!("Too many unpaired connections; closing the newest");
+            continue;
+        };
         let shared = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("sidescreen-session".into())
-            .spawn(move || match session(stream, &shared) {
+            .spawn(move || match session(stream, &shared, ticket) {
                 Ok(()) => info!("Session ended"),
                 Err(e) => warn!("Session ended: {e}"),
             });
@@ -217,14 +247,17 @@ struct Paired {
 }
 
 fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<Paired> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let pairing = &shared.pairing;
     let name = || shared.platform.host_name();
 
-    let (kind, payload) = read_frame(&mut stream).context("handshake")?;
+    let (kind, payload) = read_frame_limited(&mut Until { stream: &stream, at: deadline }, MAX_UNPAIRED_MESSAGE)
+        .context("handshake")?;
     if kind != MessageKind::Hello {
         bail!("expected Hello, got {kind:?}");
     }
     let hello: Hello = parse_json(&payload)?;
+    let device = clean_name(&hello.device_name);
 
     if hello.protocol_version != PROTOCOL_VERSION {
         reject(&mut stream, name(), "The Mac and phone apps have different versions. Update both.")?;
@@ -263,10 +296,9 @@ fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<P
         }
     };
     let keys = SessionKeys::for_host(&secret, &hello.client_nonce, &host_nonce);
-    let (mut sender, mut receiver) = split(stream, keys)?;
+    let (mut sender, mut receiver) = split(stream, keys, deadline)?;
 
     // Key confirmation: proves the phone used the same code.
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let confirmed = loop {
         match receiver.recv() {
             Ok(Some((kind, payload))) => {
@@ -281,22 +313,23 @@ fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<P
     if !confirmed {
         pairing.record_failure();
         let _ = sender.stream.write_all(&REJECT_SENTINEL);
-        bail!("wrong pairing code from '{}'", hello.device_name);
+        bail!("wrong pairing code from '{device}'");
     }
     pairing.record_success();
+    receiver.paired(MAX_PHONE_MESSAGE)?;
     sender.send(MessageKind::PairingConfirm, HOST_CONFIRM)?;
-    info!("Paired with {}", hello.device_name);
-    Ok(Paired { sender, receiver, slot, device: hello.device_name })
+    info!("Paired with {device}");
+    Ok(Paired { sender, receiver, slot, device })
 }
 
 // ── Session ───────────────────────────────────────────────────────────────
 
-fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>) -> Result<()> {
+fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, ticket: PairingTicket) -> Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let Paired { mut sender, receiver, slot, device } = handshake(stream, shared)?;
+    drop(ticket); // paired: no longer counts as unpaired
     if let Ok(mut n) = slot.0.name.lock() {
         *n = Some(device);
     }

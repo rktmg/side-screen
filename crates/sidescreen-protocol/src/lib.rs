@@ -465,7 +465,14 @@ pub fn write_frame<W: Write>(w: &mut W, kind: MessageKind, payload: &[u8]) -> Re
     Ok(())
 }
 
+/// Read one frame of any kind, up to that kind's own limit.
 pub fn read_frame<R: Read>(r: &mut R) -> Result<(MessageKind, Vec<u8>), ProtocolError> {
+    read_frame_limited(r, usize::MAX)
+}
+
+/// Like [`read_frame`], but refuse payloads over `max` bytes. Use this for
+/// data from a peer that has not proven who it is.
+pub fn read_frame_limited<R: Read>(r: &mut R, max: usize) -> Result<(MessageKind, Vec<u8>), ProtocolError> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if magic != MAGIC { return Err(ProtocolError::BadMagic); }
@@ -477,9 +484,12 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<(MessageKind, Vec<u8>), Protocol
     let mut l = [0u8; 4]; r.read_exact(&mut l)?;
     let len = u32::from_be_bytes(l) as usize;
     let lim = if kind == MessageKind::VideoFrame { MAX_VIDEO_FRAME } else { MAX_CONTROL_FRAME };
-    if len > lim { return Err(ProtocolError::FrameTooLarge(len)); }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
+    if len > lim.min(max) { return Err(ProtocolError::FrameTooLarge(len)); }
+    // Memory grows with the data that really arrives, not with the claim.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    if r.take(len as u64).read_to_end(&mut payload)? != len {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     Ok((kind, payload))
 }
 
@@ -713,6 +723,23 @@ mod tests {
         b.push(MessageKind::Hello as u8);
         b.extend_from_slice(&(MAX_CONTROL_FRAME as u32 + 1).to_be_bytes());
         assert!(matches!(read_frame(&mut b.as_slice()), Err(ProtocolError::FrameTooLarge(_))));
+    }
+    #[test]
+    fn caller_can_lower_the_limit_for_every_kind() {
+        for kind in [MessageKind::Hello, MessageKind::VideoFrame] {
+            let mut b = Vec::new();
+            write_frame(&mut b, kind, &[7; 101]).unwrap();
+            assert!(matches!(read_frame_limited(&mut b.as_slice(), 100), Err(ProtocolError::FrameTooLarge(101))));
+            assert_eq!(read_frame_limited(&mut b.as_slice(), 101).unwrap().1, [7; 101]);
+        }
+    }
+    #[test]
+    fn claimed_but_missing_data_is_an_error() {
+        let mut b = Vec::new();
+        write_frame(&mut b, MessageKind::VideoFrame, &[7; 50]).unwrap();
+        let claim = b.len() - 50;
+        b[claim - 4..claim].copy_from_slice(&(MAX_VIDEO_FRAME as u32).to_be_bytes());
+        assert!(matches!(read_frame(&mut b.as_slice()), Err(ProtocolError::Io(_))));
     }
     #[test]
     fn video_header_roundtrip() {

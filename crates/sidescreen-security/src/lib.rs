@@ -354,14 +354,24 @@ impl From<CipherError> for ChannelError {
 
 /// Incremental reader of sealed frames. Keeps partial data across read
 /// timeouts, so it is safe to use with short socket timeouts for polling.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SealedReader {
     buffer:   Vec<u8>,
     expected: Option<usize>,
+    max:      usize,
+}
+
+impl Default for SealedReader {
+    fn default() -> Self { Self { buffer: Vec::new(), expected: None, max: MAX_SEALED } }
 }
 
 impl SealedReader {
     pub fn new() -> Self { Self::default() }
+
+    /// Refuse frames with more than `max` bytes of plaintext from now on.
+    pub fn set_limit(&mut self, max: usize) {
+        self.max = max.saturating_add(MIN_SEALED).min(MAX_SEALED);
+    }
 
     /// Returns `Ok(Some(plaintext))` for a complete frame, `Ok(None)` if the
     /// read timed out / would block before a whole frame arrived.
@@ -385,7 +395,7 @@ impl SealedReader {
         if self.expected.is_none() && self.buffer.len() >= 4 {
             let len = u32::from_be_bytes(self.buffer[..4].try_into().expect("4 bytes")) as usize;
             if len == 0 { return Err(ChannelError::Rejected); }
-            if !(MIN_SEALED..=MAX_SEALED).contains(&len) { return Err(ChannelError::BadLength(len)); }
+            if !(MIN_SEALED..=self.max).contains(&len) { return Err(ChannelError::BadLength(len)); }
             self.buffer.drain(..4);
             self.expected = Some(len);
         }
@@ -538,6 +548,17 @@ mod tests {
         let mut r = SealedReader::new();
         assert!(matches!(r.poll(&mut wire.as_slice(), &mut host.recv),
             Err(ChannelError::Cipher(CipherError::AuthFailed))));
+    }
+    #[test]
+    fn reader_limit_applies_before_any_data_is_read() {
+        let mut enc = SessionCipher::new(&[3; 32]);
+        let mut dec = SessionCipher::new(&[3; 32]);
+        let mut r = SealedReader::new();
+        r.set_limit(100);
+        let fits = seal(&mut enc, &[1; 100]).unwrap();
+        assert_eq!(r.poll(&mut fits.as_slice(), &mut dec).unwrap().unwrap(), [1; 100]);
+        let too_big = seal(&mut enc, &[1; 101]).unwrap();
+        assert!(matches!(r.poll(&mut &too_big[..4], &mut dec), Err(ChannelError::BadLength(125))));
     }
     #[test]
     fn reader_handles_partial_frames_and_sentinel() {

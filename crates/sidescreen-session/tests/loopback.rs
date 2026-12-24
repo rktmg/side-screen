@@ -269,3 +269,107 @@ fn garbage_does_not_take_the_host_down() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(connect(host.addr, &host.code, "p", "t").is_ok());
 }
+
+// ── Limits for peers that have not paired ─────────────────────────────────
+
+use sidescreen_protocol::{json_payload, parse_json, read_frame, write_frame, Hello, HelloAck, MessageKind, PROTOCOL_VERSION};
+use sidescreen_security::{generate_nonce, pake_start, seal, SealedReader, SessionKeys, CLIENT_CONFIRM};
+use sidescreen_session::host::MAX_PAIRING_CONNECTIONS;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+/// True once the host has closed the connection.
+fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
+    stream.set_read_timeout(Some(limit)).unwrap();
+    let mut buf = [0; 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset,
+        }
+    }
+}
+
+#[test]
+fn oversized_first_messages_are_refused_without_waiting_for_the_data() {
+    let host = start_host(100);
+    for (kind, claim) in [(MessageKind::Hello, 5_000u32), (MessageKind::Hello, 1 << 20), (MessageKind::VideoFrame, 32 << 20)] {
+        let mut s = TcpStream::connect(host.addr).unwrap();
+        let mut header = Vec::new();
+        write_frame(&mut header, kind, &[]).unwrap();
+        header[7..11].copy_from_slice(&claim.to_be_bytes());
+        s.write_all(&header).unwrap();
+        assert!(closed_within(&mut s, Duration::from_secs(2)), "{kind:?} claiming {claim} bytes");
+    }
+    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+}
+
+#[test]
+fn unpaired_connections_are_limited_and_released() {
+    let host = start_host(100);
+    let idle: Vec<TcpStream> = (0..MAX_PAIRING_CONNECTIONS).map(|_| TcpStream::connect(host.addr).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..50 {
+        let mut extra = TcpStream::connect(host.addr).unwrap();
+        assert!(closed_within(&mut extra, Duration::from_secs(2)));
+    }
+    drop(idle);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+}
+
+#[test]
+fn connection_flood_does_not_disturb_a_running_session() {
+    let host = start_host(2_000);
+    let addr = host.addr;
+    let conn = connect(addr, &host.code, "Test Phone", "t").unwrap();
+    let remote = conn.remote.clone();
+    let flood = std::thread::spawn(move || {
+        let open: Vec<_> = (0..300).filter_map(|_| {
+            std::thread::sleep(Duration::from_millis(2));
+            TcpStream::connect(addr).ok()
+        }).collect();
+        remote.disconnect();
+        open.len()
+    });
+    let count = AtomicUsize::new(0);
+    let mut sink = Sink { configured: 0, frames: 0, last: None, fail_at: None, size: 2_000, count: &count,
+        delay: Duration::ZERO, produced: None, max_lag: 0 };
+    conn.run(&mut sink).unwrap();
+    assert!(flood.join().unwrap() > 100);
+    assert!(sink.frames > 100, "{} frames", sink.frames);
+}
+
+/// Pair by hand so that the test can misbehave afterwards.
+fn raw_pair(host: &Host) -> (TcpStream, SessionKeys) {
+    let mut s = TcpStream::connect(host.addr).unwrap();
+    let client_nonce = generate_nonce();
+    let (pake, pake_message) = pake_start(&host.code);
+    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(),
+        device_name: "Raw\n".to_string() + &"x".repeat(500), client_nonce, pake_message };
+    write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
+    let ack: HelloAck = parse_json(&read_frame(&mut s).unwrap().1).unwrap();
+    let mut keys = SessionKeys::for_client(&pake.finish(&ack.pake_message).unwrap(), &client_nonce, &ack.host_nonce);
+    let mut confirm = Vec::new();
+    write_frame(&mut confirm, MessageKind::PairingConfirm, CLIENT_CONFIRM).unwrap();
+    s.write_all(&seal(&mut keys.send, &confirm).unwrap()).unwrap();
+    let mut reader = SealedReader::new();
+    reader.poll(&mut s, &mut keys.recv).unwrap().unwrap();
+    (s, keys)
+}
+
+#[test]
+fn oversized_message_from_a_paired_phone_ends_only_its_session() {
+    let host = start_host(100);
+    let (mut s, mut keys) = raw_pair(&host);
+    std::thread::sleep(Duration::from_millis(50));
+    let name = host.active.name().unwrap();
+    assert!(name.starts_with("Rawx") && name.len() == 64, "{name:?}");
+    let mut frame = Vec::new();
+    write_frame(&mut frame, MessageKind::InputEvent, &vec![b' '; 100 * 1024]).unwrap();
+    s.write_all(&seal(&mut keys.send, &frame).unwrap()).unwrap();
+    assert!(closed_within(&mut s, Duration::from_secs(3)));
+    wait_idle(&host);
+    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+}

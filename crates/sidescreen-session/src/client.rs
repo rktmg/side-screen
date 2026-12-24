@@ -1,9 +1,12 @@
 //! Phone side: connect, pair, feed the decoder and send input.
 
-use crate::{split, Receiver, Sender, HANDSHAKE_TIMEOUT, PEER_SILENCE_LIMIT, PING_INTERVAL};
+use crate::{
+    clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_MAC_MESSAGE, MAX_UNPAIRED_MESSAGE,
+    PEER_SILENCE_LIMIT, PING_INTERVAL,
+};
 use sidescreen_base::{bail, info, warn, Context, Result};
 use sidescreen_protocol::{
-    json_payload, parse_codec_config, parse_json, read_frame, write_frame, Hello, HelloAck,
+    json_payload, parse_codec_config, parse_json, read_frame_limited, write_frame, Hello, HelloAck,
     InputEvent, MessageKind, ProtocolErrorMessage, StreamResetMessage, VideoChunkAssembler,
     VideoChunkHeader, VideoConfig, VideoFrameHeader, VideoStreamReceiver, PROTOCOL_VERSION,
 };
@@ -66,15 +69,15 @@ pub fn connect(addr: SocketAddr, code: &str, device_name: &str, app_version: &st
         bail!("Can't reach the Mac. Check the cable, USB debugging, and that SideScreen is open on the Mac.");
     };
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
 
     let client_nonce = generate_nonce();
     let (pake, pake_message) = pake_start(code);
     let hello = Hello {
         protocol_version: PROTOCOL_VERSION,
         app_version: app_version.into(),
-        device_name: device_name.into(),
+        device_name: clean_name(device_name),
         client_nonce,
         pake_message,
     };
@@ -82,7 +85,8 @@ pub fn connect(addr: SocketAddr, code: &str, device_name: &str, app_version: &st
 
     // With an adb tunnel the connection opens even if nothing listens on the
     // Mac; it is then closed before any answer.
-    let Ok((kind, payload)) = read_frame(&mut stream) else {
+    let answer = read_frame_limited(&mut Until { stream: &stream, at: deadline }, MAX_UNPAIRED_MESSAGE);
+    let Ok((kind, payload)) = answer else {
         bail!("The Mac did not answer. Open SideScreen on the Mac and try again.");
     };
     if kind != MessageKind::HelloAck {
@@ -95,10 +99,9 @@ pub fn connect(addr: SocketAddr, code: &str, device_name: &str, app_version: &st
 
     let secret = pake.finish(&ack.pake_message)?;
     let keys = SessionKeys::for_client(&secret, &client_nonce, &ack.host_nonce);
-    let (mut sender, mut receiver) = split(stream, keys)?;
+    let (mut sender, mut receiver) = split(stream, keys, deadline)?;
     sender.send(MessageKind::PairingConfirm, CLIENT_CONFIRM)?;
 
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
         match receiver.recv() {
             Ok(Some((MessageKind::PairingConfirm, p))) if p == HOST_CONFIRM => break,
@@ -111,10 +114,12 @@ pub fn connect(addr: SocketAddr, code: &str, device_name: &str, app_version: &st
             Err(e) => bail!("Pairing failed: {e}"),
         }
     }
-    info!("Paired with {}", ack.host_name);
+    receiver.paired(MAX_MAC_MESSAGE)?;
+    let host_name = clean_name(&ack.host_name);
+    info!("Paired with {host_name}");
 
     let (tx, outgoing) = mpsc::sync_channel(512);
-    Ok(Connection { host_name: ack.host_name, remote: Remote { tx }, sender, receiver, outgoing })
+    Ok(Connection { host_name, remote: Remote { tx }, sender, receiver, outgoing })
 }
 
 impl Connection {
