@@ -213,9 +213,33 @@ if grep -hE "$OUR_CRASH" "$OUT/logcat.txt" "$OUT/logcat-cold-starts.txt"; then
 else
     pass "no crash or hang of SideScreen"
 fi
-# Prove that the check above would notice: crash the app on purpose, last.
+
+section "the navigation bar"
+# Another window gets the focus and gives it back.
+adb shell cmd statusbar expand-notifications || true
+sleep 3; in_front; adb shell cmd statusbar collapse || true
+bars_stay_away 11-after-notifications "after the notifications"
+adb shell input keyevent 3; sleep 3
+adb shell am start -n com.sidescreen.client/android.app.NativeActivity >/dev/null || true
+bars_stay_away 12-after-home "after leaving the app and coming back"
 adb root >/dev/null 2>&1 || true
 sleep 3; timeout 60 adb wait-for-device || true
+adb reverse tcp:54321 tcp:54321 || true
+came_back() { adb logcat -d -s SideScreen | grep -c "showed the system bars again" || true; }
+BEFORE=$(came_back)
+if show_the_bars "$API"; then
+    for _ in $(seq 20); do (($(came_back) > BEFORE)) && break; sleep 0.5; done
+    if (($(came_back) > BEFORE)); then
+        pass "the app notices when Android shows the bars"
+    else
+        fail "the app did not notice that Android shows the bars, or this test could not make Android show them"
+    fi
+    bars_stay_away 13-after-the-bars "after Android has shown the bars"
+else
+    skip "Android showing the bars by itself: only Android 9 and 10 take the flags away"
+fi
+
+# Prove that the check for crashes would notice one: crash the app, last.
 adb shell 'kill -SEGV $(pidof com.sidescreen.client)' || true
 sleep 8
 adb logcat -d >"$OUT/logcat-deliberate-crash.txt" || true

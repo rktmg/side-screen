@@ -24,20 +24,27 @@ static pthread_t ui_thread;
 
 /* ── ALooper ─────────────────────────────────────────────────────────── */
 typedef int (*Callback)(int, int, void *);
-typedef struct { int wake, fd; Callback cb; void *data; int input; } ALooper;
+typedef struct { int fd; Callback cb; void *data; } Watched;
+typedef struct { int wake, n; Watched w[4]; } ALooper;
 static __thread ALooper *mine;
-ALooper *ALooper_prepare(int o) { (void)o; if (!mine) { mine = calloc(1, sizeof *mine); mine->wake = eventfd(0, EFD_NONBLOCK); mine->fd = -1; } return mine; }
+ALooper *ALooper_prepare(int o) { (void)o; if (!mine) { mine = calloc(1, sizeof *mine); mine->wake = eventfd(0, EFD_NONBLOCK); } return mine; }
 ALooper *ALooper_forThread(void) { return mine; }
 void ALooper_acquire(ALooper *l) { (void)l; }
 void ALooper_wake(ALooper *l) { uint64_t v = 1; if (write(l->wake, &v, 8) < 0) {} }
-int ALooper_addFd(ALooper *l, int fd, int id, int ev, Callback cb, void *d) { (void)ev; CHECK(id == -2 && cb); l->cb = cb; l->data = d; l->fd = fd; return 1; }
-int ALooper_removeFd(ALooper *l, int fd) { CHECK(l->fd == fd); l->fd = -1; return 1; }
+int ALooper_addFd(ALooper *l, int fd, int id, int ev, Callback cb, void *d) { (void)ev; CHECK(id == -2 && cb && l->n < 4); l->w[l->n++] = (Watched){fd, cb, d}; return 1; }
+int ALooper_removeFd(ALooper *l, int fd) { int i = 0; while (i < l->n && l->w[i].fd != fd) i++; CHECK(i < l->n); l->w[i] = l->w[--l->n]; return 1; }
+/* Sleeps until something happens; returns whether `other` has news. */
+static int look(int ms, int other) {
+    struct pollfd p[6] = {{mine->wake, POLLIN, 0}, {other, POLLIN, 0}}; Watched w[4]; int n = mine->n; memcpy(w, mine->w, sizeof w);
+    for (int i = 0; i < n; i++) p[2 + i] = (struct pollfd){w[i].fd, POLLIN, 0};
+    poll(p, 2 + n, ms);
+    uint64_t v; if (p[0].revents) { if (read(mine->wake, &v, 8) < 0) {} }
+    for (int i = 0; i < n; i++) if (p[2 + i].revents) w[i].cb(w[i].fd, 1, w[i].data);
+    return p[1].revents;
+}
 int ALooper_pollOnce(int ms, int *a, int *b, void **c) {
     (void)a; (void)b; (void)c;
-    struct pollfd p[2] = {{mine->wake, POLLIN, 0}, {mine->fd, POLLIN, 0}};
-    poll(p, mine->fd >= 0 ? 2 : 1, ms);
-    uint64_t v; if (p[0].revents) { if (read(mine->wake, &v, 8) < 0) {} }
-    if (mine->fd >= 0 && p[1].revents) mine->cb(mine->fd, 1, mine->data);
+    look(ms, -1);
     return 0;
 }
 
@@ -173,6 +180,15 @@ void AMediaFormat_setInt32(void *f, const char *n, int v) { (void)f; (void)n; (v
 void AMediaFormat_setBuffer(void *f, const char *n, const void *d, size_t s) { (void)f; (void)n; (void)d; (void)s; }
 
 /* ── Java ────────────────────────────────────────────────────────────── */
+/* The flags of the app's window, which Android 9 and 10 also change:
+ * DisplayContent.updateSystemUiVisibility and View.updateLocalSystemUiVisibility. */
+enum { CLEARABLE = 1 | 2 | 4 };
+static int bar_flags, bar_wishes, bar_looks; static char bars[16] = "allow";
+static void set_bars(int flags) {
+    if (flags == bar_flags) return; /* View ignores what it already knows */
+    if ((flags ^ bar_flags) & 2) printf("NAVIGATION BAR %s\n", flags & 2 ? "hidden" : "shown");
+    bar_flags = flags; fflush(stdout);
+}
 static float density = 2.625, font_scale = 1; static int cut[4], reader_on, api = 28;
 typedef struct Obj { char cls[80]; char text[256]; int v[4]; struct Obj *child[64], *place; int n; uint8_t bytes[512]; } Obj;
 typedef struct { char name[48], sig[160]; } Id;
@@ -196,7 +212,7 @@ static void *method_id(void *e, void *c, const char *n, const char *s) {
     (void)e; (void)c; JAVA;
     if (!strcmp(n, "getDisplayCutout") && api < 28) return throw("java/lang/NoSuchMethodError");
     static const char *known[] = {
-        "getWindow()Landroid/view/Window;", "getDecorView()Landroid/view/View;", "setSystemUiVisibility(I)V",
+        "getWindow()Landroid/view/Window;", "getDecorView()Landroid/view/View;", "setSystemUiVisibility(I)V", "getSystemUiVisibility()I",
         "getResources()Landroid/content/res/Resources;", "getDisplayMetrics()Landroid/util/DisplayMetrics;",
         "getConfiguration()Landroid/content/res/Configuration;", "getRootWindowInsets()Landroid/view/WindowInsets;",
         "getDisplayCutout()Landroid/view/DisplayCutout;", "getSafeInsetLeft()I", "getSafeInsetTop()I", "getSafeInsetRight()I",
@@ -280,9 +296,15 @@ static void *call_object(void *e, Obj *o, Id *m, const Val *a) {
     return make(m->name);
 }
 static uint8_t call_bool(void *e, Obj *o, Id *m, const Val *a) { (void)e; (void)o; (void)m; (void)a; JAVA; return reader_on; }
-static int call_int(void *e, Obj *o, Id *m, const Val *a) { (void)e; (void)o; (void)a; JAVA; return cut[strstr(m->name, "Left") ? 0 : strstr(m->name, "Top") ? 1 : strstr(m->name, "Right") ? 2 : 3]; }
+static int call_int(void *e, Obj *o, Id *m, const Val *a) { (void)e; (void)o; (void)a; JAVA; if (!strcmp(m->name, "getSystemUiVisibility")) { bar_looks++; return bar_flags; } return cut[strstr(m->name, "Left") ? 0 : strstr(m->name, "Top") ? 1 : strstr(m->name, "Right") ? 2 : 3]; }
 static void call_void(void *e, Obj *o, Id *m, const Val *a) {
     (void)e; JAVA;
+    if (!strcmp(m->name, "setSystemUiVisibility")) {
+        CHECK(!strcmp(o->cls, "getDecorView")); bar_wishes++;
+        if (!strcmp(bars, "broken")) { throw("java/lang/IllegalStateException"); return; }
+        set_bars(a[0].i); if (!strcmp(bars, "insist")) set_bars(bar_flags & ~CLEARABLE);
+        return;
+    }
     if (!strcmp(m->name, "load")) { CHECK(!a[0].l); o->v[0] = 1; return; }
     if (!strcmp(m->name, "updateAAD")) { Obj *b = a[0].l; CHECK(b->n > 0 && b->n < 200); memcpy(o->text, b->bytes, b->n); return; }
     if (!strcmp(m->name, "init") && !strcmp(o->cls, "KeyGenerator")) { CHECK(!strcmp(((Obj *)a[0].l)->cls, "Spec")); o->v[0] = 1; return; }
@@ -357,10 +379,7 @@ int main(int argc, char **argv) {
     char line[512]; int started = 0, n = 0;
     /* Read bytes one at a time: stdio would hide input from poll(). */
     for (;;) {
-        struct pollfd p[3] = {{0, POLLIN, 0}, {mine->wake, POLLIN, 0}, {mine->fd, POLLIN, 0}};
-        poll(p, mine->fd >= 0 ? 3 : 2, -1);
-        if (mine->fd >= 0 && p[2].revents) mine->cb(mine->fd, 1, mine->data);
-        if (!p[0].revents) continue;
+        if (!look(-1, 0)) continue;
         if (read(0, line + n, 1) <= 0) break;
         if (line[n] != '\n') { if (n < 510) n++; continue; }
         line[n] = 0; n = 0;
@@ -374,9 +393,18 @@ int main(int argc, char **argv) {
             if (started) cb.configuration(&a);
         } else if (!strcmp(c, "api")) sscanf(line, "%*s %d", &api);
         else if (!strcmp(c, "keystore")) sscanf(line, "%*s %15s", keystore);
-        else if (!strcmp(c, "start")) { create(&a, NULL, 0); cb.queue_created(&a, &queue); cb.window_created(&a, &window_object); cb.focus(&a, 1); started = 1; }
-        else if (!strcmp(c, "hide")) cb.window_destroyed(&a, &window_object);
-        else if (!strcmp(c, "show")) cb.window_created(&a, &window_object);
+        else if (!strcmp(c, "start")) { create(&a, NULL, 0); if (cb.resume) cb.resume(&a); cb.queue_created(&a, &queue); cb.window_created(&a, &window_object); cb.focus(&a, 1); started = 1; }
+        else if (!strcmp(c, "hide")) { if (cb.pause) cb.pause(&a); cb.focus(&a, 0); set_bars(bar_flags & ~CLEARABLE); /* home shows them */ cb.window_destroyed(&a, &window_object); }
+        else if (!strcmp(c, "show")) { if (cb.resume) cb.resume(&a); cb.window_created(&a, &window_object); cb.focus(&a, 1); }
+        else if (!strcmp(c, "resume")) { if (cb.resume) cb.resume(&a); }
+        else if (!strcmp(c, "pause")) { if (cb.pause) cb.pause(&a); }
+        else if (!strcmp(c, "focus")) { sscanf(line, "%*s %d", &i[0]); cb.focus(&a, i[0]); }
+        else if (!strcmp(c, "bars")) { /* take: once; insist: always; broken: Java throws; allow; or just look */
+            sscanf(line, "%*s %399s", s);
+            if (!strcmp(s, "take")) set_bars(bar_flags & ~CLEARABLE);
+            else if (s[0]) { CHECK(strlen(s) < sizeof bars); strcpy(bars, s); }
+            printf("BARS flags %d wishes %d looks %d\n", bar_flags, bar_wishes, bar_looks);
+        }
         else if (!strcmp(c, "down") || !strcmp(c, "move") || !strcmp(c, "up") || !strcmp(c, "hover")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, c[0] == 'd' ? 0 : c[0] == 'u' ? 1 : c[0] == 'm' ? 2 : 7, 0, x, y}); }
         else if (!strcmp(c, "tap")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, 0, 0, x, y}); send_event((AInputEvent){2, 1, 0, x, y}); }
         else if (!strcmp(c, "key")) { sscanf(line, "%*s %d", &i[0]); send_event((AInputEvent){1, 0, i[0], 0, 0}); send_event((AInputEvent){1, 1, i[0], 0, 0}); }

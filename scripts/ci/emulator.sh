@@ -79,6 +79,28 @@ same_screen() { # screenshot, expected, minimum similarity
     above "$s" "$3" || fail "$1 does not look like $2"
 }
 
+# The app fills the screen again: a navigation bar would be in the picture.
+bars_stay_away() { # name of the screenshot, after what
+    local before=$FAILED
+    FAILED=0
+    wait_screen "$1" available
+    if ((FAILED)); then fail "the screen is not filled $2"; else pass "the screen is filled $2"; FAILED=$before; fi
+}
+
+# Make Android 9 or 10 take the flags for hiding the bars away from the app.
+# The window manager does that whenever the system UI, which has just reported
+# hidden bars, reports visible ones; here both reports come from this script.
+# The numbers are the place of statusBarVisibilityChanged in IWindowManager.
+show_the_bars() { # API; needs root
+    local call
+    case $1 in
+    28) call="66" ;;
+    29) call="59 i32 0" ;; # the first argument is the display
+    *) return 1 ;;
+    esac
+    for flags in 6 0; do adb shell service call window $call i32 $flags; done
+}
+
 # Slow emulators need time: poll until the expected screen is there.
 wait_screen() { # name, expected
     for _ in $(seq 20); do

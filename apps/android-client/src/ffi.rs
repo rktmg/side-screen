@@ -2,7 +2,7 @@
 //! Signatures follow the NDK headers for API level 26.
 #![allow(non_snake_case)]
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_long, c_void};
 
 macro_rules! opaque {
     ($($name:ident),*) => { $(#[repr(C)] pub struct $name { _private: [u8; 0] })* };
@@ -107,6 +107,28 @@ pub struct AHardwareBufferDesc {
 extern "C" {
     /// bionic libc
     pub fn __system_property_get(name: *const c_char, value: *mut c_char) -> i32;
+    pub fn timerfd_create(clock: i32, flags: i32) -> i32;
+    pub fn timerfd_settime(fd: i32, flags: i32, new: *const TimerSpec, old: *mut TimerSpec) -> i32;
+    pub fn read(fd: i32, buffer: *mut c_void, size: usize) -> isize;
+}
+
+pub const CLOCK_MONOTONIC: i32 = 1;
+pub const TFD_NONBLOCK: i32 = 0o4000;
+pub const TFD_CLOEXEC: i32 = 0o2000000;
+
+/// `timespec`; both fields are `long` on every Android and 64-bit Linux.
+#[repr(C)]
+#[derive(Default)]
+pub struct Timespec {
+    pub seconds: c_long,
+    pub nanoseconds: c_long,
+}
+/// `itimerspec`
+#[repr(C)]
+#[derive(Default)]
+pub struct TimerSpec {
+    pub interval: Timespec,
+    pub value: Timespec,
 }
 
 // ── libmediandk ───────────────────────────────────────────────────────────

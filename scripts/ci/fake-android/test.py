@@ -480,6 +480,83 @@ def first_sizes():
         phone.end()
 
 
+def system_bars():
+    """The navigation bar stays away, although Android 9 and 10 now and then
+    forget that it should. A user can bring it back by swiping; Android keeps
+    the flags then, so there is nothing to see here."""
+    name = "system bars"
+    phone = Phone("bars-hidden")
+    phone.shows("no-cable")
+
+    def state(change=""):
+        line = next(l for l in phone.do(f"bars {change}") if l.startswith("BARS"))
+        flags, wishes, looks = map(int, line.split()[2::2])
+        return flags & 6 == 6, wishes, looks
+
+    message = "Android showed the system bars again"
+    messages = lambda: sum(message in l for l in phone.log)
+    result(state()[0], f"{name}: hidden from the start")
+    result(messages() == 0, f"{name}: which is nothing to report")
+
+    before = state()
+    time.sleep(3.2)
+    hidden, wishes, looks = state()
+    result(hidden and wishes == before[1] and 2 <= looks - before[2] <= 4, f"{name}: only looked at while nothing happens, once per second")
+
+    # What a late report of the system UI does on Android 9.
+    result(not state("take")[0], f"{name}: Android 9 takes the flags away")
+    result(wait(lambda: state()[0], 2.5), f"{name}: the navigation bar goes away again by itself")
+    result(messages() == 1, f"{name}: and the log says so")
+    state("take")
+    result(wait(lambda: state()[0], 2.5), f"{name}: also the next time")
+
+    # Another window in front, such as the notifications, decides itself.
+    phone.do("focus 0")
+    _, wishes, looks = state("take")
+    time.sleep(2.5)
+    hidden, *now = state()
+    result(not hidden and now == [wishes, looks], f"{name}: left alone under another window")
+    phone.do("focus 1")
+    result(state()[0], f"{name}: hidden at once when the focus comes back")
+
+    # Paused without losing the focus, and resumed without getting it again.
+    phone.do("pause")
+    _, wishes, looks = state("take")
+    time.sleep(2.5)
+    hidden, *now = state()
+    result(not hidden and now == [wishes, looks], f"{name}: left alone while paused")
+    phone.do("resume")
+    result(state()[0], f"{name}: hidden at once on resuming")
+    phone.do("hide")
+    result(not state()[0], f"{name}: the home screen shows them")
+    phone.do("show")
+    result(state()[0], f"{name}: hidden at once when the app is opened again")
+
+    # A divided screen: Android insists on the bars, so do not fight.
+    _, wishes, _ = state("insist")
+    said = messages()
+    state("take")
+    time.sleep(9)
+    more = state()[1] - wishes
+    result(2 <= more <= 5, f"{name}: asks less and less often while Android insists on them ({more} times in 9 s)")
+    result(messages() - said == more, f"{name}: every time is in the log")
+    state("allow")
+    result(wait(lambda: state()[0], 9), f"{name}: hidden once Android allows it")
+    phone.do("focus 0")
+    phone.do("focus 1")  # back to looking every second
+
+    # Errors are reported, once, and are not the end of it.
+    state("broken")
+    state("take")
+    result(phone.says("Android refused to hide the system bars", 3), f"{name}: an error is reported")
+    time.sleep(3.5)
+    result(sum("refused to hide" in l for l in phone.log) == 1, f"{name}: once")
+    phone.shows("no-cable")
+    state("allow")
+    result(wait(lambda: state()[0], 9), f"{name}: hidden after the error is gone")
+    phone.end()
+
+
 def screen_reader():
     name = "screen reader"
     phone = Phone("reader", reader=1)
@@ -523,6 +600,7 @@ refusals()
 storage()
 changes()
 first_sizes()
+system_bars()
 screen_reader()
 for directory, _, files in os.walk(DATA):
     for f in files:

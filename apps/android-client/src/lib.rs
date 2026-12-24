@@ -10,6 +10,7 @@ mod accessibility;
 mod app;
 mod ffi;
 mod gl;
+mod immersive;
 mod jni;
 mod keystore;
 mod system;
@@ -66,6 +67,8 @@ struct Instance {
     glue: Arc<Glue>,
     /// Used on the UI thread only.
     views: RefCell<accessibility::Views>,
+    /// Used on the UI thread only.
+    bars: RefCell<immersive::Bars>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -107,17 +110,32 @@ unsafe extern "C" fn queue_destroyed(a: *mut ANativeActivity, _: *mut AInputQueu
     unsafe { instance(a) }.glue.handover.request(|r| r.queue = null_mut());
 }
 unsafe extern "C" fn focus_changed(a: *mut ANativeActivity, focused: i32) {
-    if focused != 0 {
-        unsafe {
-            system::hide_system_bars(a);
+    unsafe {
+        instance(a).bars.borrow_mut().set_focused(a, focused != 0);
+        if focused != 0 {
             request(a, |_| {}); // a screen reader may have been switched on
         }
     }
 }
+unsafe extern "C" fn resumed(a: *mut ANativeActivity) {
+    unsafe { instance(a).bars.borrow_mut().set_resumed(a, true) };
+}
+unsafe extern "C" fn paused(a: *mut ANativeActivity) {
+    unsafe { instance(a).bars.borrow_mut().set_resumed(a, false) };
+}
+unsafe extern "C" fn bars_tick(_: i32, _: i32, activity: *mut c_void) -> i32 {
+    let a = activity.cast();
+    // Safety: the looper calls this on the UI thread, until `destroy`.
+    unsafe { instance(a).bars.borrow_mut().tick(a) };
+    1
+}
 unsafe extern "C" fn destroy(a: *mut ANativeActivity) {
     info!("Activity destroyed");
     let mut instance = unsafe { Box::from_raw((*a).instance.cast::<Instance>()) };
-    unsafe { instance.views.get_mut().stop(a) };
+    unsafe {
+        instance.views.get_mut().stop(a);
+        instance.bars.get_mut().stop();
+    }
     instance.glue.handover.quit(NOTHING);
     if let Some(t) = instance.thread.take() {
         let _ = t.join();
@@ -146,13 +164,19 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(activity: *mut ANativeActivity
         c.on_native_window_redraw_needed = Some(window_changed);
         c.on_input_queue_created = Some(queue_created);
         c.on_input_queue_destroyed = Some(queue_destroyed);
+        c.on_resume = Some(resumed);
+        c.on_pause = Some(paused);
         c.on_window_focus_changed = Some(focus_changed);
         c.on_configuration_changed = Some(configuration_changed);
         c.on_destroy = Some(destroy);
     }
 
     let (screen_reader, mut views) = accessibility::channel();
-    unsafe { views.start(activity, screen_reader_wake) };
+    let mut bars = immersive::Bars::new();
+    unsafe {
+        views.start(activity, screen_reader_wake);
+        bars.start(activity, bars_tick);
+    }
     let glue = Arc::new(Glue {
         handover: Handover::new(NOTHING),
         environment: Mutex::new(unsafe { system::environment(activity) }),
@@ -175,5 +199,5 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(activity: *mut ANativeActivity
         warn!("cannot start the UI thread: {e}");
         glue.handover.finish();
     }
-    unsafe { (*activity).instance = Box::into_raw(Box::new(Instance { glue, views: RefCell::new(views), thread: thread.ok() })).cast() };
+    unsafe { (*activity).instance = Box::into_raw(Box::new(Instance { glue, views: RefCell::new(views), bars: RefCell::new(bars), thread: thread.ok() })).cast() };
 }

@@ -7,7 +7,7 @@ use sidescreen_ui::Metrics;
 
 /// LAYOUT_STABLE | LAYOUT_HIDE_NAVIGATION | LAYOUT_FULLSCREEN |
 /// HIDE_NAVIGATION | FULLSCREEN | IMMERSIVE_STICKY
-const FLAGS: i32 = 0x100 | 0x200 | 0x400 | 0x2 | 0x4 | 0x1000;
+pub const FLAGS: i32 = 0x100 | 0x200 | 0x400 | 0x2 | 0x4 | 0x1000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Environment {
@@ -28,14 +28,24 @@ fn decor_view(jni: &Jni, activity: Object) -> Option<Object> {
     jni.get(window, c"getDecorView", c"()Landroid/view/View;", &[])
 }
 
+/// `None` if Android refused.
+///
 /// # Safety
 /// Must be called on the activity's UI thread with a valid activity.
-pub unsafe fn hide_system_bars(activity: *mut ANativeActivity) {
+pub unsafe fn hide_system_bars(activity: *mut ANativeActivity) -> Option<()> {
     unsafe {
         Jni::with(activity, |jni, a| {
             jni.run(decor_view(jni, a)?, c"setSystemUiVisibility", c"(I)V", &[int(FLAGS)])
         })
-    };
+    }
+}
+
+/// What is left of [`FLAGS`].
+///
+/// # Safety
+/// Must be called on the activity's UI thread with a valid activity.
+pub unsafe fn bar_flags(activity: *mut ANativeActivity) -> Option<i32> {
+    unsafe { Jni::with(activity, |jni, a| jni.get_int(decor_view(jni, a)?, c"getSystemUiVisibility")) }
 }
 
 /// # Safety

@@ -43,6 +43,8 @@ class Phone:
             self.say(f"{m[1]} SideScreen: {m[2]}") if m else answers.append(line)
 
     def do(self, command):
+        if not self.running():
+            return []
         n = len(self.answers)
         try:
             self.p.stdin.write((command + "\n").encode())
@@ -71,6 +73,8 @@ class Phone:
         first = {"tiny window": (1, 1), "stuck window": (1, 1) if cold else (w, h), "bars at first": (w - 126, h) if w > h else (w, h - 126)}
         self.do("size %d %d" % first.get(self.trouble, self.size))
         self.do("start")
+        if self.trouble == "bars come back":
+            threading.Timer(2.0, self.do, ("bars take",)).start()
         if self.trouble in ("tiny window", "bars at first"):
             threading.Timer(2.5, self.resize).start()
 
@@ -107,9 +111,27 @@ class Phone:
             frame = numpy.array(Image.fromarray(frame).resize((int(x1 - x0), int(y1 - y0))))
             part = shot[y0:y1, x0:x1]
             part[blue[y0:y1, x0:x1]] = frame[blue[y0:y1, x0:x1]]
+        if self.api <= 29 and not self.bar_flags() & 2:
+            shot = numpy.array(self.navigation_bar(Image.fromarray(shot)))
         out = io.BytesIO()
         Image.fromarray(shot).save(out, "PNG", compress_level=1)
         return out.getvalue()
+
+    def bar_flags(self):
+        line = next((l for l in self.do("bars") if l.startswith("BARS")), "BARS flags 0")
+        return int(line.split()[2])
+
+    def navigation_bar(self, shot):
+        """As Android 9 draws it over the app: 48 dp wide, with three buttons."""
+        from PIL import ImageDraw
+
+        w, h = shot.size
+        draw = ImageDraw.Draw(shot)
+        draw.rectangle((w - 126, 0, w, h) if w > h else (0, h - 126, w, h), fill=(0, 0, 0))
+        for i in (1, 2, 3):
+            x, y = (w - 63, h * i / 4 + (i - 2) * 30) if w > h else (w * i / 4 + (i - 2) * 30, h - 63)
+            draw.ellipse((x - 20, y - 20, x + 20, y + 20), outline=(255, 255, 255), width=5)
+        return shot
 
     def adb(self, a):
         """Returns the output, or None if the command fails."""
@@ -155,7 +177,14 @@ class Phone:
         if text == "dumpsys window displays":
             return "  Display: mDisplayId=0\r\n    init=1080x2400 420dpi cur=%dx%d app=1080x2274\r\n" % self.size
         if text == "dumpsys window":
-            return "  mCurrentFocus=Window{1 u0 com.sidescreen.client/android.app.NativeActivity}\r\n"
+            return "  mCurrentFocus=Window{1 u0 com.sidescreen.client/android.app.NativeActivity}\r\n    mLastSystemUiFlags=0x%x\r\n" % self.bar_flags()
+        if text.startswith("cmd statusbar"):
+            self.do("focus " + str(int(a[2] == "collapse")))
+            return ""
+        if text.startswith("service call window"):
+            if a[-1] == "0":
+                self.do("bars take")
+            return "Result: Parcel(00000000    '....')\n"
         if text == "exec-out screencap -p":
             return self.screenshot()
         if a[0] == "pidof":

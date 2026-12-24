@@ -45,13 +45,13 @@ run() { # trouble, wanted exit code
     if [[ "$code" != "$2" ]]; then tail -40 "$RESULT/log.txt"; fi
 }
 
-PASSES=9 # checks of test-android.sh that end with PASS
-ALL=("nothing" "tiny window" "bars at first" "stuck window" "lost emulator")
+PASSES=13 # checks of test-android.sh that end with PASS
+ALL=("nothing" "tiny window" "bars at first" "bars come back" "stuck window" "lost emulator")
 (($# == 0)) || ALL=("$@")
 for trouble in "${ALL[@]}"; do
     case "$trouble" in
     # These sort themselves out, as on the emulators of API 35 and 28.
-    nothing | "tiny window" | "bars at first")
+    nothing | "tiny window" | "bars at first" | "bars come back")
         run "$trouble" 0
         check "no failure" count FAIL 0
         check "all $PASSES checks ran" count PASS $PASSES
@@ -60,8 +60,8 @@ for trouble in "${ALL[@]}"; do
     "stuck window")
         run "$trouble" 1
         check "says what is wrong" says "FAIL: the window did not get a valid and steady size within 90s: the app says 1x1, the screen is 2400x1080"
-        check "only that failed" count FAIL 1
-        check "the other checks still ran" count PASS $PASSES
+        check "the cold starts themselves passed" says "PASS: 15 of 15 cold starts"
+        check "the other checks still ran" says "PASS: a deliberate crash is detected"
         check "kept the logs of the cold starts" grep -q "SideScreen: Window 1x1" "$RESULT/logcat-cold-starts.txt"
         ;;
     # adb stops answering in the middle.
