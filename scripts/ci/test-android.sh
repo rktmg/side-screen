@@ -8,18 +8,27 @@ SDK="$ANDROID_HOME"
 IMAGE="system-images;android-$API;google_apis;x86_64"
 export PATH="$SDK/platform-tools:$SDK/emulator:$(ls -d "$SDK"/cmdline-tools/*/bin | tail -1):$PATH"
 
+# avdmanager and emulator otherwise disagree about where devices live.
+export ANDROID_USER_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
 sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
 (yes || true) | sdkmanager --install "$IMAGE" emulator platform-tools >/dev/null
 echo no | avdmanager create avd -n test -k "$IMAGE" -d pixel_6 --force >/dev/null
-sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
+sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
 ffmpeg -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 4 -pix_fmt yuv420p -c:v libx264 \
     -profile:v main -bf 0 -g 60 -bsf:v h264_mp4toannexb "$OUT/video.h264"
 cargo build -q --release --locked --example replay -p sidescreen-session
 
 emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 >"$OUT/emulator.log" 2>&1 &
-adb wait-for-device
-timeout 400 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done'
+EMULATOR=$!
+for _ in $(seq 200); do
+    [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] && break
+    kill -0 $EMULATOR 2>/dev/null || { echo "emulator died"; tail -30 "$OUT/emulator.log"; exit 1; }
+    sleep 2
+done
+echo "booted after ${SECONDS}s"
 adb shell settings put global window_animation_scale 0
 adb shell settings put secure immersive_mode_confirmations confirmed # no one-time system hint
 adb shell input keyevent 82 || true
@@ -38,7 +47,7 @@ fail() { echo "FAIL: $*"; FAILED=1; }
 same_screen() { # screenshot, expected, minimum similarity
     local s; s=$(ffmpeg -hide_banner -i "$OUT/$1.png" -i "$OUT/expected/$2.ppm" -lavfi "[0]format=rgb24[a];[1]format=rgb24[b];[a][b]ssim" -f null - 2>&1 | grep -oE 'All:[0-9.]+' | cut -d: -f2)
     echo "similarity $1 / $2: ${s:-none}"
-    awk "BEGIN{exit !(${s:-0} >= $3)}" || fail "$1 does not look like $2"
+    awk "BEGIN{exit !(${s:-0} > $3)}" || fail "$1 does not look like $2"
 }
 # The video area must match one of the frames that were sent.
 shows_video() { # screenshot
@@ -47,7 +56,7 @@ shows_video() { # screenshot
         "[1]crop=$vw:$vh,scale=640:360,format=yuv420p[b];[0]scale=640:360,format=yuv420p[a];[a][b]ssim=stats_file=-:shortest=1" \
         -f null - 2>/dev/null | grep -oE 'All:[0-9.]+' | cut -d: -f2 | sort -n | tail -1)
     echo "best match of $1 with a sent frame: ${s:-none}"
-    awk "BEGIN{exit !(${s:-0} >= 0.85)}" || fail "$1 does not show the video"
+    awk "BEGIN{exit !(${s:-0} > 0.95)}" || fail "$1 does not show the video"
 }
 shot() { adb exec-out screencap -p >"$OUT/$1.png"; }
 adb install -r "$APK"
@@ -81,11 +90,11 @@ cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video do
 # "Disconnect" in the dialog, at (378, 266) on the UI's 960x440 grid.
 read -r X Y <<<"$(awk "BEGIN{s=$W/960; if ($H/440 < s) s=$H/440; print int(($W-960*s)/2+378*s), int(($H-440*s)/2+266*s)}")"
 adb shell input tap $X $Y; sleep 3; shot 8-disconnected
-same_screen 1-start start 0.97
-same_screen 3-wrong-code wrong-code 0.97
+same_screen 1-start start 0.99
+same_screen 3-wrong-code wrong-code 0.99
 shows_video 4-streaming
 shows_video 6-resumed
-same_screen 8-disconnected disconnected 0.97
+same_screen 8-disconnected disconnected 0.99
 adb shell pidof com.sidescreen.client || fail "the app is not running"
 adb logcat -d >"$OUT/logcat.txt"
 grep -E "SideScreen|FATAL|DEBUG  :|AndroidRuntime" "$OUT/logcat.txt" | tail -60

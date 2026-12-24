@@ -46,13 +46,28 @@ jobs:
         with:
           name: SideScreen-macos
           path: dmg
-      - run: brew list ffmpeg >/dev/null 2>&1 || brew install --quiet ffmpeg
       - run: bash scripts/ci/test-macos.sh dmg/*.dmg
+        timeout-minutes: 10
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: test-${{ matrix.os }}
           path: test-output
+
+  macos-verify:
+    name: Check the recorded Mac streams
+    needs: macos-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-macos-*
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+      - run: |
+          for dir in test-macos-*; do
+            echo "== $dir"; bash scripts/ci/verify-macos.sh "$dir"
+          done
 
   android:
     name: Android APK
