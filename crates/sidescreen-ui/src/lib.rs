@@ -83,8 +83,8 @@ pub enum Button {
 pub enum Action {
     /// The user chose this Mac.
     Connect(MacId),
-    /// The user confirmed the number.
-    Confirm,
+    /// The user confirmed this number.
+    Confirm(String),
     /// Stop comparing, connecting or reconnecting.
     Cancel,
     Forget(MacId),
@@ -518,9 +518,9 @@ impl Ui {
             }
             (Button::Matches, Screen::Comparing { number, confirmed: false }) => {
                 let number = number.clone();
-                self.go_to(Screen::Comparing { number, confirmed: true });
+                self.go_to(Screen::Comparing { number: number.clone(), confirmed: true });
                 self.announcement = Some("Now click Allow on the Mac".into());
-                Some(Action::Confirm)
+                Some(Action::Confirm(number))
             }
             (Button::Cancel, Screen::Comparing { .. } | Screen::Connecting | Screen::Reconnecting) => {
                 self.go_to(Screen::Devices);
@@ -863,7 +863,7 @@ mod tests {
         u.show_number("MacBook", "482913");
         assert!(says(&u, "4 8 2 9 1 3"));
         assert_eq!(u.enter(), None, "Enter alone must not confirm");
-        assert_eq!(tap(&mut u, Button::Matches), Some(Action::Confirm));
+        assert_eq!(tap(&mut u, Button::Matches), Some(Action::Confirm("482913".into())));
         assert!(says(&u, "Click Allow on MacBook") && says(&u, "4 8 2 9 1 3"));
         assert_eq!(u.position_of(Button::Matches), None, "confirmed only once");
         assert_eq!(tap(&mut u, Button::Cancel), Some(Action::Cancel));

@@ -242,18 +242,37 @@ impl FromJson for HostInfo {
 /// "The numbers match" from one of the two users, or why there is no trust.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustAnswer {
-    pub accepted: bool,
-    pub message:  String,
+    pub accepted:     bool,
+    pub message:      String,
+    /// If accepted, the proof of which number this side's user confirmed.
+    pub confirmation: Vec<u8>,
+}
+
+impl TrustAnswer {
+    pub fn yes(confirmation: &[u8; 32]) -> Self {
+        Self { accepted: true, message: String::new(), confirmation: confirmation.to_vec() }
+    }
+    pub fn no(message: &str) -> Self {
+        Self { accepted: false, message: message.into(), confirmation: Vec::new() }
+    }
 }
 
 impl ToJson for TrustAnswer {
     fn to_json(&self) -> Value {
-        Value::object(vec![("accepted", self.accepted.into()), ("message", self.message.as_str().into())])
+        Value::object(vec![
+            ("accepted", self.accepted.into()),
+            ("message", self.message.as_str().into()),
+            ("confirmation", hex_encode(&self.confirmation).into()),
+        ])
     }
 }
 impl FromJson for TrustAnswer {
     fn from_json(v: &Value) -> Result<Self, SchemaError> {
-        Ok(Self { accepted: bool_field(v, "accepted")?, message: str_field(v, "message")? })
+        Ok(Self {
+            accepted:     bool_field(v, "accepted")?,
+            message:      str_field(v, "message")?,
+            confirmation: bytes_field(v, "confirmation")?,
+        })
     }
 }
 
@@ -875,7 +894,8 @@ mod tests {
         roundtrip(HelloAck { protocol_version: PROTOCOL_VERSION, accepted: true, message: String::new(), handshake: vec![7; 96] });
         roundtrip(DeviceInfo { name: "सीताको \"phone\"".into(), app_version: "0.5".into() });
         roundtrip(HostInfo { name: "Ram's MacBook Pro".into(), trusted: true, busy: false });
-        roundtrip(TrustAnswer { accepted: false, message: "No.".into() });
+        roundtrip(TrustAnswer::no("No."));
+        roundtrip(TrustAnswer::yes(&[7; 32]));
     }
     #[test]
     fn hello_rejects_bad_fields_and_accepts_version_4() {

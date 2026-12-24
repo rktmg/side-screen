@@ -21,7 +21,7 @@ pub struct ApprovalWindow {
     title: Id,
     number: Id,
     allow: Id,
-    shown: Mutex<Option<(u64, Instant)>>,
+    shown: Mutex<Option<(Question, Instant)>>,
 }
 
 // Safety: the object pointers are only used on the main thread.
@@ -66,17 +66,17 @@ impl ApprovalWindow {
     pub unsafe fn update(&self, question: Option<&Question>) {
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            match (question, *shown) {
+            match (question, &*shown) {
                 (None, None) => {}
                 (None, Some(_)) => {
                     *shown = None;
                     msg![self.window, "orderOut:", null_mut() => Id; ()];
                 }
-                (Some(q), Some((id, since))) if q.id == id => {
+                (Some(q), Some((old, since))) if q == old => {
                     msg![self.allow, "setEnabled:", i8::from(since.elapsed() >= SETTLE) => i8; ()];
                 }
                 (Some(q), _) => {
-                    *shown = Some((q.id, Instant::now()));
+                    *shown = Some((q.clone(), Instant::now()));
                     set_text(self.title, &format!("“{}” is connected by USB and wants to show and control this Mac.", q.device));
                     let (left, right) = q.number.split_at(q.number.len() / 2);
                     set_text(self.number, &format!("{left} {right}"));
@@ -93,9 +93,9 @@ impl ApprovalWindow {
 
     /// The question on screen, for the buttons. `None` if there is none or if
     /// "Allow" is not active yet.
-    pub fn answerable(&self, allow: bool) -> Option<u64> {
-        let shown = *self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        shown.filter(|(_, since)| !allow || since.elapsed() >= SETTLE).map(|(id, _)| id)
+    pub fn answerable(&self, allow: bool) -> Option<Question> {
+        let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        shown.as_ref().filter(|(_, since)| !allow || since.elapsed() >= SETTLE).map(|(q, _)| q.clone())
     }
 }
 

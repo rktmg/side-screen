@@ -2,7 +2,7 @@
 
 use crate::{
     clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_MAC_MESSAGE, MAX_SMALL_MESSAGE,
-    PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_TIMEOUT,
+    PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
 };
 use sidescreen_base::{info, warn, Context, Error, Result};
 use sidescreen_protocol::{
@@ -10,13 +10,13 @@ use sidescreen_protocol::{
     InputEvent, MessageKind, ProtocolErrorMessage, StreamResetMessage, TrustAnswer, VideoChunkAssembler,
     VideoChunkHeader, VideoConfig, VideoFrameHeader, VideoStreamReceiver, PROTOCOL_VERSION,
 };
-use sidescreen_security::trust::{commitment_matches, comparison_number, Nonce};
+use sidescreen_security::trust::{commitment_matches, Comparison, Nonce, Side};
 use sidescreen_security::{generate_nonce, handshake, Identity, PublicKey, Secured};
 use sidescreen_video::Codec;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub use sidescreen_protocol::HostInfo;
@@ -114,13 +114,18 @@ enum Outgoing {
 pub enum Event {
     /// The Mac's name or state changed.
     Host(HostInfo),
-    /// Show this number; the user compares it with the Mac's screen and
-    /// answers with [`Remote::answer`].
-    Number(String),
+    /// Show this number. If the user says that the Mac shows the same, call
+    /// [`Remote::confirm`] with it, otherwise [`Remote::disconnect`].
+    Number(Comparison),
     /// Both users confirmed the number. Remember the Mac now.
     Trusted,
-    /// There will be no trust this time. The connection stays.
-    TrustFailed(String),
+    /// There will be no trust this time, and the connection ends: a connection
+    /// has room for one attempt only.
+    TrustFailed {
+        why: String,
+        /// False if the Mac did not even begin, so nothing could be guessed.
+        attempted: bool,
+    },
     /// The Mac accepted the request to show its screen.
     Streaming,
 }
@@ -134,10 +139,25 @@ pub struct Remote {
 
 #[derive(Default)]
 struct Shared {
-    /// The user on the phone confirmed the number.
-    confirmed: AtomicBool,
+    trust: Mutex<User>,
     /// Video is wanted. Before that, none is accepted.
     started: AtomicBool,
+}
+
+/// What the user on the phone did about trust on this connection.
+#[derive(Default)]
+struct User {
+    /// When they asked for it. Never reset: one attempt per connection.
+    asked: Option<Instant>,
+    /// The number on the screen.
+    shown: Option<Comparison>,
+    confirmed: bool,
+}
+
+impl Shared {
+    fn user(&self) -> MutexGuard<'_, User> {
+        self.trust.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl Remote {
@@ -145,16 +165,28 @@ impl Remote {
         let _ = self.tx.try_send(Outgoing::Control(kind, payload));
     }
 
-    /// Ask the Mac for mutual trust. A number follows, or a refusal.
+    /// Ask the Mac for mutual trust. A number follows, or a refusal. Only call
+    /// this because the user wants it. Works once per connection.
     pub fn request_trust(&self) {
-        self.shared.confirmed.store(false, Ordering::Release);
+        let mut user = self.shared.user();
+        if user.asked.is_some() {
+            warn!("trust was requested on this connection already");
+            return;
+        }
+        user.asked = Some(Instant::now());
         self.control(MessageKind::TrustRequest, Vec::new());
     }
 
-    /// The user's answer to [`Event::Number`].
-    pub fn answer(&self, accepted: bool) {
-        self.shared.confirmed.store(accepted, Ordering::Release);
-        let answer = TrustAnswer { accepted, message: String::new() };
+    /// The user has seen this number on both screens. Ignored unless it is the
+    /// one that this connection has shown.
+    pub fn confirm(&self, seen: &Comparison) {
+        let mut user = self.shared.user();
+        if user.shown.as_ref() != Some(seen) || user.confirmed {
+            warn!("ignoring the confirmation of a number that is not shown");
+            return;
+        }
+        user.confirmed = true;
+        let answer = TrustAnswer::yes(seen.confirmation(Side::Phone));
         self.control(MessageKind::TrustAnswer, json_payload(&answer).unwrap_or_default());
     }
 
@@ -342,15 +374,33 @@ fn write_loop(sender: &mut Sender, outgoing: &mpsc::Receiver<Outgoing>) -> bool 
 }
 
 /// The phone's side of getting to know a Mac, see `sidescreen_security::trust`.
+/// It only ever moves forward, so there is one attempt per connection.
 enum Trust {
+    /// Nothing from the Mac yet. Whether it may begin is up to the user.
     Idle,
-    Committed { commitment: [u8; 32], my_nonce: Nonce },
+    Committed { commitment: [u8; 32], my_nonce: Nonce, until: Instant },
     /// The number is on both screens.
-    Shown { mac_confirmed: bool, until: Instant },
+    Shown { comparison: Comparison, mac_confirmed: bool, until: Instant },
+    /// Both confirmed.
+    Done,
+}
+
+/// Whether the connection goes on.
+#[derive(PartialEq, Eq)]
+enum Next {
+    Continue,
+    End,
+}
+
+/// The Mac did something that the genuine app never does.
+fn breach(what: &str) -> Failure {
+    warn!("breach of the protocol: {what}");
+    Failure::new(Problem::Other, "The connection is not secure. Unplug the cable and try again.")
 }
 
 impl Trust {
-    /// Handle one of the Mac's messages about trust.
+    /// Handle one of the Mac's messages about trust. Every message has exactly
+    /// one place; anywhere else it ends the connection.
     fn on_message(
         &mut self,
         kind: MessageKind,
@@ -358,51 +408,64 @@ impl Trust {
         transcript: &[u8; 32],
         remote: &Remote,
         events: &mut dyn FnMut(Event),
-    ) -> Result<(), Failure> {
-        let malformed = || Failure::new(Problem::Other, "The Mac sent an unusable answer.");
-        match (kind, &mut *self) {
-            (MessageKind::TrustCommit, _) => {
-                let commitment = payload.try_into().map_err(|_| malformed())?;
+    ) -> Result<Next, Failure> {
+        let user_asked = remote.shared.user().asked.is_some();
+        if kind == MessageKind::TrustAnswer && user_asked {
+            let answer: TrustAnswer = parse_json(payload).map_err(Error::from)?;
+            if !answer.accepted {
+                // Never gives the Mac anything, so it is fine at any time.
+                let attempted = !matches!(self, Self::Idle);
+                events(Event::TrustFailed { why: clean_message(&answer.message), attempted });
+                return Ok(Next::End);
+            }
+            let Self::Shown { comparison, mac_confirmed: mac_confirmed @ false, .. } = self else {
+                return Err(breach("a confirmation out of turn"));
+            };
+            if !comparison.is_confirmation(Side::Mac, &answer.confirmation) {
+                return Err(breach("the Mac confirmed something else"));
+            }
+            *mac_confirmed = true;
+            return Ok(Next::Continue);
+        }
+        *self = match (kind, &*self) {
+            (MessageKind::TrustCommit, Self::Idle) if user_asked => {
+                let commitment = payload.try_into().map_err(|_| breach("a malformed commitment"))?;
                 let my_nonce = generate_nonce();
                 remote.control(MessageKind::TrustNonce, my_nonce.to_vec());
-                *self = Self::Committed { commitment, my_nonce };
+                Self::Committed { commitment, my_nonce, until: Instant::now() + TRUST_REPLY_TIMEOUT }
             }
-            (MessageKind::TrustReveal, Self::Committed { commitment, my_nonce }) => {
-                let mac_nonce: Nonce = payload.try_into().map_err(|_| malformed())?;
+            (MessageKind::TrustReveal, Self::Committed { commitment, my_nonce, .. }) => {
+                let mac_nonce: Nonce = payload.try_into().map_err(|_| breach("a malformed nonce"))?;
                 if !commitment_matches(commitment, transcript, &mac_nonce) {
-                    return Err(Failure::new(Problem::Other, "The connection is not secure. Unplug the cable and try again."));
+                    return Err(breach("the nonce does not fit the commitment"));
                 }
-                events(Event::Number(comparison_number(transcript, &mac_nonce, my_nonce)));
-                *self = Self::Shown { mac_confirmed: false, until: Instant::now() + TRUST_TIMEOUT };
+                let comparison = Comparison::new(transcript, &mac_nonce, my_nonce);
+                remote.shared.user().shown = Some(comparison.clone());
+                events(Event::Number(comparison.clone()));
+                Self::Shown { comparison, mac_confirmed: false, until: Instant::now() + TRUST_TIMEOUT }
             }
-            (MessageKind::TrustAnswer, state) => {
-                let answer: TrustAnswer = parse_json(payload).map_err(Error::from)?;
-                match state {
-                    Self::Shown { mac_confirmed, .. } if answer.accepted => *mac_confirmed = true,
-                    _ if answer.accepted => warn!("the Mac confirmed a number that was not shown"),
-                    _ => {
-                        *self = Self::Idle;
-                        remote.shared.confirmed.store(false, Ordering::Release);
-                        events(Event::TrustFailed(clean_message(&answer.message)));
-                    }
-                }
-            }
-            _ => warn!("unexpected {kind:?} from the Mac"),
-        }
-        Ok(())
+            _ => return Err(breach(&format!("{kind:?} out of turn"))),
+        };
+        Ok(Next::Continue)
     }
 
     /// Finish once both users have confirmed, or give up after a while.
-    fn check(&mut self, remote: &Remote, events: &mut dyn FnMut(Event)) {
-        let Self::Shown { mac_confirmed, until } = *self else { return };
-        if mac_confirmed && remote.shared.confirmed.load(Ordering::Acquire) {
-            *self = Self::Idle;
-            events(Event::Trusted);
-        } else if Instant::now() > until {
-            *self = Self::Idle;
-            remote.answer(false);
-            events(Event::TrustFailed("Nobody confirmed the number in time.".into()));
-        }
+    fn check(&mut self, remote: &Remote, events: &mut dyn FnMut(Event)) -> Next {
+        let (now, asked) = (Instant::now(), remote.shared.user().asked);
+        let late = match self {
+            Self::Idle => asked.is_some_and(|t| now > t + TRUST_REPLY_TIMEOUT).then_some("The Mac does not answer."),
+            Self::Committed { until, .. } => (now > *until).then_some("The Mac does not answer."),
+            Self::Shown { mac_confirmed: true, .. } if remote.shared.user().confirmed => {
+                *self = Self::Done;
+                events(Event::Trusted);
+                None
+            }
+            Self::Shown { until, .. } => (now > *until).then_some("Nobody confirmed the number in time."),
+            Self::Done => None,
+        };
+        let Some(why) = late else { return Next::Continue };
+        events(Event::TrustFailed { why: why.into(), attempted: !matches!(self, Self::Idle) });
+        Next::End
     }
 }
 
@@ -435,7 +498,9 @@ fn read_loop(
         if stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        trust.check(remote, events);
+        if trust.check(remote, events) == Next::End {
+            return Ok(());
+        }
         let started = remote.shared.started.load(Ordering::Acquire);
         if started {
             receiver.allow(MAX_MAC_MESSAGE);
@@ -451,7 +516,9 @@ fn read_loop(
         match kind {
             MessageKind::HostInfo => events(Event::Host(host_info(&payload)?)),
             MessageKind::TrustCommit | MessageKind::TrustReveal | MessageKind::TrustAnswer => {
-                trust.on_message(kind, &payload, transcript, remote, events)?;
+                if trust.on_message(kind, &payload, transcript, remote, events)? == Next::End {
+                    return Ok(());
+                }
             }
             MessageKind::VideoConfig | MessageKind::CodecConfig | MessageKind::VideoFrame | MessageKind::StreamStarted
                 if !remote.shared.started.load(Ordering::Acquire) =>

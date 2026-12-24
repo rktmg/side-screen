@@ -29,11 +29,11 @@ fn main() -> Result<()> {
     remote.request_trust();
     Ok(connection.run(&mut Nothing, &mut |event| match event {
         Event::Number(n) => {
-            println!("NUMBER {n}");
-            remote.answer(true);
+            println!("NUMBER {}", n.number());
+            remote.confirm(&n);
         }
         Event::Trusted => println!("TRUSTED"),
-        Event::TrustFailed(why) => println!("REFUSED {why}"),
+        Event::TrustFailed { why, .. } => println!("REFUSED {why}"),
         _ => {}
     })?)
 }

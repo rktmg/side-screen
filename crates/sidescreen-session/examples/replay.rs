@@ -110,7 +110,7 @@ fn main() -> Result<()> {
                     answer.clear();
                     let _ = std::io::stdin().read_line(&mut answer);
                 }
-                approvals.answer(q.id, answer.trim() == "yes");
+                approvals.answer(&q, answer.trim() == "yes");
                 println!("ANSWERED {}", answer.trim());
             }
             std::thread::sleep(Duration::from_millis(50));

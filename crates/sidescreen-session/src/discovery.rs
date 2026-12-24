@@ -8,6 +8,7 @@
 //! This is only the bookkeeping. The app opens the connections, reports what
 //! happens, and does what the returned [`Do`] says.
 
+use crate::approval::Throttle;
 use crate::client::{Failure, HostInfo, Problem};
 use sidescreen_security::{PublicKey, TrustStore};
 use std::sync::Arc;
@@ -83,12 +84,18 @@ pub struct Macs {
     here: Option<Here>,
     intent: Intent,
     connected: bool,
+    /// The user tapped a Mac without mutual trust. Used up by the one request
+    /// that follows, so nothing is ever asked without a new tap.
+    may_ask: bool,
+    /// An attempt at trust is under way.
+    asking: bool,
+    throttle: Throttle,
     notice: Option<Notice>,
 }
 
 impl Macs {
     pub fn new(trusted: Arc<TrustStore>) -> Self {
-        Self { trusted, here: None, intent: Intent::Nothing, connected: false, notice: None }
+        Self { trusted, here: None, intent: Intent::Nothing, connected: false, may_ask: false, asking: false, throttle: Throttle::default(), notice: None }
     }
 
     fn tell(&mut self, text: impl Into<String>, is_error: bool) {
@@ -165,9 +172,23 @@ impl Macs {
         self.proceed()
     }
 
-    pub fn trust_failed(&mut self, why: &str) {
+    /// `attempted`: a commitment was received, so this counts as an attempt.
+    pub fn trust_failed(&mut self, why: &str, attempted: bool, now: Instant) {
+        self.asking &= attempted;
+        self.stop_asking(now);
         self.intent = Intent::Nothing;
         self.tell(why, true);
+    }
+
+    /// Whatever ended it: without trust, the next attempt has to wait. Returns
+    /// whether there was one.
+    fn stop_asking(&mut self, now: Instant) -> bool {
+        self.may_ask = false;
+        let was_asking = std::mem::take(&mut self.asking);
+        if was_asking {
+            self.throttle.failed(now);
+        }
+        was_asking
     }
 
     /// The picture is coming.
@@ -193,11 +214,20 @@ impl Macs {
         }
         let name = h.host.name.clone();
         if !mutual {
-            if reconnecting || std::mem::take(&mut h.started) {
+            if std::mem::take(&mut self.may_ask) {
+                self.asking = true;
+                return Do::RequestTrust;
+            }
+            if !self.asking {
+                h.started = false;
                 self.intent = Intent::Nothing;
                 self.tell(format!("{name} no longer trusts this phone. Tap its name to ask again."), true);
             }
             return Do::Nothing; // or the numbers are still being compared
+        }
+        self.may_ask = false;
+        if std::mem::take(&mut self.asking) {
+            self.throttle.succeeded();
         }
         if h.host.busy {
             h.started = false;
@@ -214,6 +244,8 @@ impl Macs {
     /// it.
     pub fn gone(&mut self, result: &Result<(), Failure>, now: Instant) {
         let was_connected = std::mem::take(&mut self.connected);
+        // A tap for the next connection survives, an attempt on this one not.
+        let was_asking = self.asking && self.stop_asking(now);
         let name = self.here.as_ref().map_or_else(|| "the Mac".into(), |h| h.host.name.clone());
         let renewing = match result {
             // Nothing new while there was no connection anyway.
@@ -240,9 +272,9 @@ impl Macs {
                 self.intent = Intent::Nothing;
                 self.tell(f.to_string(), true);
             }
-            (Ok(()), _) if was_connected => {
+            (Ok(()), _) if was_connected || was_asking => {
                 self.intent = Intent::Nothing;
-                self.tell(format!("{name} ended the connection."), false);
+                self.tell(format!("{name} ended the connection."), was_asking);
             }
             (Ok(()), _) => {} // renewed; a tap in the meantime still counts
         }
@@ -285,19 +317,22 @@ impl Macs {
     // ── What the user does ────────────────────────────────────────────────
 
     /// A tap on a Mac in the list.
-    pub fn tap(&mut self, key: &PublicKey) -> Do {
+    pub fn tap(&mut self, key: &PublicKey, now: Instant) -> Do {
         let mutual = self.trust_is_mutual();
         match &self.here {
             Some(h) if h.key == *key => {
                 let ready = h.renewed_by.is_none();
-                self.intent = Intent::Connect(*key);
-                if !ready {
-                    Do::Nothing // goes on in `found`
-                } else if mutual {
-                    self.proceed()
-                } else {
-                    Do::RequestTrust
+                if !mutual {
+                    if let Some(wait) = self.throttle.wait(now) {
+                        let seconds = wait.as_secs() + 1;
+                        self.tell(format!("The last attempt did not succeed. Try again in {seconds} seconds."), true);
+                        return Do::Nothing;
+                    }
                 }
+                self.may_ask = !mutual;
+                self.intent = Intent::Connect(*key);
+                // While the connection is renewed, it goes on in `found`.
+                if ready { self.proceed() } else { Do::Nothing }
             }
             _ => {
                 self.tell("This Mac is not connected. Plug in its USB cable.", false);
@@ -309,6 +344,7 @@ impl Macs {
     /// Cancel, or disconnect. The app must close the connection if streaming
     /// was asked for.
     pub fn stop(&mut self, now: Instant) {
+        self.stop_asking(now);
         self.intent = Intent::Nothing;
         self.connected = false;
         if let Some(h) = &mut self.here {
@@ -352,7 +388,7 @@ mod tests {
     fn connected() -> (Macs, Instant) {
         let mut m = macs(&[(A, "MacBook")]);
         assert_eq!(m.found(A, host("MacBook", true)), Do::Nothing, "never starts without a tap");
-        assert_eq!(m.tap(&A), Do::Start);
+        assert_eq!(m.tap(&A, Instant::now()), Do::Start);
         assert_eq!(m.phase(), Phase::Connecting);
         m.streaming();
         assert_eq!(m.phase(), Phase::Connected);
@@ -378,7 +414,7 @@ mod tests {
         m.found(B, host("Studio renamed", true));
         assert_eq!(list(&m)[0], ("Studio renamed".into(), Status::Available, true));
         assert_eq!(list(&m)[1], ("Air".into(), Status::Disconnected, true));
-        assert_eq!(m.tap(&A), Do::Nothing);
+        assert_eq!(m.tap(&A, Instant::now()), Do::Nothing);
         assert!(m.take_notice().unwrap().text.contains("not connected"));
         assert_eq!(m.phase(), Phase::List);
         m.forget(&A);
@@ -391,7 +427,7 @@ mod tests {
         for (phone, mac) in [(false, false), (true, false), (false, true)] {
             let mut m = macs(if phone { &[(A, "MacBook")] } else { &[] });
             m.found(A, host("MacBook", mac));
-            assert_eq!(m.tap(&A), Do::RequestTrust, "phone {phone}, mac {mac}");
+            assert_eq!(m.tap(&A, Instant::now()), Do::RequestTrust, "phone {phone}, mac {mac}");
             assert_eq!(m.phase(), Phase::Connecting);
             assert_eq!(m.changed(host("MacBook", mac)), Do::Nothing);
             // Confirmed: the two halves arrive in either order.
@@ -404,13 +440,85 @@ mod tests {
 
     #[test]
     fn refused_trust_goes_back_to_the_list() {
-        let mut m = macs(&[]);
+        let (mut m, now) = (macs(&[]), Instant::now());
         m.found(A, host("MacBook", false));
-        m.tap(&A);
-        m.trust_failed("The Mac did not allow this phone.");
+        m.tap(&A, now);
+        m.trust_failed("The Mac did not allow this phone.", true, now);
         assert_eq!(m.phase(), Phase::List);
         assert!(m.take_notice().unwrap().is_error);
-        assert_eq!(m.tap(&A), Do::RequestTrust, "can be tried again");
+        m.gone(&Ok(()), now);
+        assert_eq!(m.take_notice(), None, "the reason stays on the screen");
+        assert_eq!(m.found(A, host("MacBook", false)), Do::Nothing, "nothing is asked without a tap");
+        assert_eq!(m.tap(&A, now + 4 * S), Do::Nothing);
+        assert!(m.take_notice().unwrap().text.contains("Try again in 2 seconds"));
+        assert_eq!(m.phase(), Phase::List);
+        assert_eq!(m.tap(&A, now + 5 * S), Do::RequestTrust, "can be tried again");
+    }
+
+    #[test]
+    fn one_tap_is_one_request_however_the_attempt_ends() {
+        type End = fn(&mut Macs, Instant);
+        let ends: [(&str, End); 5] = [
+            ("cancelled", |m, now| m.stop(now)),
+            ("the Mac hung up", |m, now| m.gone(&Ok(()), now)),
+            ("the cable was pulled", |m, now| m.gone(&fail(Problem::Lost), now)),
+            ("a breach of the protocol", |m, now| m.gone(&fail(Problem::Other), now)),
+            ("the Mac app ended", |m, now| m.gone(&fail(Problem::NoAnswer), now)),
+        ];
+        for (what, end) in ends {
+            let (mut m, now) = (macs(&[]), Instant::now());
+            m.found(A, host("MacBook", false));
+            assert_eq!(m.tap(&A, now), Do::RequestTrust);
+            assert_eq!(m.changed(host("MacBook", false)), Do::Nothing, "{what}");
+            end(&mut m, now);
+            assert_eq!(m.phase(), Phase::List, "{what}");
+            for _ in 0..3 {
+                assert_eq!(m.found(A, host("MacBook", false)), Do::Nothing, "{what}");
+                assert_eq!(m.changed(host("MacBook", false)), Do::Nothing, "{what}");
+            }
+            assert_eq!(m.tap(&A, now + S), Do::Nothing, "{what}: has to wait");
+            assert_eq!(m.tap(&A, now + 5 * S), Do::RequestTrust, "{what}");
+            end(&mut m, now + 5 * S);
+            m.found(A, host("MacBook", false));
+            assert_eq!(m.tap(&A, now + 34 * S), Do::Nothing, "{what}: waits longer the second time");
+        }
+    }
+
+    /// The user tapped to see the screen, not to begin a comparison.
+    #[test]
+    fn a_tap_on_a_trusted_mac_never_turns_into_a_request_for_trust() {
+        let (mut m, now) = connected();
+        m.stop(now);
+        assert_eq!(m.tap(&A, now), Do::Nothing);
+        assert_eq!(m.found(A, host("MacBook", false)), Do::Nothing);
+        assert_eq!(m.phase(), Phase::List);
+        assert!(m.take_notice().unwrap().text.contains("no longer trusts"));
+    }
+
+    #[test]
+    fn a_mac_that_does_not_begin_uses_up_no_attempt() {
+        let (mut m, now) = (macs(&[]), Instant::now());
+        m.found(A, host("MacBook", false));
+        m.tap(&A, now);
+        m.trust_failed("Try again in 5 seconds.", false, now);
+        m.gone(&Ok(()), now);
+        m.found(A, host("MacBook", false));
+        assert_eq!(m.tap(&A, now), Do::RequestTrust);
+    }
+
+    #[test]
+    fn a_first_tap_during_renewal_asks_once_the_connection_is_there() {
+        let (mut m, now) = (macs(&[]), Instant::now());
+        m.found(A, host("MacBook", false));
+        m.gone(&Ok(()), now);
+        assert_eq!(m.tap(&A, now), Do::Nothing);
+        assert_eq!(m.found(A, host("MacBook", false)), Do::RequestTrust);
+        // Meant for A, so another Mac in its place is not asked.
+        let mut m = macs(&[]);
+        m.found(A, host("MacBook", false));
+        m.gone(&Ok(()), now);
+        m.tap(&A, now);
+        assert_eq!(m.found(B, host("MacBook", false)), Do::Nothing);
     }
 
     #[test]
@@ -458,7 +566,7 @@ mod tests {
         assert_eq!(m.found(A, host("MacBook", false)), Do::Nothing);
         assert_eq!(m.phase(), Phase::List);
         assert!(m.take_notice().unwrap().text.contains("no longer trusts"));
-        assert_eq!(m.tap(&A), Do::RequestTrust);
+        assert_eq!(m.tap(&A, Instant::now()), Do::RequestTrust);
     }
 
     #[test]
@@ -468,20 +576,20 @@ mod tests {
         assert_eq!(m.phase(), Phase::List);
         assert_eq!(list(&m)[0].1, Status::Available, "no flicker while the connection is renewed");
         assert_eq!(m.found(A, host("MacBook", true)), Do::Nothing, "does not reconnect by itself");
-        assert_eq!(m.tap(&A), Do::Start);
+        assert_eq!(m.tap(&A, Instant::now()), Do::Start);
     }
 
     #[test]
     fn a_tap_during_renewal_counts() {
         let (mut m, now) = connected();
         m.stop(now);
-        assert_eq!(m.tap(&A), Do::Nothing);
+        assert_eq!(m.tap(&A, Instant::now()), Do::Nothing);
         assert_eq!(m.phase(), Phase::Connecting);
         assert_eq!(m.found(A, host("MacBook", true)), Do::Start);
         // But if the Mac does not come back, it ends with a message.
         let (mut m, now) = connected();
         m.stop(now);
-        m.tap(&A);
+        m.tap(&A, Instant::now());
         m.tick(now + RENEWAL);
         assert_eq!(m.phase(), Phase::List);
         assert!(m.take_notice().is_some());
@@ -500,16 +608,16 @@ mod tests {
     fn a_busy_mac_says_so() {
         let mut m = macs(&[(A, "MacBook")]);
         m.found(A, HostInfo { busy: true, ..host("MacBook", true) });
-        assert_eq!(m.tap(&A), Do::Nothing);
+        assert_eq!(m.tap(&A, Instant::now()), Do::Nothing);
         assert!(m.take_notice().unwrap().text.contains("another phone"));
         assert_eq!(m.phase(), Phase::List);
         // It became busy between the tap and the request.
         assert_eq!(m.changed(host("MacBook", true)), Do::Nothing);
-        assert_eq!(m.tap(&A), Do::Start);
+        assert_eq!(m.tap(&A, Instant::now()), Do::Start);
         assert_eq!(m.changed(HostInfo { busy: true, ..host("MacBook", true) }), Do::Nothing);
         assert_eq!(m.phase(), Phase::List);
         assert_eq!(m.changed(host("MacBook", true)), Do::Nothing);
-        assert_eq!(m.tap(&A), Do::Start, "and can be asked again");
+        assert_eq!(m.tap(&A, Instant::now()), Do::Start, "and can be asked again");
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use sidescreen_base::Result;
 use sidescreen_protocol::VideoConfig;
+use sidescreen_security::trust::Comparison;
 use sidescreen_security::{Identity, PublicKey, TrustStore};
 use sidescreen_session::approval::Question;
 use sidescreen_session::client::{Connection, Event, Failure, Me, Problem, Remote, VideoSink};
@@ -55,7 +56,7 @@ impl Phone {
         }
     }
 
-    fn number(&self) -> String {
+    fn number(&self) -> Comparison {
         self.remote.request_trust();
         match self.next() {
             Event::Number(n) => n,
@@ -90,10 +91,10 @@ fn both_screens_show_the_same_number_and_both_must_confirm() {
         assert_eq!(p.key, host.security.identity.public());
         let number = p.number();
         let q = question(&host.security);
-        assert_eq!((q.device.as_str(), &q.number), ("Sita's phone", &number));
+        assert_eq!((q.device.as_str(), q.number.as_str()), ("Sita's phone", number.number()));
 
-        let mac = || host.security.approvals.answer(q.id, true);
-        let phone = || p.remote.answer(true);
+        let mac = || host.security.approvals.answer(&q, true);
+        let phone = || p.remote.confirm(&number);
         if mac_first { mac() } else { phone() }
         assert!(p.quiet_for(700), "one answer must not be enough");
         assert!(!host.security.trusted.is_trusted(&me.identity.public()));
@@ -131,14 +132,14 @@ fn streaming_can_begin_on_the_connection_that_established_trust() {
     let count = AtomicUsize::new(0);
     std::thread::scope(|s| {
         s.spawn(|| {
-            host.security.approvals.answer(question(&host.security).id, true);
+            host.security.approvals.answer(&question(&host.security), true);
             eventually("pictures", || count.load(Ordering::Acquire) > 5);
             remote.disconnect();
         });
         let (mut known, mut told) = (false, false);
         c.run(&mut Sink::new(100, &count), &mut |e| {
             match e {
-                Event::Number(_) => remote.answer(true),
+                Event::Number(n) => remote.confirm(&n),
                 Event::Trusted => known = true,
                 Event::Host(h) => told = h.trusted,
                 _ => {}
@@ -157,15 +158,17 @@ fn a_refusal_on_either_side_ends_it() {
     let host = start_host(100);
     let me = stranger("p");
     let p = Phone::join(host.addr, &me);
-    p.number();
-    p.remote.answer(true);
-    host.security.approvals.answer(question(&host.security).id, false);
-    assert!(matches!(p.next(), Event::TrustFailed(why) if why.contains("did not allow")));
+    p.remote.confirm(&p.number());
+    host.security.approvals.answer(&question(&host.security), false);
+    assert!(matches!(p.next(), Event::TrustFailed { why, attempted: true } if why.contains("did not allow")));
+    p.end.join().unwrap().unwrap(); // the connection had its one attempt
     assert!(host.security.trusted.list().is_empty());
 
     // The next question has to wait, and the phone is told so.
+    let p = Phone::join(host.addr, &me);
     p.remote.request_trust();
-    assert!(matches!(p.next(), Event::TrustFailed(why) if why.contains("Try again in")));
+    assert!(matches!(p.next(), Event::TrustFailed { why, attempted: false } if why.contains("Try again in")));
+    p.end.join().unwrap().unwrap();
     assert_eq!(host.security.approvals.question(), None);
 
     // Refused on the phone: the question disappears from the Mac.
@@ -173,10 +176,10 @@ fn a_refusal_on_either_side_ends_it() {
     let p = Phone::join(host.addr, &me);
     p.number();
     let q = question(&host.security);
-    p.remote.answer(false);
+    p.remote.disconnect();
     eventually("the question is withdrawn", || host.security.approvals.question().is_none());
-    host.security.approvals.answer(q.id, true); // too late
-    assert!(p.quiet_for(700));
+    host.security.approvals.answer(&q, true); // too late
+    p.end.join().unwrap().unwrap();
     assert!(host.security.trusted.list().is_empty());
 }
 
@@ -198,7 +201,7 @@ fn only_one_phone_can_ask_at_a_time() {
     question(&host.security);
     let b = Phone::join(host.addr, &stranger("b"));
     b.remote.request_trust();
-    assert!(matches!(b.next(), Event::TrustFailed(why) if why.contains("another phone")));
+    assert!(matches!(b.next(), Event::TrustFailed { why, .. } if why.contains("another phone")));
     assert_eq!(question(&host.security).device, "a", "the question must not change under the user's hand");
 }
 
@@ -219,7 +222,7 @@ fn a_program_in_the_middle_is_exposed_by_the_numbers() {
         let on_mac = question(&mac.security);
         assert_eq!(on_mac.device, "Sita's phone", "names prove nothing");
         assert_ne!(victim.key, mac.security.identity.public());
-        same += usize::from(on_mac.number == on_phone);
+        same += usize::from(on_mac.number == on_phone.number());
     }
     assert!(same <= 1, "{same} of 20 numbers were equal");
 }

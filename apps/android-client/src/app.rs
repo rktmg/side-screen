@@ -9,6 +9,7 @@ use sidescreen_base::handover::Wake;
 use sidescreen_base::{info, warn, Error};
 use sidescreen_input::fit_viewport;
 use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT};
+use sidescreen_security::trust::Comparison;
 use sidescreen_security::{Identity, PublicKey, TrustStore};
 use sidescreen_session::client::{self, connect, Cancel, Failure, HostInfo, Me, Problem, Remote};
 use sidescreen_session::discovery::{self, Do, Macs, Phase};
@@ -72,6 +73,8 @@ struct App {
     trusted: Arc<TrustStore>,
     macs: Macs,
     missing: Missing,
+    /// What the number on the screen stands for.
+    comparison: Option<Comparison>,
     link: Option<Link>,
     /// When to look for a Mac again, if there is no link.
     look_at: Instant,
@@ -130,6 +133,7 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         macs: Macs::new(Arc::clone(&trusted)),
         trusted,
         missing: Missing::Cable,
+        comparison: None,
         link: None,
         look_at: Instant::now(),
         links: 0,
@@ -390,6 +394,7 @@ impl App {
     }
 
     fn connection_gone(&mut self) {
+        self.comparison = None;
         self.pictures = [None, None];
         self.source = None;
         self.touching_video = None;
@@ -413,8 +418,9 @@ impl App {
                 self.macs.found(key, host)
             }
             Event::News(client::Event::Host(host)) => self.macs.changed(host),
-            Event::News(client::Event::Number(number)) => {
-                self.ui.show_number(&self.macs.name(), &number);
+            Event::News(client::Event::Number(comparison)) => {
+                self.ui.show_number(&self.macs.name(), comparison.number());
+                self.comparison = Some(comparison);
                 Do::Nothing
             }
             Event::News(client::Event::Trusted) => {
@@ -426,13 +432,13 @@ impl App {
                     }
                     result => {
                         warn!("{result:?}");
-                        self.macs.trust_failed("This phone could not save the Mac. Is its storage full?");
+                        self.macs.trust_failed("This phone could not save the Mac. Is its storage full?", true, Instant::now());
                         Do::Nothing
                     }
                 }
             }
-            Event::News(client::Event::TrustFailed(why)) => {
-                self.macs.trust_failed(&why);
+            Event::News(client::Event::TrustFailed { why, attempted }) => {
+                self.macs.trust_failed(&why, attempted, Instant::now());
                 Do::Nothing
             }
             Event::News(client::Event::Streaming) => {
@@ -517,12 +523,14 @@ impl App {
     fn run_action(&mut self, action: Option<Action>) {
         match action {
             Some(Action::Connect(id)) => {
-                let next = self.macs.tap(&PublicKey(id));
+                let next = self.macs.tap(&PublicKey(id), Instant::now());
                 self.perform(next);
             }
-            Some(Action::Confirm) => {
-                if let Some(remote) = self.remote() {
-                    remote.answer(true);
+            Some(Action::Confirm(number)) => {
+                // Only for the number that the user has just looked at.
+                let seen = self.comparison.take().filter(|c| c.number() == number);
+                if let (Some(seen), Some(remote)) = (seen, self.remote()) {
+                    remote.confirm(&seen);
                 }
             }
             Some(Action::Cancel) => {

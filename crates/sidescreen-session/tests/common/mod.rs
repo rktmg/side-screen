@@ -228,3 +228,87 @@ impl Cable {
     }
 }
 
+
+/// One end of a secure connection, operated by hand: it can send any message
+/// at any time, as a faulty or hostile device would.
+pub struct ByHand {
+    pub stream: std::net::TcpStream,
+    pub secured: sidescreen_security::Secured,
+    reader: sidescreen_security::SealedReader,
+}
+
+impl ByHand {
+    fn new(stream: std::net::TcpStream, secured: sidescreen_security::Secured) -> Self {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        Self { stream, secured, reader: Default::default() }
+    }
+
+    pub fn phone(addr: SocketAddr, me: &Me) -> Self {
+        use sidescreen_protocol::*;
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let mut hs = sidescreen_security::handshake(&me.identity, true);
+        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap() };
+        write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
+        let ack: HelloAck = parse_json(&read_frame(&mut s).unwrap().1).unwrap();
+        hs.read(&ack.handshake).unwrap();
+        let info = DeviceInfo { name: me.name.clone(), app_version: "t".into() };
+        let last = hs.write(&json_payload(&info).unwrap()).unwrap();
+        write_frame(&mut s, MessageKind::Handshake, &last).unwrap();
+        Self::new(s, sidescreen_security::Secured::new(hs, true).unwrap())
+    }
+
+    /// Accepts one phone and introduces itself as a Mac without trust in it.
+    pub fn mac(listener: &TcpListener) -> Self {
+        use sidescreen_protocol::*;
+        let mut s = listener.accept().unwrap().0;
+        let mut hs = sidescreen_security::handshake(&Identity::generate(), false);
+        let hello: Hello = parse_json(&read_frame(&mut s).unwrap().1).unwrap();
+        hs.read(&hello.handshake).unwrap();
+        let ack = HelloAck { protocol_version: PROTOCOL_VERSION, accepted: true, message: String::new(), handshake: hs.write(&[]).unwrap() };
+        write_frame(&mut s, MessageKind::HelloAck, &json_payload(&ack).unwrap()).unwrap();
+        hs.read(&read_frame(&mut s).unwrap().1).unwrap();
+        let mut this = Self::new(s, sidescreen_security::Secured::new(hs, false).unwrap());
+        let host = HostInfo { name: "Mac".into(), trusted: false, busy: false };
+        this.send(MessageKind::HostInfo, &json_payload(&host).unwrap());
+        this
+    }
+
+    pub fn sealed(&mut self, kind: sidescreen_protocol::MessageKind, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        sidescreen_protocol::write_frame(&mut frame, kind, payload).unwrap();
+        sidescreen_security::seal(&mut self.secured.keys.send, &frame).unwrap()
+    }
+
+    /// The other side may have hung up already; that is for the test to see.
+    pub fn send(&mut self, kind: sidescreen_protocol::MessageKind, payload: &[u8]) {
+        let wire = self.sealed(kind, payload);
+        let _ = std::io::Write::write_all(&mut self.stream, &wire);
+    }
+
+    /// The next message, or `None` once the other side has hung up.
+    pub fn next(&mut self) -> Option<(sidescreen_protocol::MessageKind, Vec<u8>)> {
+        match self.reader.poll(&mut self.stream, &mut self.secured.keys.recv) {
+            Ok(Some(plain)) => Some(sidescreen_protocol::read_frame(&mut plain.as_slice()).unwrap()),
+            Ok(None) => panic!("neither a message nor the end of the connection"),
+            Err(_) => None,
+        }
+    }
+
+    pub fn wait_for(&mut self, wanted: sidescreen_protocol::MessageKind) -> Vec<u8> {
+        loop {
+            let (kind, payload) = self.next().unwrap_or_else(|| panic!("hung up before {wanted:?}"));
+            if kind == wanted { return payload; }
+        }
+    }
+
+    /// Read until the other side hangs up; returns what it still said.
+    pub fn until_end(&mut self) -> Vec<sidescreen_protocol::MessageKind> {
+        let limit = Instant::now() + Duration::from_secs(4);
+        let mut kinds = Vec::new();
+        while let Some((kind, _)) = self.next() {
+            assert!(Instant::now() < limit, "the connection goes on: {kinds:?}");
+            kinds.push(kind);
+        }
+        kinds
+    }
+}

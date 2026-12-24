@@ -13,6 +13,7 @@
 //! phone -> Mac   TrustNonce
 //! Mac   -> phone TrustReveal                         both show the number
 //! both ways      TrustAnswer                         both users confirmed it
+//!                once per connection, in this order; anything else ends it
 //!
 //! when the user taps the Mac's name:
 //! phone -> Mac   StartStream
@@ -53,6 +54,9 @@ const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(10);
 const READ_TICK: Duration = Duration::from_millis(500);
 /// How long the user may take to compare the numbers.
 const TRUST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the other app may take for each step before that. No user is
+/// involved in them.
+const TRUST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Encrypting half of a connection.
 struct Sender {

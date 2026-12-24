@@ -266,8 +266,8 @@ extern "C" fn on_refuse_phone(_: Id, _: Sel, _: Id) {
 
 fn answer(allow: bool) {
     let Some(w) = WINDOW.get() else { return };
-    if let Some(id) = w.approval.answerable(allow) {
-        w.host.security.approvals.answer(id, allow);
+    if let Some(shown) = w.approval.answerable(allow) {
+        w.host.security.approvals.answer(&shown, allow);
         unsafe { w.refresh() };
     }
 }

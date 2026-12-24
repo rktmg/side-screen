@@ -20,8 +20,14 @@
 //! ```
 //!
 //! This is the scheme of Bluetooth's "numeric comparison". A program in the
-//! middle has one chance in a million per attempt, and every attempt needs the
-//! user to press a button on both devices.
+//! middle has one chance in a million **per attempt**, so attempts must be few:
+//! the session layer allows one per connection, only after the user has asked
+//! for it, and makes the next one wait unless it led to trust.
+//!
+//! # The answers
+//! "The number is right" is not a bare yes. Each side answers with a
+//! [`Comparison::confirmation`], which only fits this handshake, these random
+//! values, this number and this side.
 
 use crate::identity::PublicKey;
 use sidescreen_base::{warn, Context, Result};
@@ -43,12 +49,58 @@ pub fn commitment_matches(commitment_: &[u8; 32], transcript: &[u8; 32], mac_non
     ct_eq(commitment_, &commitment(transcript, mac_nonce))
 }
 
-/// Six digits for both users' eyes.
-pub fn comparison_number(transcript: &[u8; 32], mac_nonce: &Nonce, phone_nonce: &Nonce) -> String {
-    let prk = hkdf_extract(transcript, &[mac_nonce.as_slice(), phone_nonce].concat());
-    let mut out = [0; 8];
-    hkdf_expand(&prk, b"SideScreen v5 comparison number", &mut out);
-    format!("{:06}", u64::from_be_bytes(out) % 1_000_000)
+/// Which device confirms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Mac,
+    Phone,
+}
+
+/// One comparison: the number both users look at, and what it stands for.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Comparison {
+    number: String,
+    by_mac: [u8; 32],
+    by_phone: [u8; 32],
+}
+
+impl Comparison {
+    pub fn new(transcript: &[u8; 32], mac_nonce: &Nonce, phone_nonce: &Nonce) -> Self {
+        let prk = hkdf_extract(transcript, &[mac_nonce.as_slice(), phone_nonce].concat());
+        let mut out = [0; 8];
+        hkdf_expand(&prk, b"SideScreen v5 comparison number", &mut out);
+        let number = format!("{:06}", u64::from_be_bytes(out) % 1_000_000);
+        let by = |side: &str| {
+            let mut out = [0; 32];
+            hkdf_expand(&prk, format!("SideScreen v5 {number} confirmed by the {side}").as_bytes(), &mut out);
+            out
+        };
+        Self { by_mac: by("Mac"), by_phone: by("phone"), number }
+    }
+
+    /// Six digits for both users' eyes.
+    pub fn number(&self) -> &str {
+        &self.number
+    }
+
+    /// What this side sends once its user has confirmed the number.
+    pub fn confirmation(&self, side: Side) -> &[u8; 32] {
+        match side {
+            Side::Mac => &self.by_mac,
+            Side::Phone => &self.by_phone,
+        }
+    }
+
+    pub fn is_confirmation(&self, side: Side, received: &[u8]) -> bool {
+        ct_eq(self.confirmation(side), received)
+    }
+}
+
+impl std::fmt::Debug for Comparison {
+    /// The number is on the screen anyway; the rest is nobody's business.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Comparison({})", self.number)
+    }
 }
 
 /// More devices than anyone has; keeps the file and the menus small.
@@ -269,13 +321,50 @@ mod tests {
     #[test]
     fn the_number_depends_on_everything() {
         let (t, m, p) = ([1; 32], [2; 32], [3; 32]);
-        let n = comparison_number(&t, &m, &p);
+        let c = Comparison::new(&t, &m, &p);
+        let n = c.number();
         assert!(n.len() == 6 && n.bytes().all(|b| b.is_ascii_digit()));
-        assert_eq!(n, comparison_number(&t, &m, &p));
-        for other in [comparison_number(&[9; 32], &m, &p), comparison_number(&t, &[9; 32], &p), comparison_number(&t, &m, &[9; 32])] {
-            assert_ne!(n, other);
+        assert_eq!(c, Comparison::new(&t, &m, &p));
+        let x = [9; 32];
+        for other in [Comparison::new(&x, &m, &p), Comparison::new(&t, &x, &p), Comparison::new(&t, &m, &x), Comparison::new(&t, &p, &m)] {
+            assert_ne!(n, other.number());
+            for side in [Side::Mac, Side::Phone] {
+                assert!(!c.is_confirmation(side, other.confirmation(side)));
+            }
         }
-        assert_ne!(comparison_number(&t, &m, &p), comparison_number(&t, &p, &m));
+    }
+
+    #[test]
+    fn a_confirmation_fits_one_side_of_one_comparison() {
+        let c = Comparison::new(&[1; 32], &[2; 32], &[3; 32]);
+        assert!(c.is_confirmation(Side::Mac, c.confirmation(Side::Mac)));
+        assert!(c.is_confirmation(Side::Phone, c.confirmation(Side::Phone)));
+        // Sending back what the other side sent is no confirmation.
+        assert!(!c.is_confirmation(Side::Mac, c.confirmation(Side::Phone)));
+        assert!(!c.is_confirmation(Side::Phone, c.confirmation(Side::Mac)));
+        for wrong in [&[][..], &[0; 32], &c.confirmation(Side::Mac)[..31], c.number().as_bytes()] {
+            assert!(!c.is_confirmation(Side::Mac, wrong));
+        }
+        assert!(!format!("{c:?}").contains(&hex_encode(c.confirmation(Side::Mac))[..8]));
+    }
+
+    /// Two comparisons can show the same six digits. An answer to one of them
+    /// must still not count for the other.
+    #[test]
+    fn the_same_digits_from_another_handshake_do_not_count() {
+        let mut seen = std::collections::HashMap::new();
+        let (a, b) = (0u32..)
+            .find_map(|i| {
+                let mut t = [0; 32];
+                t[..4].copy_from_slice(&i.to_be_bytes());
+                let c = Comparison::new(&t, &[2; 32], &[3; 32]);
+                seen.insert(c.number().to_string(), c.clone()).map(|earlier| (earlier, c))
+            })
+            .unwrap();
+        assert_eq!(a.number(), b.number());
+        for side in [Side::Mac, Side::Phone] {
+            assert!(!a.is_confirmation(side, b.confirmation(side)));
+        }
     }
 
     #[test]
@@ -284,7 +373,7 @@ mod tests {
         for i in 0..20_000u32 {
             let mut t = [0; 32];
             t[..4].copy_from_slice(&i.to_be_bytes());
-            first_digit[usize::from(comparison_number(&t, &[0; 32], &[0; 32]).as_bytes()[0] - b'0')] += 1;
+            first_digit[usize::from(Comparison::new(&t, &[0; 32], &[0; 32]).number().as_bytes()[0] - b'0')] += 1;
         }
         assert!(first_digit.iter().all(|n| (1800..2200).contains(n)), "{first_digit:?}");
     }

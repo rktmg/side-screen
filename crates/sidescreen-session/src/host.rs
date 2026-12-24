@@ -1,9 +1,9 @@
 //! Mac side: greet phones, get to know them, stream video and receive input.
 
-use crate::approval::{Approvals, Asked};
+use crate::approval::{Approvals, Attempt};
 use crate::{
     clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_PHONE_MESSAGE, MAX_SMALL_MESSAGE,
-    PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_TIMEOUT,
+    PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
 };
 use sidescreen_base::{bail, info, warn, Context, Error, Result};
 use sidescreen_diagnostics::Diagnostics;
@@ -12,7 +12,7 @@ use sidescreen_protocol::{
     DeviceInfo, Hello, HelloAck, HostInfo, InputEvent, MessageKind, ProtocolErrorMessage, TrustAnswer, VideoConfig,
     VideoFrameHeader, PROTOCOL_VERSION,
 };
-use sidescreen_security::trust::{commitment, comparison_number, Nonce};
+use sidescreen_security::trust::{commitment, Comparison, Nonce, Side};
 use sidescreen_security::{generate_nonce, handshake, Identity, PublicKey, Secured, TrustStore};
 use sidescreen_video::{CodecConfig, EncodedFrame, VideoFormat};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -120,7 +120,7 @@ enum Event {
     // While the phone waits
     TrustRequest,
     TrustNonce(Vec<u8>),
-    PhoneAnswer(bool),
+    PhoneAnswer(TrustAnswer),
     MacAnswer(bool),
     /// The phone wants the screen. The reading side waits for the answer: the
     /// receiver of its input, or `None` to go on waiting.
@@ -354,7 +354,7 @@ fn read_messages(mut receiver: Receiver, tx: &mpsc::Sender<Event>) -> Result<()>
             MessageKind::Ping => Event::Pong(payload),
             MessageKind::TrustRequest => Event::TrustRequest,
             MessageKind::TrustNonce => Event::TrustNonce(payload),
-            MessageKind::TrustAnswer => Event::PhoneAnswer(parse_json::<TrustAnswer>(&payload)?.accepted),
+            MessageKind::TrustAnswer => Event::PhoneAnswer(parse_json(&payload)?),
             MessageKind::StartStream => {
                 let (answer, wait) = mpsc::channel();
                 if tx.send(Event::Start(answer)).is_err() {
@@ -380,10 +380,14 @@ fn read_messages(mut receiver: Receiver, tx: &mpsc::Sender<Event>) -> Result<()>
 }
 
 /// The Mac's side of getting to know a phone, see `sidescreen_security::trust`.
+/// It only ever moves forward, so there is one attempt per connection. An
+/// attempt that ends early, for whatever reason, makes the next one wait.
 enum Trust {
     Idle,
-    Committed { nonce: Nonce },
-    Shown { _asked: Asked, mac: bool, phone: bool, until: Instant },
+    Committed { attempt: Attempt, nonce: Nonce, until: Instant },
+    Shown { attempt: Attempt, comparison: Comparison, mac: bool, phone: bool, until: Instant },
+    /// Both confirmed.
+    Done,
 }
 
 /// Keep the phone informed and handle trust until it may stream. `None` if it
@@ -399,8 +403,7 @@ fn lobby<P: Platform>(
     let (name, key, transcript) = phone;
     let security = &shared.security;
     let refuse = |sender: &mut Sender, message: &str| -> Result<()> {
-        let answer = TrustAnswer { accepted: false, message: message.into() };
-        sender.send(MessageKind::TrustAnswer, &json_payload(&answer)?)?;
+        sender.send(MessageKind::TrustAnswer, &json_payload(&TrustAnswer::no(message))?)?;
         Ok(())
     };
     let mut told: Option<HostInfo> = None;
@@ -420,9 +423,10 @@ fn lobby<P: Platform>(
         }
         match &trust {
             Trust::Shown { until, .. } if Instant::now() > *until => {
-                trust = Trust::Idle;
                 refuse(sender, "Nobody confirmed the number in time.")?;
+                return Ok(None);
             }
+            Trust::Committed { until, .. } if Instant::now() > *until => bail!("the phone does not go on"),
             Trust::Shown { .. } => {}
             _ if ticket.is_some() && Instant::now() > stranger_until => return Ok(None),
             _ => {}
@@ -435,52 +439,54 @@ fn lobby<P: Platform>(
             Ok(Event::Pong(payload)) => {
                 sender.send(MessageKind::Pong, &payload)?;
             }
+            // Each of these has exactly one place. A phone that sends one
+            // anywhere else is not the genuine app.
             Ok(Event::TrustRequest) => {
-                trust = Trust::Idle; // takes back an earlier question
-                match security.approvals.may_ask(Instant::now()) {
-                    Ok(()) => {
+                let Trust::Idle = trust else { bail!("a second request for trust") };
+                match security.approvals.begin(Instant::now()) {
+                    Ok(attempt) => {
                         let nonce = generate_nonce();
                         sender.send(MessageKind::TrustCommit, &commitment(transcript, &nonce))?;
-                        trust = Trust::Committed { nonce };
-                    }
-                    Err(why) => refuse(sender, &why)?,
-                }
-            }
-            Ok(Event::TrustNonce(theirs)) => {
-                let Trust::Committed { nonce } = trust else { bail!("a nonce out of turn") };
-                let theirs: Nonce = theirs.as_slice().try_into().map_err(|_| Error::new("malformed nonce"))?;
-                let number = comparison_number(transcript, &nonce, &theirs);
-                let tx = tx.clone();
-                let reply = Box::new(move |ok| {
-                    let _ = tx.send(Event::MacAnswer(ok));
-                });
-                trust = match security.approvals.ask(name, &number, reply) {
-                    Ok(asked) => {
-                        sender.send(MessageKind::TrustReveal, &nonce)?;
-                        info!("{name} ({key}) asks to be trusted");
-                        Trust::Shown { _asked: asked, mac: false, phone: false, until: Instant::now() + TRUST_TIMEOUT }
+                        trust = Trust::Committed { attempt, nonce, until: Instant::now() + TRUST_REPLY_TIMEOUT };
                     }
                     Err(why) => {
                         refuse(sender, &why)?;
-                        Trust::Idle
-                    }
-                };
-            }
-            Ok(Event::MacAnswer(accepted)) => {
-                if let Trust::Shown { mac, .. } = &mut trust {
-                    if accepted {
-                        *mac = true;
-                        let answer = TrustAnswer { accepted, message: String::new() };
-                        sender.send(MessageKind::TrustAnswer, &json_payload(&answer)?)?;
-                    } else {
-                        trust = Trust::Idle;
-                        refuse(sender, "The Mac did not allow this phone.")?;
+                        return Ok(None);
                     }
                 }
             }
-            Ok(Event::PhoneAnswer(accepted)) => match &mut trust {
-                Trust::Shown { phone, .. } if accepted => *phone = true,
-                _ => trust = Trust::Idle,
+            Ok(Event::TrustNonce(theirs)) => {
+                let Trust::Committed { attempt, nonce, .. } = trust else { bail!("a nonce out of turn") };
+                let theirs: Nonce = theirs.as_slice().try_into().map_err(|_| Error::new("malformed nonce"))?;
+                let comparison = Comparison::new(transcript, &nonce, &theirs);
+                sender.send(MessageKind::TrustReveal, &nonce)?;
+                let tx = tx.clone();
+                attempt.ask(name, comparison.number(), Box::new(move |ok| {
+                    let _ = tx.send(Event::MacAnswer(ok));
+                }));
+                info!("{name} ({key}) asks to be trusted");
+                trust = Trust::Shown { attempt, comparison, mac: false, phone: false, until: Instant::now() + TRUST_TIMEOUT };
+            }
+            Ok(Event::MacAnswer(accepted)) => {
+                if let Trust::Shown { mac, comparison, .. } = &mut trust {
+                    if !accepted {
+                        refuse(sender, "The Mac did not allow this phone.")?;
+                        return Ok(None);
+                    }
+                    *mac = true;
+                    let answer = TrustAnswer::yes(comparison.confirmation(Side::Mac));
+                    sender.send(MessageKind::TrustAnswer, &json_payload(&answer)?)?;
+                }
+            }
+            Ok(Event::PhoneAnswer(answer)) => match &mut trust {
+                Trust::Committed { .. } | Trust::Shown { .. } if !answer.accepted => return Ok(None),
+                Trust::Shown { phone: phone @ false, comparison, .. } => {
+                    if !comparison.is_confirmation(Side::Phone, &answer.confirmation) {
+                        bail!("the phone confirmed something else");
+                    }
+                    *phone = true;
+                }
+                _ => bail!("a confirmation out of turn"),
             },
             Ok(Event::Start(answer)) => {
                 // Asked again here: trust may have been taken back.
@@ -498,16 +504,19 @@ fn lobby<P: Platform>(
             }
             Ok(_) => {}
         }
-        if let Trust::Shown { mac: true, phone: true, .. } = trust {
-            trust = Trust::Idle;
-            match security.trusted.trust(key, name) {
-                Ok(()) => info!("{name} ({key}) is trusted from now on"),
-                Err(e) => {
+        trust = match trust {
+            Trust::Shown { attempt, mac: true, phone: true, .. } => {
+                if let Err(e) = security.trusted.trust(key, name) {
                     warn!("{e}");
                     refuse(sender, "The Mac could not save this phone.")?;
+                    return Ok(None);
                 }
+                attempt.succeeded();
+                info!("{name} ({key}) is trusted from now on");
+                Trust::Done
             }
-        }
+            other => other,
+        };
     }
 }
 
@@ -662,6 +671,8 @@ fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &mpsc::S
             },
             MessageKind::Goodbye => return Ok(()),
             MessageKind::Pong => continue,
+            // Settled before streaming began.
+            MessageKind::TrustRequest | MessageKind::TrustNonce | MessageKind::TrustAnswer => bail!("{kind:?} while streaming"),
             other => {
                 warn!("unexpected {other:?} from the phone");
                 continue;
