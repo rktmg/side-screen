@@ -3,8 +3,9 @@
 //! `cargo run --example render -- <font.ttf> <dir> [width height [density [font-scale [left top right bottom]]]]`
 //!
 //! Also writes `positions.txt` with the middle of the buttons a test taps on.
+//! `RENDER_NUMBER` is the number to compare, `RENDER_MAC` the Mac's name.
 use sidescreen_input::fit_viewport;
-use sidescreen_ui::{Button, Canvas, Font, Metrics, Rect, Tone, Ui};
+use sidescreen_ui::{Button, Canvas, Font, Mac, Metrics, Missing, Rect, Status, Tone, Ui};
 use std::time::{Duration, Instant};
 
 const VIDEO: (u32, u32) = (1920, 1080);
@@ -23,60 +24,76 @@ fn main() {
         font_scale: get(3, 1.0),
         insets: [get(4, 0.0), get(5, 0.0), get(6, 0.0), get(7, 0.0)],
     };
+    let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+    let (name, number) = (env("RENDER_MAC", "Test Mac"), env("RENDER_NUMBER", "482913"));
+    let name = name.as_str();
     let (vx, vy, vw, vh) = fit_viewport(VIDEO.0, VIDEO.1, w as u32, h as u32).expect("screen size");
     let video = Rect::new(vx as f32, vy as f32, vw as f32, vh as f32);
 
     let mut positions = String::new();
-    let mut save = |name: &str, setup: &dyn Fn(&mut Ui)| {
+    let mut save = |file: &str, setup: &dyn Fn(&mut Ui)| {
         let mut ui = Ui::new();
         ui.resize(w, h);
         ui.set_metrics(metrics);
         setup(&mut ui);
-        let named = [
+        for (label, button) in [
+            ("mac", Button::Mac([1; 32])),
+            ("options", Button::Options([1; 32])),
+            ("forget", Button::Forget),
+            ("matches", Button::Matches),
             ("menu", Button::Menu),
             ("disconnect", Button::Disconnect),
             ("keep", Button::Resume),
             ("cancel", Button::Cancel),
-            ("connect", Button::Connect),
-            ("backspace", Button::Backspace),
-        ];
-        let digits = (0..10).map(|d| (d.to_string(), Button::Digit(d)));
-        for (label, button) in named.map(|(l, b)| (l.to_string(), b)).into_iter().chain(digits) {
+        ] {
             if let Some((x, y)) = ui.position_of(button) {
-                positions += &format!("{name} {label} {x:.0} {y:.0}\n");
+                positions += &format!("{file} {label} {x:.0} {y:.0}\n");
             }
         }
         let mut c = Canvas::new(w, h);
         ui.draw(&mut c, &mut font);
         let mut out = format!("P6 {w} {h} 255\n").into_bytes();
         out.extend(c.pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
-        std::fs::write(format!("{dir}/{name}.ppm"), out).expect("write");
+        std::fs::write(format!("{dir}/{file}.ppm"), out).expect("write");
     };
-    let digits = |ui: &mut Ui, n: u8| (0..n).for_each(|d| { ui.press(Button::Digit(d + 3)); });
+    let list = |ui: &mut Ui, status, trusted| {
+        ui.set_macs(vec![Mac { id: [1; 32], name: name.into(), status, trusted }], Missing::Cable);
+    };
     let streaming = |ui: &mut Ui| {
-        ui.show_connected("Test Mac");
+        ui.show_connected(name);
         ui.set_video(Some((video, VIDEO)));
         ui.show_picture();
     };
-    save("start", &|_| {});
-    save("typing", &|ui| digits(ui, 3));
-    save("ready", &|ui| digits(ui, 6));
-    save("connecting", &|ui| {
-        digits(ui, 6);
-        ui.press(Button::Connect);
+    save("no-cable", &|ui| ui.set_macs(Vec::new(), Missing::Cable));
+    save("no-mac-app", &|ui| ui.set_macs(Vec::new(), Missing::MacApp));
+    save("new", &|ui| list(ui, Status::Available, false));
+    save("number", &|ui| ui.show_number(name, &number));
+    save("number-confirmed", &|ui| {
+        ui.show_number(name, &number);
+        ui.press(Button::Matches);
     });
-    save("error", &|ui| {
-        digits(ui, 6);
-        ui.show_connect(
-            "Can't reach the Mac. Check the cable, allow USB debugging on this phone, and open SideScreen on the Mac.",
-            Tone::Error,
-        );
+    save("refused", &|ui| {
+        list(ui, Status::Available, false);
+        ui.show_devices(Some(("The Mac did not allow this phone.", Tone::Error)));
     });
-    save("wrong-code", &|ui| ui.show_connect("Wrong code. Enter the 6 digits shown on the Mac.", Tone::WrongCode));
-    save("disconnected", &|ui| ui.show_connect("Disconnected.", Tone::Info));
-    save("waiting", &|ui| ui.show_connected("Test Mac"));
+    save("available", &|ui| list(ui, Status::Available, true));
+    save("ended", &|ui| {
+        list(ui, Status::Available, true);
+        ui.show_devices(Some(("Disconnected.", Tone::Info)));
+    });
+    save("disconnected", &|ui| list(ui, Status::Disconnected, true));
+    save("several", &|ui| {
+        let mac = |id, name: &str, status| Mac { id: [id; 32], name: name.into(), status, trusted: true };
+        ui.set_macs(vec![mac(1, name, Status::Available), mac(2, "Office iMac", Status::Disconnected), mac(3, "Old MacBook", Status::Disconnected)], Missing::Cable);
+    });
+    save("forget", &|ui| {
+        list(ui, Status::Available, true);
+        ui.press(Button::Options([1; 32]));
+    });
+    save("connecting", &|ui| ui.show_connecting(name));
+    save("waiting", &|ui| ui.show_connected(name));
     save("no-picture", &|ui| {
-        ui.show_connected("Test Mac");
+        ui.show_connected(name);
         let now = Instant::now();
         ui.tick(now);
         ui.tick(now + Duration::from_secs(9));

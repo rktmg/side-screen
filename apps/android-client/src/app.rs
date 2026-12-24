@@ -9,10 +9,13 @@ use sidescreen_base::handover::Wake;
 use sidescreen_base::{info, warn, Error};
 use sidescreen_input::fit_viewport;
 use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT};
-use sidescreen_session::client::{connect_cancellable, Cancel, Failure, Problem, Remote};
-use sidescreen_session::reconnect::Pairing;
-use sidescreen_ui::{Action, Back, Button, Canvas, Direction, Font, Rect, Screen, Tone, Touch, Ui};
-use std::ffi::CStr;
+use sidescreen_security::{Identity, PublicKey, TrustStore};
+use sidescreen_session::client::{self, connect, Cancel, Failure, HostInfo, Me, Problem, Remote};
+use sidescreen_session::discovery::{self, Do, Macs, Phase};
+use sidescreen_ui::{Action, Back, Canvas, Direction, Font, Mac, Missing, Rect, Screen, Status, Tone, Touch, Ui};
+use std::ffi::{CStr, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -20,23 +23,35 @@ use std::time::{Duration, Instant};
 
 /// Pause before drawing to a window again that has refused a picture.
 const WINDOW_RETRY: Duration = Duration::from_secs(1);
+/// Pauses before looking for a Mac again: after there was none, and after a
+/// connection that ended normally.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+const RENEW: Duration = Duration::from_millis(300);
 /// Pictures to draw after a resize. Graphics drivers may already hold a buffer
 /// of the old size, so the first picture can still come out wrong.
 const DRAWS_AFTER_RESIZE: u32 = 3;
 
 const KEY_BACK: i32 = 4;
-const KEY_DEL: i32 = 67;
 const KEY_ESCAPE: i32 = 111;
 /// Volume, power, mute, media: always left to the phone.
 const SYSTEM_KEYS: [i32; 11] = [3, 24, 25, 26, 79, 85, 126, 127, 164, 220, 221];
 
 /// From session threads to the render thread.
 enum Event {
-    /// With the name of the Mac.
-    Paired(Remote, String),
+    /// A secure connection to a Mac exists.
+    Found(Remote, PublicKey, HostInfo),
+    News(client::Event),
     Video(Arc<FrameSource>),
     /// `Ok` if the Mac ended it.
     Ended(Result<(), Failure>),
+}
+
+/// The connection through the cable, or the attempt to get one.
+struct Link {
+    id: u64,
+    cancel: Cancel,
+    /// Once a Mac has answered.
+    mac: Option<(Remote, PublicKey)>,
 }
 
 struct App {
@@ -53,15 +68,17 @@ struct App {
     extra_draws: u32,
     canvas: Canvas,
     environment: Environment,
-    /// Events carry the number of the attempt they belong to.
+    me: Arc<Me>,
+    trusted: Arc<TrustStore>,
+    macs: Macs,
+    missing: Missing,
+    link: Option<Link>,
+    /// When to look for a Mac again, if there is no link.
+    look_at: Instant,
+    links: u64,
+    /// Events carry the number of the link they belong to.
     tx: Sender<(u64, Event)>,
-    attempt: u64,
-    cancel: Cancel,
-    /// Set from the first attempt until the user, the Mac or an error that
-    /// cannot be waited out ends it.
-    pairing: Option<Pairing>,
-    retry_at: Option<Instant>,
-    remote: Option<Remote>,
+    screen_kept_on: bool,
     source: Option<Arc<FrameSource>>,
     /// Newest picture first. The older one is kept for one more frame because
     /// the GPU may still be reading it.
@@ -96,6 +113,7 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
     // requested while the font was still loading.
     glue.handover.attach(Looper(looper));
 
+    let (me, trusted) = open_identity(activity);
     let (tx, rx) = mpsc::channel();
     let mut app = App {
         activity,
@@ -108,12 +126,15 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         extra_draws: 0,
         canvas: Canvas::new(0, 0),
         environment: Environment::default(),
+        me: Arc::new(me),
+        macs: Macs::new(Arc::clone(&trusted)),
+        trusted,
+        missing: Missing::Cable,
+        link: None,
+        look_at: Instant::now(),
+        links: 0,
         tx,
-        attempt: 0,
-        cancel: Cancel::default(),
-        pairing: None,
-        retry_at: None,
-        remote: None,
+        screen_kept_on: false,
         source: None,
         pictures: [None, None],
         ui_wakes_at: None,
@@ -123,7 +144,7 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
     };
 
     loop {
-        let deadline = [app.ui_wakes_at, app.retry_window_at, app.retry_at].into_iter().flatten().min();
+        let deadline = [app.ui_wakes_at, app.retry_window_at, app.next_look(), app.macs.deadline()].into_iter().flatten().min();
         let timeout = match deadline {
             _ if app.extra_draws > 0 && app.renderer.is_some() => 16,
             Some(t) => t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1,
@@ -138,12 +159,10 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         if !queue.is_null() {
             app.read_input(queue);
         }
-        while let Ok((attempt, event)) = rx.try_recv() {
-            app.on_event(attempt, event);
+        while let Ok((link, event)) = rx.try_recv() {
+            app.on_event(link, event);
         }
-        if app.retry_at.is_some_and(|t| Instant::now() >= t) {
-            app.start_attempt();
-        }
+        app.look_after_link();
         if app.retry_window_at.is_some_and(|t| Instant::now() >= t) {
             app.open_window();
         }
@@ -152,7 +171,27 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         app.render();
         app.update_screen_reader(glue);
     }
-    app.stop_session();
+    app.close_link();
+}
+
+/// This phone's key and the Macs it trusts, from the app's private directory.
+fn open_identity(activity: *mut ANativeActivity) -> (Me, Arc<TrustStore>) {
+    // Safety: the activity outlives this thread, and the path never changes.
+    let dir = unsafe {
+        let p = (*activity).internal_data_path;
+        (!p.is_null()).then(|| PathBuf::from(OsStr::from_bytes(CStr::from_ptr(p).to_bytes())))
+    };
+    let (identity, trusted) = match &dir {
+        Some(d) => (Identity::load_or_create(&d.join("identity.json")), TrustStore::open(&d.join("trusted.json"))),
+        None => (Err(Error::new("no directory for the app's data")), TrustStore::in_memory()),
+    };
+    let identity = identity.unwrap_or_else(|e| {
+        // Works, but the Mac asks again after every start.
+        warn!("{e}");
+        Identity::generate()
+    });
+    info!("This phone is {}, trusted Macs: {}", identity.public(), trusted.list().len());
+    (Me { identity, name: device_name(), app_version: env!("CARGO_PKG_VERSION").into() }, Arc::new(trusted))
 }
 
 impl App {
@@ -273,117 +312,200 @@ impl App {
 
     // ── Connection ────────────────────────────────────────────────────────
 
-    /// Connect with the current pairing's code, for the first time or again.
-    fn start_attempt(&mut self) {
+    fn is_visible(&self) -> bool {
+        !self.window.is_null()
+    }
+
+    /// While the app is hidden, it neither looks for Macs nor stays listed. A
+    /// connection that shows the screen goes on.
+    fn wants_link(&self) -> bool {
+        self.is_visible() || self.macs.phase() != Phase::List
+    }
+
+    fn next_look(&self) -> Option<Instant> {
+        (self.link.is_none() && self.wants_link()).then_some(self.look_at)
+    }
+
+    /// Open or close the connection as needed, and let time pass.
+    fn look_after_link(&mut self) {
+        let now = Instant::now();
+        if self.link.is_some() && !self.wants_link() {
+            self.close_link();
+        }
+        if self.next_look().is_some_and(|t| now >= t) {
+            self.open_link();
+        }
+        self.macs.tick(now);
+        self.show_state();
+    }
+
+    /// Find out in the background which Mac is at the other end of the cable,
+    /// and stay connected to it.
+    fn open_link(&mut self) {
         // Safety: only used for waking, which is allowed from any thread.
         struct Shared(Looper);
         unsafe impl Send for Shared {}
 
-        self.retry_at = None;
-        let Some(pairing) = &self.pairing else { return };
-        let code = pairing.code().to_string();
-        self.attempt += 1;
-        self.cancel = Cancel::default();
-        let (attempt, cancel) = (self.attempt, self.cancel.clone());
+        self.links += 1;
+        let (id, cancel) = (self.links, Cancel::default());
+        self.link = Some(Link { id, cancel: cancel.clone(), mac: None });
         let looper = Shared(Looper(self.looper));
-        let tx = self.tx.clone();
+        let (tx, me) = (self.tx.clone(), Arc::clone(&self.me));
         let spawned = std::thread::Builder::new().name("sidescreen-session".into()).spawn(move || {
             let Shared(looper) = { looper };
             let send = |event| {
-                let _ = tx.send((attempt, event));
+                let _ = tx.send((id, event));
                 looper.wake();
             };
             let address = ([127, 0, 0, 1], DEFAULT_PORT).into();
-            let version = env!("CARGO_PKG_VERSION");
-            let result = connect_cancellable(address, &code, &device_name(), version, &cancel).and_then(|c| {
-                send(Event::Paired(c.remote.clone(), c.host_name.clone()));
+            let result = connect(address, &me, &cancel).and_then(|c| {
+                send(Event::Found(c.remote.clone(), c.key, c.host.clone()));
                 let mut player = Player::new(looper.0, |source| send(Event::Video(source)));
-                c.run(&mut player)
+                let result = c.run(&mut player, &mut |news| send(Event::News(news)));
+                match &result {
+                    Ok(()) => info!("Session ended"),
+                    Err(e) => warn!("Session: {e}"),
+                }
+                result
             });
-            match &result {
-                Ok(()) => info!("Session ended"),
-                Err(e) => warn!("Session: {e}"),
-            }
             send(Event::Ended(result));
         });
         if let Err(e) = spawned {
-            let _ = self.tx.send((attempt, Event::Ended(Err(Error::from(e).into()))));
+            let _ = self.tx.send((id, Event::Ended(Err(Error::from(e).into()))));
         }
     }
 
     /// End the connection or the attempt to get one, whatever its state.
-    fn stop_session(&mut self) {
-        self.attempt += 1; // whatever it still reports is no longer of interest
-        self.cancel.cancel();
-        if let Some(r) = &self.remote {
-            r.disconnect();
+    fn close_link(&mut self) {
+        // Whatever it still reports is no longer of interest.
+        if let Some(link) = self.link.take() {
+            link.cancel.cancel();
+            if let Some((remote, _)) = link.mac {
+                remote.disconnect();
+            }
         }
-        self.pairing = None;
-        self.retry_at = None;
+        self.look_at = Instant::now() + RENEW;
+        self.macs.stop(Instant::now());
         self.connection_gone();
-        self.keep_screen_on(false);
     }
 
     fn connection_gone(&mut self) {
-        self.remote = None;
         self.pictures = [None, None];
         self.source = None;
         self.touching_video = None;
         self.touching_ui = false;
     }
 
-    fn on_event(&mut self, attempt: u64, event: Event) {
-        if attempt != self.attempt {
-            if let Event::Paired(remote, _) = event {
-                remote.disconnect(); // cancelled just too late
+    fn remote(&self) -> Option<&Remote> {
+        self.link.as_ref()?.mac.as_ref().map(|m| &m.0)
+    }
+
+    fn on_event(&mut self, id: u64, event: Event) {
+        let Some(link) = self.link.as_mut().filter(|l| l.id == id) else {
+            if let Event::Found(remote, ..) = event {
+                remote.disconnect(); // closed just before it was ready
             }
             return;
-        }
-        match event {
-            Event::Paired(remote, host) => {
-                self.remote = Some(remote);
-                if let Some(p) = &mut self.pairing {
-                    p.paired(Instant::now());
-                }
-                self.ui.show_connected(&host);
-                self.keep_screen_on(true);
+        };
+        let next = match event {
+            Event::Found(remote, key, host) => {
+                link.mac = Some((remote, key));
+                self.macs.found(key, host)
             }
-            Event::Video(source) => self.source = Some(source),
+            Event::News(client::Event::Host(host)) => self.macs.changed(host),
+            Event::News(client::Event::Number(number)) => {
+                self.ui.show_number(&self.macs.name(), &number);
+                Do::Nothing
+            }
+            Event::News(client::Event::Trusted) => {
+                let key = link.mac.as_ref().map(|m| m.1);
+                match key.map(|k| self.trusted.trust(k, &self.macs.name())) {
+                    Some(Ok(())) => {
+                        info!("Trusts {} from now on", self.macs.name());
+                        self.macs.trusted()
+                    }
+                    result => {
+                        warn!("{result:?}");
+                        self.macs.trust_failed("This phone could not save the Mac. Is its storage full?");
+                        Do::Nothing
+                    }
+                }
+            }
+            Event::News(client::Event::TrustFailed(why)) => {
+                self.macs.trust_failed(&why);
+                Do::Nothing
+            }
+            Event::News(client::Event::Streaming) => {
+                self.macs.streaming();
+                Do::Nothing
+            }
+            Event::Video(source) => {
+                self.source = Some(source);
+                Do::Nothing
+            }
             Event::Ended(result) => {
+                self.link = None;
+                self.look_at = Instant::now() + if result.is_ok() { RENEW } else { LOOK_AGAIN };
+                self.missing = match &result {
+                    Err(f) if f.problem == Problem::NoAnswer => Missing::MacApp,
+                    _ => Missing::Cable,
+                };
                 self.connection_gone();
-                match result {
-                    Ok(()) => self.give_up("The Mac ended the connection.", Tone::Info),
-                    Err(failure) => self.on_failure(&failure),
+                self.macs.gone(&result, Instant::now());
+                if self.macs.phase() == Phase::Reconnecting {
+                    info!("Trying to reconnect");
+                }
+                Do::Nothing
+            }
+        };
+        self.perform(next);
+        self.show_state();
+    }
+
+    fn perform(&mut self, next: Do) {
+        let Some(remote) = self.remote() else { return };
+        match next {
+            Do::Nothing => {}
+            Do::RequestTrust => remote.request_trust(),
+            Do::Start => remote.start(),
+        }
+    }
+
+    /// Bring the screen in line with what is going on.
+    fn show_state(&mut self) {
+        let macs = self.macs.entries().into_iter().map(|e| Mac {
+            id: e.key.0,
+            name: e.name,
+            trusted: e.trusted,
+            status: match e.status {
+                discovery::Status::Available => Status::Available,
+                discovery::Status::Connecting => Status::Connecting,
+                discovery::Status::Connected => Status::Connected,
+                discovery::Status::Disconnected => Status::Disconnected,
+            },
+        });
+        self.ui.set_macs(macs.collect(), self.missing);
+
+        let notice = self.macs.take_notice();
+        let phase = self.macs.phase();
+        match phase {
+            Phase::List => {
+                let notice = notice.as_ref().map(|n| (n.text.as_str(), if n.is_error { Tone::Error } else { Tone::Info }));
+                if notice.is_some() || !matches!(self.ui.screen, Screen::Devices | Screen::Forgetting(_)) {
+                    self.ui.show_devices(notice);
                 }
             }
+            Phase::Connecting if matches!(self.ui.screen, Screen::Comparing { .. }) => {}
+            Phase::Connecting => self.ui.show_connecting(&self.macs.name()),
+            Phase::Reconnecting => self.ui.show_reconnecting(),
+            Phase::Connected if matches!(self.ui.screen, Screen::Streaming { .. }) => {}
+            Phase::Connected => self.ui.show_connected(&self.macs.name()),
         }
-    }
-
-    fn on_failure(&mut self, failure: &Failure) {
-        let next = self.pairing.as_mut().and_then(|p| p.failed(failure, Instant::now()));
-        if next.is_some() {
-            info!("Trying to reconnect");
-            self.retry_at = next;
-            self.ui.show_reconnecting();
-            return;
+        let keep_on = matches!(phase, Phase::Connected | Phase::Reconnecting);
+        if keep_on != self.screen_kept_on {
+            self.screen_kept_on = keep_on;
+            self.keep_screen_on(keep_on);
         }
-        let reconnecting = self.pairing.as_ref().is_some_and(Pairing::is_reconnecting);
-        match failure.problem {
-            Problem::WrongCode if reconnecting => {
-                self.give_up("The Mac shows a new code now. Enter it to connect again.", Tone::WrongCode);
-            }
-            Problem::WrongCode => self.give_up(&failure.to_string(), Tone::WrongCode),
-            Problem::Lost | Problem::Unreachable | Problem::Busy if reconnecting => {
-                self.give_up("The connection to the Mac is gone. Check the cable, then enter the code again.", Tone::Error);
-            }
-            _ => self.give_up(&failure.to_string(), Tone::Error),
-        }
-    }
-
-    fn give_up(&mut self, message: &str, tone: Tone) {
-        self.pairing = None;
-        self.keep_screen_on(false);
-        self.ui.show_connect(message, tone);
     }
 
     fn keep_screen_on(&self, on: bool) {
@@ -394,18 +516,26 @@ impl App {
 
     fn run_action(&mut self, action: Option<Action>) {
         match action {
-            Some(Action::Connect { code }) => {
-                self.pairing = Some(Pairing::new(code));
-                self.start_attempt();
+            Some(Action::Connect(id)) => {
+                let next = self.macs.tap(&PublicKey(id));
+                self.perform(next);
+            }
+            Some(Action::Confirm) => {
+                if let Some(remote) = self.remote() {
+                    remote.answer(true);
+                }
             }
             Some(Action::Cancel) => {
                 info!("Cancelled");
-                self.stop_session();
+                self.close_link();
+            }
+            Some(Action::Forget(id)) => {
+                self.macs.forget(&PublicKey(id));
             }
             Some(Action::Disconnect) => {
                 info!("Disconnecting");
-                self.stop_session();
-                self.ui.show_connect("Disconnected.", Tone::Info);
+                self.close_link();
+                self.ui.show_devices(Some(("Disconnected.", Tone::Info)));
             }
             None => {}
         }
@@ -433,7 +563,7 @@ impl App {
         let down = action == 0;
         let to_mac = self.ui.controls_mac();
         if key == KEY_BACK || (key == KEY_ESCAPE && !to_mac) {
-            if self.ui.screen == Screen::Connect {
+            if self.ui.screen == Screen::Devices {
                 return false; // the system closes the app
             }
             if !down {
@@ -448,18 +578,15 @@ impl App {
             return false;
         }
         if to_mac {
-            if let (Some(r), 0 | 1) = (&self.remote, action) {
+            if let (Some(r), 0 | 1) = (self.remote(), action) {
                 r.send_input(InputEvent::Key { key_code: key as u32, pressed: down });
             }
             return true;
         }
         if !down {
-            return matches!(key, 7..=16 | 19..=23 | 61 | 62 | 66 | KEY_DEL | 144..=153 | 160);
+            return matches!(key, 19..=23 | 61 | 62 | 66 | 160);
         }
         let action = match key {
-            7..=16 => self.ui.press(Button::Digit((key - 7) as u8)),
-            144..=153 => self.ui.press(Button::Digit((key - 144) as u8)),
-            KEY_DEL => self.ui.press(Button::Backspace),
             23 | 62 | 66 | 160 => self.ui.enter(), // D-pad centre, space, both Enter keys
             19..=22 | 61 => {
                 self.ui.move_focus(match key {
@@ -479,7 +606,7 @@ impl App {
 
     /// Let go of the Mac's mouse button if a dialog interrupts a touch.
     fn release_video_touch(&mut self) {
-        if let (Some((x, y)), Some(remote)) = (self.touching_video.take(), &self.remote) {
+        if let (Some((x, y)), Some(remote)) = (self.touching_video.take(), self.remote()) {
             remote.send_input(InputEvent::Pointer { x, y, action: PointerAction::Cancel, pointer_id: 0 });
         }
     }
@@ -532,7 +659,7 @@ impl App {
             return true;
         }
 
-        let Some(remote) = &self.remote else {
+        let Some(remote) = self.remote().cloned() else {
             return true;
         };
         let relative = |i| {

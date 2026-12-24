@@ -1,8 +1,8 @@
 //! Paints the screens. One set of colors, sizes and shapes for all of them.
 
 use crate::canvas::{rgb, wrap, Align, Canvas, Color, Rect};
-use crate::layout::{Area, ConnectLayout, StreamLayout};
-use crate::{Button, Font, Screen, Tone, Ui, CODE_LEN};
+use crate::layout::{Area, DevicesLayout, StreamLayout};
+use crate::{status_text, Button, Font, Screen, Status, Tone, Ui};
 
 const BACKGROUND: Color = rgb(0x0f172a);
 const PANEL: Color = rgb(0x1e293b);
@@ -29,9 +29,7 @@ struct Style {
     text: Color,
 }
 
-const NEUTRAL: Style = Style { fill: PANEL, pressed: PRESSED, border: None, text: TEXT };
 const OUTLINED: Style = Style { fill: PANEL, pressed: PRESSED, border: Some(BORDER), text: TEXT };
-const DISABLED: Style = Style { fill: PANEL, pressed: PANEL, border: None, text: MUTED };
 const PRIMARY: Style = Style { fill: ACCENT, pressed: ACCENT_PRESSED, border: None, text: TEXT };
 const DESTRUCTIVE: Style = Style { fill: DANGER, pressed: DANGER_PRESSED, border: None, text: TEXT };
 
@@ -98,16 +96,12 @@ impl Painter<'_> {
         }
     }
 
-    fn backspace(&mut self, r: Rect, color: Color) {
-        let (cx, cy) = r.center();
-        let k = self.scale;
-        let at = |x: f32, y: f32| (cx + x * k, cy + y * k);
-        let outline = [(-19.0, 0.0), (-8.0, -12.0), (17.0, -12.0), (17.0, 12.0), (-8.0, 12.0), (-19.0, 0.0)];
-        for w in outline.windows(2) {
-            self.c.line(at(w[0].0, w[0].1), at(w[1].0, w[1].1), 2.6 * k, color);
+    /// Three dots below each other: more to choose from.
+    fn options(&mut self, r: Rect, color: Color) {
+        let (x, y) = r.center();
+        for dy in [-8.0, 0.0, 8.0] {
+            self.dot(x, y + dy * self.scale, 4.5, color);
         }
-        self.c.line(at(-1.0, -5.0), at(9.0, 5.0), 2.6 * k, color);
-        self.c.line(at(-1.0, 5.0), at(9.0, -5.0), 2.6 * k, color);
     }
 }
 
@@ -131,6 +125,14 @@ fn fit(font: &mut Font, text: &str, r: Rect, size: f32) -> (f32, Vec<String>) {
     }
 }
 
+/// The parts of a name that the phone's font can show. Names in other scripts
+/// often contain a readable part, such as "MacBook".
+fn readable(name: &str, font: &Font) -> String {
+    let shown: String = name.chars().map(|c| if font.has(c) { c } else { ' ' }).collect();
+    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    if shown.chars().filter(|c| c.is_alphanumeric()).count() >= 2 { shown } else { "Mac".into() }
+}
+
 /// Cut off with "…" if wider than `max_width`.
 fn shorten(font: &mut Font, text: &str, size: f32, max_width: f32) -> String {
     if font.text_width(text, size) <= max_width {
@@ -148,9 +150,8 @@ impl Ui {
         self.pressed == Some(b) || self.flash.is_some_and(|(f, _)| f == b)
     }
 
-    /// The Mac's name, unless the phone's font cannot show it.
-    fn mac<'a>(&'a self, font: &Font) -> &'a str {
-        if !self.host.is_empty() && self.host.chars().all(|c| font.has(c)) { &self.host } else { "the Mac" }
+    fn mac(&self, font: &Font) -> String {
+        if self.host.is_empty() { "the Mac".into() } else { readable(&self.host, font) }
     }
 
     /// The part of the screen that covers or surrounds the video. `None` if
@@ -201,11 +202,11 @@ impl Ui {
     pub fn draw(&self, c: &mut Canvas, font: &mut Font) {
         let area = self.area();
         match self.screen {
-            Screen::Connect | Screen::Connecting => {
+            Screen::Devices => {
                 c.clear(BACKGROUND);
-                self.draw_connect(c, font, &ConnectLayout::new(&area));
+                self.draw_devices(c, font, &self.devices_layout());
             }
-            Screen::Reconnecting => {
+            Screen::Comparing { .. } | Screen::Connecting | Screen::Reconnecting | Screen::Forgetting(_) => {
                 c.clear(BACKGROUND);
                 self.draw_card(c, font);
             }
@@ -226,52 +227,50 @@ impl Ui {
         }
     }
 
-    fn draw_connect(&self, c: &mut Canvas, font: &mut Font, l: &ConnectLayout) {
-        let connecting = self.screen == Screen::Connecting;
+    fn draw_devices(&self, c: &mut Canvas, font: &mut Font, l: &DevicesLayout) {
         let mut p = Painter { c, font, scale: l.scale, text: l.text };
         p.line("SideScreen", l.title, 38.0, Align::Left, TEXT);
-        if let Some(r) = l.subtitle {
-            p.line("Your Mac's screen, over USB", r, 19.0, Align::Left, MUTED);
-        }
-        p.line("Enter the code shown on the Mac", l.label, 19.0, Align::Left, TEXT);
+        p.line("Your Mac's screen, over USB", l.subtitle, 19.0, Align::Left, MUTED);
 
-        let digits: Vec<char> = self.code.chars().collect();
-        for (i, r) in l.boxes.iter().enumerate() {
-            p.c.round_rect(*r, 10.0 * l.scale, PANEL);
-            let (width, color) = match () {
-                () if i == digits.len() && !connecting => (2.5, ACCENT_TEXT),
-                () if self.tone == Tone::WrongCode => (1.5, ERROR_TEXT),
-                () => (1.5, BORDER),
-            };
-            p.c.round_rect_outline(*r, 10.0 * l.scale, width * l.scale, color);
-            if let Some(d) = digits.get(i) {
-                p.line(&d.to_string(), *r, 36.0, Align::Center, if connecting { MUTED } else { TEXT });
+        for (mac, row) in self.visible_macs(l) {
+            let radius = 14.0 * l.scale;
+            let ready = mac.status == Status::Available;
+            let pressed = self.is_pressed(Button::Mac(mac.id));
+            p.c.round_rect(row.panel, radius, if pressed { PRESSED } else { PANEL });
+            if ready {
+                p.c.round_rect_outline(row.panel, radius, 2.0 * l.scale, ACCENT_TEXT);
+            }
+            let (active, state) = status_text(mac);
+            let name = readable(&mac.name, p.font);
+            p.line(&name, row.name, 21.0, Align::Left, if active { TEXT } else { MUTED });
+            // On a pressed row the quieter color would be hard to read.
+            let color = if pressed { TEXT } else { MUTED };
+            p.dot(row.status.x + 5.0 * l.scale, row.status.center().1, 10.0, if active { CONNECTED } else { BORDER });
+            let lead = 20.0 * l.scale;
+            let text = Rect::new(row.status.x + lead, row.status.y, row.status.w - lead, row.status.h);
+            p.line(state, text, 16.0, Align::Left, color);
+            if mac.trusted {
+                if self.is_pressed(Button::Options(mac.id)) {
+                    p.c.round_rect(row.options, radius, PRESSED);
+                }
+                p.options(row.options, TEXT);
             }
         }
-
-        if connecting {
-            p.button("Cancel", l.connect, 22.0, &OUTLINED, self.is_pressed(Button::Cancel));
-            let line = Rect::new(l.message.x, l.message.y, l.message.w, 25.0 * l.text);
-            let text = "Connecting to the Mac";
-            p.line(text, Rect::new(line.x, line.y, line.w - 64.0 * l.scale, line.h), 18.0, Align::Left, TEXT);
-            let end = p.font.text_width(text, 18.0 * l.text).min(line.w - 64.0 * l.scale);
-            p.progress(line.x + end + 14.0 * l.scale, line.center().1 + 2.0 * l.scale, self.dots);
-        } else {
-            let style = if digits.len() == CODE_LEN { &PRIMARY } else { &DISABLED };
-            p.button("Connect", l.connect, 22.0, style, self.is_pressed(Button::Connect));
-            let color = if self.tone == Tone::Info { MUTED } else { ERROR_TEXT };
-            p.paragraph(&self.message, l.message, 18.0, Align::Left, color);
+        if let Some(r) = l.more {
+            p.button("More", r, 18.0, &OUTLINED, self.is_pressed(Button::More));
         }
-
-        for (button, r) in &l.keys {
-            let idle = connecting || (*button == Button::Backspace && digits.is_empty());
-            let style = if idle { &DISABLED } else { &NEUTRAL };
-            let caption = if let Button::Digit(d) = button { d.to_string() } else { String::new() };
-            p.button(&caption, *r, 32.0, style, self.is_pressed(*button));
-            if *button == Button::Backspace {
-                p.backspace(*r, style.text);
-            }
+        let (help, tone) = self.help();
+        if let Some(r) = l.empty {
+            // Nothing to list yet: say so, and that the app keeps looking.
+            p.c.round_rect_outline(r, 14.0 * l.scale, 1.5 * l.scale, BORDER);
+            let pad = 20.0 * l.scale;
+            let inside = Rect::new(r.x + pad, r.y, r.w - 2.0 * pad, r.h);
+            let text = "Looking for your Mac";
+            let text_w = p.font.text_width(text, 19.0 * l.text).min(inside.w - 56.0 * l.scale);
+            p.line(text, Rect::new(inside.x, inside.y, text_w + 1.0, inside.h), 19.0, Align::Left, TEXT);
+            p.progress(inside.x + text_w + 14.0 * l.scale, r.center().1 + 2.0 * l.scale, self.dots);
         }
+        p.paragraph(&help, l.help, 18.0, Align::Left, if tone == Tone::Error { ERROR_TEXT } else { MUTED });
         self.draw_focus(&mut p);
     }
 
@@ -283,7 +282,7 @@ impl Ui {
 
     fn draw_card(&self, c: &mut Canvas, font: &mut Font) {
         let Some((l, buttons)) = self.card() else { return };
-        let (headline, body) = self.card_text(self.mac(font));
+        let (headline, body) = self.card_text(&self.mac(font));
         let mut p = Painter { c, font, scale: l.scale, text: l.text };
         p.c.round_rect(l.panel, 18.0 * l.scale, BACKGROUND);
         p.c.round_rect_outline(l.panel, 18.0 * l.scale, 1.5 * l.scale, BORDER);
@@ -291,12 +290,19 @@ impl Ui {
             p.progress(r.center().0 - 20.0 * l.scale, r.center().1, self.dots);
         }
         p.line(&headline, l.headline, 26.0, Align::Center, TEXT);
+        if let (Some(r), Screen::Comparing { number, .. }) = (l.number, &self.screen) {
+            let (left, right) = number.split_at(number.len() / 2);
+            p.line(&format!("{left} {right}"), r, 52.0, Align::Center, ACCENT_TEXT);
+        }
         p.paragraph(&body, l.body, 18.0, Align::Center, if self.late { TEXT } else { MUTED });
         for (button, r) in buttons.iter().zip(&l.buttons) {
             let (caption, style) = match button {
                 Button::Disconnect if buttons.len() > 1 => ("Disconnect", &DESTRUCTIVE),
                 Button::Disconnect => ("Disconnect", &OUTLINED),
                 Button::Resume => ("Keep using", &OUTLINED),
+                Button::Matches => ("Same number", &PRIMARY),
+                Button::Forget => ("Forget", &DESTRUCTIVE),
+                Button::Keep => ("Keep", &OUTLINED),
                 _ => ("Cancel", &OUTLINED),
             };
             p.button(caption, *r, 21.0, style, self.is_pressed(*button));
@@ -320,10 +326,7 @@ impl Ui {
             StreamLayout::Button(r) => {
                 p.c.round_rect(r, r.w / 2.0, if pressed { PRESSED } else { PANEL });
                 p.c.round_rect_outline(r, r.w / 2.0, 1.5 * d, BORDER);
-                let (x, y) = r.center();
-                for dy in [-9.0, 0.0, 9.0] {
-                    p.dot(x, y + dy * d, 4.5, TEXT);
-                }
+                p.options(r, TEXT);
                 p.dot(r.x + r.w - 7.0 * d, r.y + 7.0 * d, 11.0, CONNECTED);
             }
             StreamLayout::Panel { state, tip, button } => {
@@ -349,6 +352,7 @@ impl Painter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Missing;
 
     /// Contrast ratio as defined by WCAG 2.
     fn contrast(a: Color, b: Color) -> f32 {
@@ -365,7 +369,7 @@ mod tests {
 
     #[test]
     fn text_is_readable_on_every_surface() {
-        for style in [NEUTRAL, OUTLINED, DISABLED, PRIMARY, DESTRUCTIVE] {
+        for style in [OUTLINED, PRIMARY, DESTRUCTIVE] {
             for fill in [style.fill, style.pressed] {
                 let r = contrast(style.text, fill);
                 assert!(r >= 4.5, "{r:.2}: {:?} on {fill:?}", style.text);
@@ -393,22 +397,36 @@ mod tests {
     fn no_message_is_cut_off() {
         let Some(mut font) = Font::load(&["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]) else { return };
         for (size, metrics) in crate::tests::screens() {
-            let area = Area::new(size, &metrics);
-            let l = ConnectLayout::new(&area);
-            for text in crate::tests::MESSAGES {
-                let (_, lines) = fit(&mut font, text, l.message, 18.0 * l.text);
-                assert!(!lines.concat().ends_with('…'), "{text:?} on {size:?} {metrics:?}: {lines:?}");
-            }
             let mut ui = Ui::new();
             ui.resize(size.0 as usize, size.1 as usize);
             ui.set_metrics(metrics);
-            ui.show_connected("Sita's MacBook Pro");
+            let mut helps: Vec<String> = crate::tests::MESSAGES.iter().map(|m| m.to_string()).collect();
+            for missing in [Missing::Cable, Missing::MacApp] {
+                ui.set_macs(Vec::new(), missing);
+                helps.push(ui.help().0);
+            }
+            for n in [1, 9] {
+                ui.set_macs(crate::tests::macs(n), Missing::Cable);
+                helps.push(ui.help().0);
+                let l = ui.devices_layout();
+                for text in &helps {
+                    let (_, lines) = fit(&mut font, text, l.help, 18.0 * l.text);
+                    assert!(!lines.concat().ends_with('…'), "{text:?} on {size:?} {metrics:?}: {lines:?}");
+                }
+            }
+            ui.show_number("Sita's MacBook Pro", "123456");
             let mut check = |ui: &Ui| {
                 let (l, _) = ui.card().expect("a dialog");
                 let (_, body) = ui.card_text(&ui.host);
                 let (_, lines) = fit(&mut font, &body, l.body, 18.0 * l.text);
                 assert!(!lines.concat().ends_with('…'), "{body:?} on {size:?} {metrics:?}: {lines:?}");
             };
+            check(&ui);
+            for other in [Screen::Comparing { number: "1".into(), confirmed: true }, Screen::Connecting, Screen::Forgetting([0; 32])] {
+                ui.screen = other;
+                check(&ui);
+            }
+            ui.show_connected("Sita's MacBook Pro");
             check(&ui);
             ui.late = true;
             check(&ui);
@@ -417,6 +435,20 @@ mod tests {
             check(&ui);
             ui.show_reconnecting();
             check(&ui);
+        }
+    }
+
+    #[test]
+    fn names_the_font_cannot_show_keep_their_readable_part() {
+        let Some(font) = Font::load(&["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]) else { return };
+        for (name, shown) in [
+            ("Ram's MacBook Pro", "Ram's MacBook Pro"),
+            ("रामको MacBook Pro", "MacBook Pro"),
+            ("रामको म्याक", "Mac"),
+            ("ラムのMacBook Air", "MacBook Air"),
+            ("😀", "Mac"),
+        ] {
+            assert_eq!(readable(name, &font), shown);
         }
     }
 

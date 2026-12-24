@@ -6,10 +6,10 @@ android.c) and the real test Mac, and checks every connection state.
 
 The pictures it saves are what the app draws, but they are not screenshots of
 a phone or an emulator."""
-import os, re, signal, subprocess, sys, threading, time
+import os, re, shutil, signal, subprocess, sys, threading, time
 
 FAKE, APP, REPLAY, RENDER, FONT, OUT = sys.argv[1:]
-CODE = "482915"
+DATA = os.path.join(OUT, "data")
 failures = 0
 
 
@@ -29,13 +29,14 @@ def ppm(path):
 class Mac:
     """The real session code of the Mac app, with a file as its screen."""
 
-    def __init__(self, code=CODE, pictures=True):
+    def __init__(self, name, pictures=True):
         video = os.path.join(OUT, "video.h264" if pictures else "empty.h264")
         nal = lambda kind, body: b"\0\0\0\1" + bytes([kind, 0x80]) + body
         units = [nal(0x65 if i % 30 == 0 else 0x41, bytes([i + 1]) * 400) for i in range(60)] if pictures else []
         open(video, "wb").write(nal(0x67, b"\1\2") + nal(0x68, b"\3\4") + b"".join(units))
         self.log = open(os.path.join(OUT, "mac.txt"), "ab")
-        self.p = subprocess.Popen(["stdbuf", "-oL", REPLAY, code, video, "1920", "1080", "30"], stdout=subprocess.PIPE, stderr=self.log)
+        command = ["stdbuf", "-oL", REPLAY, os.path.join(DATA, "mac-" + name), video, "1920", "1080", "30", "--ask"]
+        self.p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         self.lines = []
         threading.Thread(target=self.read, daemon=True).start()
         time.sleep(0.3)
@@ -46,6 +47,16 @@ class Mac:
 
     def saw(self, text, seconds=5):
         return wait(lambda: any(text in l for l in self.lines), seconds)
+
+    def number(self):
+        """The newest number that the Mac shows, once there is one."""
+        found = lambda: [l.split()[1] for l in self.lines if l.startswith("NUMBER")]
+        result(wait(found, 5), "the Mac shows a number")
+        return found()[-1]
+
+    def answer(self, yes):
+        self.p.stdin.write(b"yes\n" if yes else b"no\n")
+        self.p.stdin.flush()
 
     def kill(self):
         """Ends every connection at once, like pulling the cable."""
@@ -63,10 +74,12 @@ def wait(condition, seconds):
 
 
 class Phone:
-    def __init__(self, name, w=1080, h=2400, density=2.625, font=1.0, cutout=(0, 0, 0, 0), reader=0, api=28):
+    def __init__(self, name, data=None, w=1080, h=2400, density=2.625, font=1.0, cutout=(0, 0, 0, 0), reader=0, api=28):
         self.name, self.settings = name, (density, font, *cutout)
         self.log = []
-        self.p = subprocess.Popen([FAKE, APP], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        private = os.path.join(DATA, "phone-" + (data or name))
+        os.makedirs(private, exist_ok=True)
+        self.p = subprocess.Popen([FAKE, APP, private], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         threading.Thread(target=self.read, daemon=True).start()
         self.do(f"api {api}")
         self.do("settings " + " ".join(map(str, self.settings)) + f" {reader}")
@@ -90,10 +103,15 @@ class Phone:
     def size(self, w, h):
         self.w, self.h = w, h
         self.do(f"size {w} {h}")
-        self.expected = os.path.join(OUT, f"expected-{self.name}-{w}x{h}")
+        self.render()
+
+    def render(self, number="000000"):
+        """Draw what the app should show, with this number to compare."""
+        self.expected = os.path.join(OUT, f"expected-{self.name}-{self.w}x{self.h}")
         os.makedirs(self.expected, exist_ok=True)
         density, font, *cutout = self.settings
-        subprocess.run([RENDER, FONT, self.expected, *map(str, (w, h, density, font, *cutout))], check=True)
+        command = [RENDER, FONT, self.expected, *map(str, (self.w, self.h, density, font, *cutout))]
+        subprocess.run(command, check=True, env={**os.environ, "RENDER_NUMBER": number})
         self.at = {}
         for line in open(os.path.join(self.expected, "positions.txt")):
             screen, button, x, y = line.split()
@@ -101,10 +119,6 @@ class Phone:
 
     def tap(self, screen, button):
         self.do("tap %s %s" % self.at[screen, button])
-
-    def type(self, code):
-        for d in code:
-            self.tap("ready", d)
 
     def shot(self):
         path = os.path.join(OUT, "now.ppm")
@@ -159,33 +173,36 @@ class Phone:
             print("\n".join(self.log[-15:]))
 
 
+def get_to_know(phone, mac, save=None):
+    """The first connection: a number on both screens, confirmed on both."""
+    name = phone.name
+    phone.shows("new", save=save and f"{save}-2-new-mac")
+    phone.tap("new", "mac")
+    number = mac.number()
+    phone.render(number)
+    phone.shows("number", save=save and f"{save}-3-number")
+    result(not mac.saw("STREAMING", 0.5), f"{name}: no picture before both have confirmed")
+    phone.tap("number", "matches")
+    phone.shows("number-confirmed", save=save and f"{save}-4-confirmed")
+    result(not mac.saw("STREAMING", 0.5), f"{name}: the phone's confirmation alone is not enough")
+    mac.answer(True)
+    result(mac.saw("STREAMING"), f"{name}: streams once both have confirmed")
+
+
 def whole_visit(name, **device):
     """Everything a user does, on one device."""
     phone = Phone(name, **device)
-    phone.shows("start", save=f"{name}-1-start")
-    phone.type("345")
-    phone.shows("typing")
-    phone.type("678")
-    phone.shows("ready", save=f"{name}-2-ready")
-
-    # Nothing listens: the code stays, only the reason is new.
-    phone.tap("ready", "connect")
-    phone.shows("error", save=f"{name}-3-cannot-reach-the-mac")
-
-    mac = Mac()
-    phone.tap("ready", "connect")
-    phone.shows("wrong-code", save=f"{name}-4-wrong-code")
-
-    phone.type(CODE)
-    phone.tap("ready", "connect")
-    result(mac.saw("PAIRED"), f"{name}: pairs")
+    phone.shows("no-cable", save=f"{name}-1-looking")
+    mac = Mac(name)
+    get_to_know(phone, mac, save=name)
     phone.shows("streaming", save=f"{name}-5-streaming")
     phone.shows("streaming-later")
     result(phone.says("KEEP SCREEN ON 1"), f"{name}: keeps the screen on")
 
     # Touch the middle of the video, then use the menu.
     phone.do(f"tap {phone.w / 2} {phone.h / 2}")
-    result(wait(lambda: any(re.search(r"Pointer { x: 0\.(5|49)\d*, y: 0\.(5|49)\d*, action: Down", l) for l in mac.lines), 5) and mac.saw("action: Up"), f"{name}: touch reaches the Mac")
+    down = r"Pointer { x: 0\.(5|49)\d*, y: 0\.(5|49)\d*, action: Down"
+    result(wait(lambda: any(re.search(down, l) for l in mac.lines), 5) and mac.saw("action: Up"), f"{name}: touch reaches the Mac")
     phone.do("key 29")
     result(mac.saw("Key { key_code: 29, pressed: true }"), f"{name}: keys reach the Mac")
     if ("streaming", "menu") in phone.at:
@@ -221,30 +238,110 @@ def whole_visit(name, **device):
     # Pull the cable; plug it in again; the same Mac is found by itself.
     mac.kill()
     phone.shows("reconnecting", save=f"{name}-8-reconnecting")
-    mac = Mac()
-    result(mac.saw("PAIRED", 10), f"{name}: reconnects by itself")
+    mac = Mac(name)
+    result(mac.saw("STREAMING", 10), f"{name}: reconnects by itself")
     phone.shows("streaming")
 
     phone.do("key 4")
     phone.tap("menu", "disconnect")
-    phone.shows("disconnected", save=f"{name}-9-disconnected")
+    phone.shows("ended", save=f"{name}-9-disconnected")
     result(phone.says("KEEP SCREEN ON 0"), f"{name}: lets the screen sleep again")
-    n = len(phone.log)
+    n = len(mac.lines)
+    time.sleep(2.5)
+    result(not any("STREAMING" in l for l in mac.lines[n:]), f"{name}: does not reconnect after Disconnect")
+
+    # From now on one tap is enough, also after restarting both apps.
+    phone.tap("ended", "mac")
+    phone.shows("streaming")
+    phone.end()
+    mac.kill()
+    mac = Mac(name)
+    phone = Phone(name, **device)
+    phone.shows("available", save=f"{name}-10-trusted")
+    phone.tap("available", "mac")
+    phone.shows("streaming")
+    result(not any(l.startswith("NUMBER") for l in mac.lines), f"{name}: a trusted phone is not asked again")
     phone.do("key 4")
-    result(any("LEFT TO THE SYSTEM: key 4" in l for l in phone.log[n - 1 :]) or phone.says("LEFT TO THE SYSTEM: key 4"), f"{name}: Back closes the app from here")
+    phone.tap("menu", "disconnect")
+    phone.shows("ended")
+    phone.do("key 4")
+    result(phone.says("LEFT TO THE SYSTEM: key 4"), f"{name}: Back closes the app from the list")
     mac.kill()
     phone.end()
 
 
-def special_cases():
-    name = "special"
+def refusals():
+    name = "refusals"
+    phone = Phone(name)
+    mac = Mac(name)
+    # The Mac says no.
+    phone.shows("new")
+    phone.tap("new", "mac")
+    phone.render(mac.number())
+    phone.shows("number")
+    phone.tap("number", "matches")
+    mac.answer(False)
+    phone.shows("refused", save="refused-by-the-mac")
+    # Asking again at once is not possible.
+    phone.tap("new", "mac")
+    time.sleep(5.5)
+
+    # The phone says no: the question disappears from the Mac.
+    phone.tap("new", "mac")
+    result(wait(lambda: len([l for l in mac.lines if l.startswith("NUMBER")]) == 2, 5), f"{name}: the Mac can be asked again later")
+    phone.render(mac.number())
+    phone.shows("number")
+    phone.tap("number", "cancel")
+    phone.shows("new")
+    mac.answer(True)  # too late
+    time.sleep(1)
+    result(not mac.saw("STREAMING", 0.5), f"{name}: a late answer has no effect")
+    phone.end()
+    mac.kill()
+    trusted = os.path.join(DATA, "mac-" + name, "trusted.json")
+    result(not os.path.exists(trusted), f"{name}: nobody was remembered")
+
+
+def changes():
+    name = "changes"
     phone = Phone(name, w=1920, h=1080)
+    mac = Mac(name)
+    get_to_know(phone, mac)
+    phone.shows("streaming", save="special-video-fills-the-screen")
+
+    # The Mac no longer trusts the phone when it comes back.
+    mac.kill()
+    phone.shows("reconnecting")
+    os.remove(os.path.join(DATA, "mac-" + name, "trusted.json"))
+    mac = Mac(name)
+    time.sleep(2)
+    result(not any("STREAMING" in l or "NUMBER" in l for l in mac.lines), f"{name}: a revoked phone gets nothing and does not ask by itself")
+    phone.tap("new", "mac")
+    phone.render(mac.number())
+    phone.shows("number")
+    phone.tap("number", "matches")
+    mac.answer(True)
+    phone.shows("streaming")
+    phone.do("key 4")
+    phone.tap("menu", "disconnect")
+    phone.shows("ended")
+
+    # Another Mac with the same name is another Mac.
+    mac.kill()
+    other = Mac("other")
+    time.sleep(3)
+    phone.tap("several", "mac")
+    result(wait(lambda: any(l.startswith("NUMBER") for l in other.lines), 5), f"{name}: another Mac of the same name must be confirmed, too")
+    phone.do("key 4")
+    other.kill()
+    phone.end()
 
     # The Mac app hangs: connecting can be stopped.
-    mac = Mac()
+    mac = Mac(name)
+    phone = Phone(name, w=1920, h=1080)
+    phone.shows("available")
     os.kill(mac.p.pid, signal.SIGSTOP)
-    phone.type("345678")
-    phone.tap("ready", "connect")
+    phone.tap("available", "mac")
     phone.shows("connecting", save="special-connecting")
     phone.tap("connecting", "cancel")
     result(phone.says("Cancelled"), f"{name}: connecting can be cancelled")
@@ -252,93 +349,75 @@ def special_cases():
     mac.kill()
 
     # The Mac sends no picture, for example without permission.
-    for _ in range(6):
-        phone.do("key 67")
-    mac = Mac(pictures=False)
-    phone.type(CODE)
-    phone.tap("ready", "connect")
+    mac = Mac(name, pictures=False)
+    phone.shows("available", 12)
+    phone.tap("available", "mac")
     phone.shows("waiting", save="special-waiting")
     phone.shows("no-picture", 12, save="special-no-picture")
     phone.tap("waiting", "disconnect")
-    phone.shows("disconnected")
-    mac.kill()
+    phone.shows("ended")
 
-    # The Mac app restarts with another code while the phone reconnects.
-    mac = Mac()
-    phone.type(CODE)
-    phone.tap("ready", "connect")
-    phone.shows("streaming", save="special-video-fills-the-screen")
-    mac.kill()
-    phone.shows("reconnecting")
-    mac = Mac(code="111111")
-    result(phone.says("Wrong code", 10), f"{name}: a new code ends reconnecting")
-    time.sleep(5)
-    tries = sum("wrong pairing code" in l for l in open(os.path.join(OUT, "mac.txt"), errors="replace"))
-    result(tries == 1 + VISITS, f"{name}: a new code is tried once, not again and again ({tries - VISITS})")
-    # Reconnecting can be stopped.
-    phone.type("111111")
-    phone.tap("ready", "connect")
-    phone.shows("streaming")
-    mac.kill()
-    phone.shows("reconnecting")
+    # Forget the Mac: it must be confirmed again.
+    phone.tap("available", "options")
+    phone.shows("forget", save="special-forget")
+    phone.tap("forget", "forget")
+    phone.tap("new", "mac")
+    result(wait(lambda: any(l.startswith("NUMBER") for l in mac.lines), 5), f"{name}: a forgotten Mac must be confirmed again")
     phone.do("key 4")
-    phone.shows("disconnected")
-    mac = Mac(code="111111")
-    result(not mac.saw("PAIRED", 4), f"{name}: after stopping, the app does not reconnect")
+    # Hidden, the app does not stay connected.
+    phone.do("hide")
+    time.sleep(1)
+    log = lambda: open(os.path.join(OUT, "mac.txt"), errors="replace").read().count("Connection ended")
+    before = log()
+    time.sleep(3)
+    result(log() == before, f"{name}: a hidden app leaves the Mac alone")
+    phone.do("show")
     mac.kill()
-
-    # Without touch: Tab highlights "1", Enter presses it.
-    mac = Mac(code="111111")
-    phone.do("key 61")
-    for _ in range(6):
-        phone.do("key 66")
-    phone.do("key 111")  # nothing to go back to
-    for d in "111111":
-        phone.do("key 67")
-    for d in "111111":
-        phone.do("key 8")
-    phone.do("key 61")
-    while_highlighted = phone.says("LEFT TO THE SYSTEM: key 111")
-    result(while_highlighted, f"{name}: Escape on the first screen is left to the system")
     phone.end()
-    mac.kill()
 
 
 def screen_reader():
     name = "screen reader"
     phone = Phone("reader", reader=1)
     views = lambda: [l for l in phone.do("views") if l.startswith("VIEW")]
-    result(wait(lambda: any(l.endswith("7, button") for l in views()), 5), f"{name}: every key has a description")
-    line = next(l for l in views() if l.endswith("7, button"))
+    result(wait(lambda: any("USB data cable" in l for l in views()), 5), f"{name}: says what to do")
+    mac = Mac("reader")
+    result(phone.says("SAYS Test Mac is available"), f"{name}: a new Mac is read out")
+    result(wait(lambda: any(l.endswith("Test Mac, Available, not trusted yet, button") for l in views()), 5), f"{name}: the Mac is described")
+    line = next(l for l in views() if "Test Mac" in l)
     x, y, w, h = map(int, line.split()[1:5])
-    result(phone.at["ready", "7"] == (str(x + w // 2), str(y + h // 2)) or abs(int(phone.at["ready", "7"][0]) - x - w / 2) < 3, f"{name}: it lies on the key")
+    mx, my = map(int, phone.at["new", "mac"])
+    result(abs(mx - x - w / 2) < 3 and abs(my - y - h / 2) < 3, f"{name}: the description lies on the button")
     phone.do(f"hover {x + 5} {y + 5}")
-    result(phone.says("EXPLORES 7, button"), f"{name}: exploring by touch finds the key")
-    phone.type("7")
-    result(phone.says("SAYS 1 of 6 digits"), f"{name}: typing is read out")
-    result(wait(lambda: any("1 of 6 digits entered" in l for l in views()), 5), f"{name}: the code field is up to date")
-    phone.type("77777")
-    phone.tap("ready", "connect")
-    result(phone.says("SAYS Can't reach the Mac"), f"{name}: errors are read out")
-    mac = Mac(code="777777")
-    phone.tap("ready", "connect")
+    result(phone.says("EXPLORES Test Mac"), f"{name}: exploring by touch finds it")
+    phone.tap("new", "mac")
+    number = " ".join(mac.number())
+    result(phone.says(f"SAYS Does the Mac show the number {number}?"), f"{name}: the number is read out digit by digit")
+    phone.tap("number", "matches")
+    result(phone.says("SAYS Now click Allow on the Mac"), f"{name}: the next step is read out")
+    mac.answer(True)
     result(phone.says("SAYS Connected to Test Mac"), f"{name}: the connection is read out")
     result(wait(lambda: any("Disconnect, button" in l for l in views()) and len(views()) <= 3, 5), f"{name}: old controls are gone")
     mac.kill()
     result(phone.says("SAYS Connection lost. Reconnecting."), f"{name}: a lost connection is read out")
     phone.end()
     phone = Phone("no-reader", api=26)
-    phone.type("1")
+    phone.shows("no-cable")
     result(not [l for l in phone.do("views") if l.startswith("VIEW")], "without a screen reader no views are made (also on Android 8)")
     phone.end()
 
 
-VISITS = 3
+shutil.rmtree(DATA, ignore_errors=True)
 open(os.path.join(OUT, "mac.txt"), "w").close()
 whole_visit("portrait", w=1080, h=2400)
 whole_visit("landscape", w=2400, h=1080)
 whole_visit("small-large-text", w=720, h=1280, density=2.0, font=1.3, cutout=(0, 48, 0, 0))
-special_cases()
+refusals()
+changes()
 screen_reader()
+for d in os.listdir(DATA):
+    for f in os.listdir(os.path.join(DATA, d)):
+        mode = os.stat(os.path.join(DATA, d, f)).st_mode & 0o777
+        result(mode == 0o600, f"{d}/{f} is private")
 print(f"{failures} failures")
 sys.exit(failures > 0)

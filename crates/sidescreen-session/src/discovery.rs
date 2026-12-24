@@ -109,6 +109,15 @@ impl Macs {
         }
     }
 
+    /// The Mac at the other end of the cable, or the one that was there last.
+    pub fn name(&self) -> String {
+        if let Some(h) = &self.here {
+            return h.host.name.clone();
+        }
+        let wanted = if let Intent::Connect(k) | Intent::Reconnect(k, _) = self.intent { Some(k) } else { None };
+        self.trusted.list().into_iter().find(|p| Some(p.key) == wanted).map_or_else(|| "the Mac".into(), |p| p.name)
+    }
+
     fn trust_is_mutual(&self) -> bool {
         self.here.as_ref().is_some_and(|h| h.host.trusted && self.trusted.is_trusted(&h.key))
     }

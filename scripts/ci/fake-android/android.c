@@ -246,11 +246,11 @@ static void save(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 2);
+    CHECK(argc == 3); /* the app's library, its private directory */
     void *lib = dlopen(argv[1], RTLD_NOW); if (!lib) { puts(dlerror()); return 1; }
     void (*create)(Activity *, void *, size_t) = (void (*)(Activity *, void *, size_t))dlsym(lib, "ANativeActivity_onCreate"); CHECK(create);
     ui_thread = pthread_self(); ALooper_prepare(0);
-    Callbacks cb = {0}; Activity a = {.callbacks = &cb, .env = &env, .clazz = make("Activity"), .sdk = 28};
+    Callbacks cb = {0}; Activity a = {.callbacks = &cb, .env = &env, .clazz = make("Activity"), .in = argv[2], .sdk = 28};
     char line[512]; int started = 0, n = 0;
     /* Read bytes one at a time: stdio would hide input from poll(). */
     for (;;) {
