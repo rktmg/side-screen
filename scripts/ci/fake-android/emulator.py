@@ -140,6 +140,11 @@ class Phone:
         if self.trouble == "lost emulator" and self.starts > 1:
             return None
         text = " ".join(a)
+        if text in ("logcat -d -s SideScreen", "dumpsys window displays") and self.trouble == "slow emulator" and self.starts == 1 and self.frames is not None:
+            time.sleep(17)  # as on Android 9 in the CI while it showed the video
+        if text == "logcat -d -s SideScreen; dumpsys window displays":
+            log, displays = (self.adb(part.split()) for part in text.split("; "))
+            return log + displays
         if a[0] in ("kill-server", "install", "reverse", "root", "wait-for-device", "settings", "true"):
             return ""
         if a[0] == "getprop":
@@ -205,7 +210,10 @@ def serve(*arguments):
             c, _ = s.accept()
             with c:
                 out = phone.adb(json.loads(c.makefile().readline()))
-                c.sendall(b"\1" if out is None else b"\0" + (out if isinstance(out, bytes) else out.encode()))
+                try:
+                    c.sendall(b"\1" if out is None else b"\0" + (out if isinstance(out, bytes) else out.encode()))
+                except BrokenPipeError:
+                    pass  # `timeout` has ended the caller
 
 
 if __name__ == "__main__":

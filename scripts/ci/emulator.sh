@@ -22,42 +22,58 @@ similarity() {
     echo "${s:-none}"
 }
 
-# What the app last said about its window: width, height, density, text size
-# and the four edges that the camera takes. Nothing if it has not said it yet.
-app_window() {
-    local log size metrics
-    log=$(timeout 20 adb logcat -d -s SideScreen) || true
-    size=$(grep -oE "Window (is now )?[0-9]+x[0-9]+" <<<"$log" | tail -1 | grep -oE '[0-9]+' | xargs) || true
-    metrics=$(grep "Display density" <<<"$log" | tail -1 | sed -E 's/.*density ([0-9.]+) text ([0-9.]+) insets \[([^]]*)\].*/\1 \2 \3/; s/,//g') || true
-    [[ -z "$size" || -z "$metrics" ]] || echo "$size $metrics"
+# One look at the window: width and height as the app last reported them, the
+# size of the whole screen as it is turned now, density, text size and the four
+# edges that the camera takes. One call for everything: while a slow emulator
+# shows a video, every answer of adb can take many seconds.
+window_reading() {
+    local answer size screen metrics
+    answer=$(timeout 60 adb shell "logcat -d -s SideScreen; dumpsys window displays" 2>/dev/null | tr -d '\r') || { echo "no answer"; return; }
+    size=$(grep -oE "Window (is now )?[0-9]+x[0-9]+" <<<"$answer" | tail -1 | grep -oE '[0-9]+' | xargs) || true
+    screen=$(grep -oE ' cur=[0-9]+x[0-9]+' <<<"$answer" | head -1 | cut -d= -f2) || true
+    metrics=$(grep "Display density" <<<"$answer" | tail -1 | sed -E 's/.*density ([0-9.]+) text ([0-9.]+) insets \[([^]]*)\].*/\1 \2 \3/; s/,//g') || true
+    echo "${size:-0 0} ${screen:-unknown} ${metrics:-unknown}"
 }
 
-# The size of the whole screen as it is turned now, such as 2400x1080.
-screen_size() { timeout 20 adb shell dumpsys window displays | tr -d '\r' | grep -oE ' cur=[0-9]+x[0-9]+' | head -1 | cut -d= -f2 || true; }
-
-# Wait until the app's window covers the screen and has stopped changing. A
-# window can be 1x1 at first, or lack the space of the bars that are about to
-# go away; a picture made for that size could never match. Sets W and H.
-settle() { # [seconds]
-    local limit=${1:-60} end=$((SECONDS + ${1:-60})) now last="" screen="" steady=0
-    while ((SECONDS < end)); do
-        now=$(app_window); screen=$(screen_size)
-        read -r W H _ <<<"${now:-0 0}"
-        if ((W >= 100 && H >= 100)) && [[ "${W}x$H" == "$screen" && "$now" == "$last" ]]; then
-            if ((++steady >= 2)); then APP_WINDOW=$now; return 0; fi
+# Wait until the app's window covers the screen and three readings in a row say
+# the same. A window can be 1x1 at first, or lack the space of the bars that are
+# about to go away; a picture made for that size could never match.
+#
+# Gives up after the given time, but not before 10 readings: a slow emulator may
+# need the time for few of them. In any case it gives up after the second time.
+# That is a failure, also if the readings were fine but too few. Sets W and H.
+settle() { # [seconds] [seconds at most]
+    local patience=${1:-60} most=${2:-240} begin=$SECONDS took=0 readings=0 silent=0 same=0
+    local now last="" screen metrics why
+    while :; do
+        now=$(window_reading); took=$((SECONDS - begin)); readings=$((readings + 1))
+        echo "after ${took}s: $now" >>"$OUT/window-readings.txt"
+        read -r W H screen metrics <<<"$now"
+        if [[ "$now" == "no answer" ]]; then
+            W=0; H=0; same=0; silent=$((silent + 1)); why="adb did not answer"
+        elif ((W < 100 || H < 100)); then
+            same=0; why="the app says ${W}x$H, the screen is $screen"
+        elif [[ "${W}x$H" != "$screen" || "$metrics" == unknown ]]; then
+            same=0; why="the app says ${W}x$H, but the screen is $screen"
         else
-            steady=0
+            if [[ "$now" == "$last" ]]; then same=$((same + 1)); else same=1; fi
+            why="${W}x$H fits the screen, but only $same readings in a row said so"
         fi
         last=$now
+        if ((took > most)); then ((same < 3)) || why="${W}x$H was steady, but only after the limit of ${most}s"; break; fi
+        ((same >= 3)) && { APP_WINDOW="$W $H $metrics"; return 0; }
+        ((took >= patience && readings >= 10)) && break
         sleep 0.5
     done
-    fail "the window did not get a valid and steady size within ${limit}s: the app says ${W}x$H, the screen is ${screen:-unknown}"
+    fail "no valid and steady window after ${took}s and $readings readings ($silent without an answer): $why"
+    tail -n "$((readings < 5 ? readings : 5))" "$OUT/window-readings.txt" | sed 's/^/  reading /' | tee -a "$RESULTS"
+    timeout 60 adb shell dumpsys window displays >"$OUT/window-problem.txt" 2>&1 || true
+    in_front
     return 1
 }
 
 # Draw what the app should show now, for its window and the phone's settings.
-prepare() { # [seconds]
-    settle "${1:-60}" || return 1
+draw_expected() { # after `settle`
     local d f i
     read -r _ _ d f i <<<"$APP_WINDOW"
     echo "window ${W}x$H density $d text $f insets $i"
@@ -65,6 +81,7 @@ prepare() { # [seconds]
     # shellcheck disable=SC2086
     target/release/examples/render "$OUT/font.ttf" "$OUT/expected" $W $H $d $f $i
 }
+prepare() { settle "$@" && draw_expected; } # like `settle`
 
 # Which window has the focus, e.g. a system dialog in front of the app, and
 # which system bars Android wants to hide (bit 2 is the navigation bar).

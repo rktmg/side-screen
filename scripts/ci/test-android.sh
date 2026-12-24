@@ -83,11 +83,11 @@ at() { awk -v s="$1" -v b="$2" '$1 == s && $2 == b { print $3, $4 }' "$OUT/expec
 turn() { # portrait or landscape
     for _ in 1 2 3 4; do
         settle || return 1
-        if [[ $1 == portrait ]]; then ((H > W)) && break; else ((W > H)) && break; fi
+        if [[ $1 == "$( ((H > W)) && echo portrait || echo landscape)" ]]; then draw_expected; return; fi
         adb emu rotate >/dev/null; sleep 4
     done
-    prepare || return 1
-    if [[ $1 == portrait ]]; then ((H > W)); else ((W > H)); fi || fail "the app does not turn to $1"
+    fail "the app does not turn to $1: it is ${W}x$H"
+    return 1
 }
 
 record "Android $(adb shell getprop ro.build.version.release | tr -d '\r') (API $(adb shell getprop ro.build.version.sdk | tr -d '\r')), emulator"

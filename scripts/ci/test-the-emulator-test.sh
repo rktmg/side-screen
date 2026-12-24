@@ -45,13 +45,67 @@ run() { # trouble, wanted exit code
     if [[ "$code" != "$2" ]]; then tail -40 "$RESULT/log.txt"; fi
 }
 
+# `settle` alone, with an `adb` that says what $SAYS prints, given the number of
+# the call, after $DELAY seconds. Short limits, so that this is quick.
+settles() { # name, wanted result, delay, what adb says, limits...
+    NAME="settle: $1"; local wanted="$2" delay="$3" says="$4" code=0; shift 4
+    RESULT="$TMP/settle"; rm -rf "$RESULT"; mkdir -p "$RESULT/bin"
+    cat >"$RESULT/bin/adb" <<END
+#!/usr/bin/env bash
+[[ "\$*" == *logcat*displays ]] || exit 0
+echo >>"$RESULT/calls"; n=\$(wc -l <"$RESULT/calls"); sleep $delay
+window() { echo "I SideScreen: Display density 2.625 text 1 insets [0.0, 0.0, 0.0, 0.0] screen reader false"; echo "I SideScreen: Window \$1"; echo "  init=1080x2400 420dpi cur=\$2 app=1080x2274"; }
+$says
+END
+    chmod +x "$RESULT/bin/adb"
+    (
+        set -Eeuo pipefail
+        export PATH="$RESULT/bin:$PATH" OUT="$RESULT" RESULTS="$RESULT/results.txt"
+        source scripts/ci/emulator.sh
+        settle "$@"
+        [[ "$FAILED $W $H" == "0 2400 1080" ]]
+    ) >"$RESULT/log.txt" 2>&1 || code=$?
+    check "returns $wanted after $(wc -l <"$RESULT/calls") readings" test "$code" == "$wanted"
+    if ((wanted)); then check "one clear failure" count FAIL 1; else check "no failure" test ! -e "$RESULT/results.txt"; fi
+}
+test_settle() {
+    local good='window 2400x1080 2400x1080'
+    settles "at once" 0 0 "$good" 5 20
+    check "three readings" test "$(wc -l <"$RESULT/calls")" == 3
+    settles "1x1 at first" 0 0 "((n > 4)) && $good || window 1x1 2400x1080" 5 20
+    check "three good readings" test "$(wc -l <"$RESULT/calls")" == 7
+    settles "a jump starts the count again" 0 0 "((n == 3)) && window 2274x1080 2400x1080 || $good" 5 20
+    check "three good readings in a row" test "$(wc -l <"$RESULT/calls")" == 6
+    settles "adb fails now and then" 0 0 "((n != 2)) || exit 1; $good" 5 20
+    check "three good readings in a row" test "$(wc -l <"$RESULT/calls")" == 5
+    # Three readings take longer than the first limit, as in the CI.
+    settles "slow answers" 0 3 "$good" 5 20
+    settles "slow answers and 1x1 at first" 0 2 "((n > 2)) && $good || window 1x1 2400x1080" 5 20
+    settles "too slow" 1 5 "$good" 5 12
+    check "says why" says "FAIL: no valid and steady window after 1[5-8]s and 3 readings \(0 without an answer\): 2400x1080 was steady, but only after the limit of 12s"
+    settles "always 1x1" 1 0 "window 1x1 2400x1080" 5 20
+    check "says why" says "readings \(0 without an answer\): the app says 1x1, the screen is 2400x1080"
+    check "keeps the readings" says "  reading after [0-9]+s: 1 1 2400x1080 2.625 1 0.0 0.0 0.0 0.0"
+    settles "slow and always 1x1" 1 3 "window 1x1 2400x1080" 5 12
+    check "says why" says "the app says 1x1, the screen is 2400x1080"
+    settles "always without the bar" 1 0 "window 2274x1080 2400x1080" 5 20
+    check "says why" says "the app says 2274x1080, but the screen is 2400x1080"
+    settles "never steady" 1 0 "((n % 2)) && $good || window 1080x2400 1080x2400" 5 20
+    check "says why" says "but only 1 readings in a row"
+    settles "no window yet" 1 0 "echo '  init=1080x2400 cur=2400x1080 app=1'" 5 20
+    check "says why" says "the app says 0x0, the screen is 2400x1080"
+    settles "adb never answers" 1 0 "exit 1" 5 20
+    check "says why" says "readings \(1[01] without an answer\): adb did not answer"
+}
+
 PASSES=13 # checks of test-android.sh that end with PASS
-ALL=("nothing" "tiny window" "bars at first" "bars come back" "stuck window" "lost emulator")
+ALL=("settle" "nothing" "slow emulator" "tiny window" "bars at first" "bars come back" "stuck window" "lost emulator")
 (($# == 0)) || ALL=("$@")
 for trouble in "${ALL[@]}"; do
     case "$trouble" in
+    settle) test_settle ;;
     # These sort themselves out, as on the emulators of API 35 and 28.
-    nothing | "tiny window" | "bars at first" | "bars come back")
+    nothing | "slow emulator" | "tiny window" | "bars at first" | "bars come back")
         run "$trouble" 0
         check "no failure" count FAIL 0
         check "all $PASSES checks ran" count PASS $PASSES
@@ -59,7 +113,7 @@ for trouble in "${ALL[@]}"; do
     # The app never gets a usable window after a cold start.
     "stuck window")
         run "$trouble" 1
-        check "says what is wrong" says "FAIL: the window did not get a valid and steady size within 90s: the app says 1x1, the screen is 2400x1080"
+        check "says what is wrong" says "FAIL: no valid and steady window after 9[0-9]s and [0-9]+ readings .*: the app says 1x1, the screen is 2400x1080"
         check "the cold starts themselves passed" says "PASS: 15 of 15 cold starts"
         check "the other checks still ran" says "PASS: a deliberate crash is detected"
         check "kept the logs of the cold starts" grep -q "SideScreen: Window 1x1" "$RESULT/logcat-cold-starts.txt"
