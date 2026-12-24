@@ -207,8 +207,9 @@ fn open_identity(activity: *mut ANativeActivity) -> (Me, Arc<TrustStore>) {
         },
         None => (Identity::generate(), TrustStore::in_memory()),
     };
+    let trusted = Arc::new(trusted);
     info!("This phone is {}, trusted Macs: {}", identity.public(), trusted.list().len());
-    (Me { identity, name: device_name(), app_version: env!("CARGO_PKG_VERSION").into() }, Arc::new(trusted))
+    (Me { identity, name: device_name(), app_version: env!("CARGO_PKG_VERSION").into(), trusted: Arc::clone(&trusted) }, trusted)
 }
 
 impl App {
@@ -436,9 +437,9 @@ impl App {
                 self.comparison = Some(comparison);
                 Do::Nothing
             }
-            Event::News(client::Event::Trusted) => {
+            Event::News(client::Event::Trusted(admission)) => {
                 let key = link.mac.as_ref().map(|m| m.1);
-                match key.map(|k| self.trusted.trust(k, &self.macs.name())) {
+                match key.map(|k| self.trusted.trust(k, &self.macs.name(), admission)) {
                     Some(Ok(())) => {
                         info!("Trusts {} from now on", self.macs.name());
                         self.macs.trusted()

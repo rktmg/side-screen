@@ -42,7 +42,7 @@ impl Phone {
         assert!(failure.to_string().contains("not secure"), "{what}: {failure}");
         let events: Vec<_> = self.events.try_iter().collect();
         assert_eq!(events.iter().filter(|e| matches!(e, Event::Number(_))).count(), numbers, "{what}: {events:?}");
-        assert!(!events.contains(&Event::Trusted), "{what}");
+        assert!(!events.iter().any(|e| matches!(e, Event::Trusted(_))), "{what}");
     }
 }
 

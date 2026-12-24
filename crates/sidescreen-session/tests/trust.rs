@@ -7,7 +7,7 @@ use common::*;
 use sidescreen_base::Result;
 use sidescreen_protocol::VideoConfig;
 use sidescreen_security::trust::Comparison;
-use sidescreen_security::{Identity, PublicKey, TrustStore};
+use sidescreen_security::{Admission, Identity, PublicKey, TrustStore};
 use sidescreen_session::approval::Question;
 use sidescreen_session::client::{Connection, Event, Failure, Me, Problem, Remote, VideoSink};
 use sidescreen_session::host::Security;
@@ -99,9 +99,10 @@ fn both_screens_show_the_same_number_and_both_must_confirm() {
         assert!(p.quiet_for(700), "one answer must not be enough");
         assert!(!host.security.trusted.is_trusted(&me.identity.public()));
         if mac_first { phone() } else { mac() }
-        assert_eq!(p.next(), Event::Trusted);
+        let Event::Trusted(admission) = p.next() else { panic!("not trusted") };
         eventually("the Mac trusts the phone", || host.security.trusted.is_trusted(&me.identity.public()));
         assert_eq!(host.security.trusted.list()[0].name, "Sita's phone");
+        assert_eq!(host.security.trusted.list()[0].admission, admission, "both keep the same secret");
         assert_eq!(host.security.approvals.question(), None);
         p.remote.disconnect();
         p.end.join().unwrap().unwrap();
@@ -140,7 +141,7 @@ fn streaming_can_begin_on_the_connection_that_established_trust() {
         c.run(&mut Sink::new(100, &count), &mut |e| {
             match e {
                 Event::Number(n) => remote.confirm(&n),
-                Event::Trusted => known = true,
+                Event::Trusted(_) => known = true,
                 Event::Host(h) => told = h.trusted,
                 _ => {}
             }
@@ -389,7 +390,7 @@ fn trust_survives_restarting_the_mac_app() {
     };
     let me = stranger("p");
     let first = open();
-    first.trusted.trust(me.identity.public(), "p").unwrap();
+    first.trusted.trust(me.identity.public(), "p", Admission::random()).unwrap();
     let again = open();
     assert_eq!(first.identity.public(), again.identity.public());
     let host = start_host_with(again);

@@ -123,6 +123,9 @@ pub struct Hello {
     pub app_version:      String,
     /// First handshake message.
     pub handshake:        Vec<u8>,
+    /// Show a Mac that trusts this phone who is there, see
+    /// `sidescreen_security::Admission`. All together, 32 bytes each.
+    pub passes:           Vec<u8>,
 }
 
 const NO_NONCE: [u8; 32] = [0; 32];
@@ -133,6 +136,7 @@ impl ToJson for Hello {
             ("protocol_version", self.protocol_version.into()),
             ("app_version", self.app_version.as_str().into()),
             ("handshake", hex_encode(&self.handshake).into()),
+            ("passes", hex_encode(&self.passes).into()),
             ("device_name", "".into()),
             ("client_nonce", hex_encode(&NO_NONCE).into()),
             ("pake_message", "".into()),
@@ -141,8 +145,8 @@ impl ToJson for Hello {
 }
 
 /// Absent in messages from version 4.
-fn handshake_field(v: &Value) -> Result<Vec<u8>, SchemaError> {
-    if v.get("handshake").is_some() { bytes_field(v, "handshake") } else { Ok(Vec::new()) }
+fn new_field(v: &Value, key: &'static str) -> Result<Vec<u8>, SchemaError> {
+    if v.get(key).is_some() { bytes_field(v, key) } else { Ok(Vec::new()) }
 }
 
 impl FromJson for Hello {
@@ -150,7 +154,8 @@ impl FromJson for Hello {
         Ok(Self {
             protocol_version: uint_field(v, "protocol_version")?,
             app_version:      str_field(v, "app_version")?,
-            handshake:        handshake_field(v)?,
+            handshake:        new_field(v, "handshake")?,
+            passes:           new_field(v, "passes")?,
         })
     }
 }
@@ -186,7 +191,7 @@ impl FromJson for HelloAck {
             protocol_version: uint_field(v, "protocol_version")?,
             accepted:         bool_field(v, "accepted")?,
             message:          str_field(v, "message")?,
-            handshake:        handshake_field(v)?,
+            handshake:        new_field(v, "handshake")?,
         })
     }
 }
@@ -890,7 +895,7 @@ mod tests {
     }
     #[test]
     fn greetings_and_trust_messages_roundtrip() {
-        roundtrip(Hello { protocol_version: PROTOCOL_VERSION, app_version: "0.5".into(), handshake: vec![9; 32] });
+        roundtrip(Hello { protocol_version: PROTOCOL_VERSION, app_version: "0.5".into(), handshake: vec![9; 32], passes: vec![1; 64] });
         roundtrip(HelloAck { protocol_version: PROTOCOL_VERSION, accepted: true, message: String::new(), handshake: vec![7; 96] });
         roundtrip(DeviceInfo { name: "सीताको \"phone\"".into(), app_version: "0.5".into() });
         roundtrip(HostInfo { name: "Ram's MacBook Pro".into(), trusted: true, busy: false });

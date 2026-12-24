@@ -31,6 +31,7 @@
 pub mod approval;
 pub mod client;
 pub mod discovery;
+mod door;
 pub mod host;
 
 use sidescreen_base::Result;

@@ -1,6 +1,8 @@
 //! Mac side: greet phones, get to know them, stream video and receive input.
 
 use crate::approval::{Approvals, Attempt};
+use crate::door::{Door, Pass};
+pub use crate::door::{MAX_NEW, MAX_PER_PHONE, MAX_STRANGERS};
 use crate::{
     clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_PHONE_MESSAGE, MAX_SMALL_MESSAGE,
     PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
@@ -20,9 +22,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Connections from devices that are not trusted, at the same time. More are
-/// closed at once, so other programs cannot use up threads or memory.
-pub const MAX_STRANGERS: usize = 8;
 /// A device that is not trusted is disconnected after this time. The phone app
 /// connects again; a program that does nothing does not keep its place.
 const STRANGER_TIMEOUT: Duration = Duration::from_secs(120);
@@ -250,24 +249,6 @@ impl Drop for Slot {
     }
 }
 
-/// Counts a connection until its device is trusted or it is closed.
-struct StrangerTicket(Arc<AtomicUsize>);
-
-impl StrangerTicket {
-    fn try_new(count: &Arc<AtomicUsize>) -> Option<Self> {
-        // Counted first, so that dropping the ticket is always the undo.
-        let earlier = count.fetch_add(1, Ordering::AcqRel);
-        let ticket = Self(Arc::clone(count));
-        (earlier < MAX_STRANGERS).then_some(ticket)
-    }
-}
-
-impl Drop for StrangerTicket {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Listen on the loopback interface only.
 pub fn bind(port: u16) -> Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", port))
@@ -284,7 +265,7 @@ pub fn serve<P: Platform>(
     restart: Restart,
 ) -> Result<()> {
     let shared = Arc::new(Shared { platform, security, diagnostics, active, restart });
-    let strangers = Arc::new(AtomicUsize::new(0));
+    let door = Arc::new(Door::default());
     loop {
         let stream = match listener.accept() {
             Ok((s, _)) => s,
@@ -294,14 +275,17 @@ pub fn serve<P: Platform>(
                 continue;
             }
         };
-        let Some(ticket) = StrangerTicket::try_new(&strangers) else {
-            warn!("Too many connections from unknown devices; closing the newest");
-            continue;
+        let pass = match door.enter(&stream) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("accept: {e}");
+                continue;
+            }
         };
         let shared = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("sidescreen-session".into())
-            .spawn(move || match session(stream, &shared, ticket) {
+            .spawn(move || match session(stream, &shared, &pass) {
                 Ok(()) => info!("Connection ended"),
                 Err(e) => warn!("Connection ended: {e}"),
             });
@@ -322,7 +306,7 @@ struct Guest {
     name: String,
 }
 
-fn greet<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<Guest> {
+fn greet<P: Platform>(mut stream: TcpStream, shared: &Shared<P>, pass: &Pass) -> Result<Guest> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let read = |stream: &TcpStream| {
         read_frame_limited(&mut Until { stream, at: deadline }, MAX_SMALL_MESSAGE).context("handshake")
@@ -341,9 +325,15 @@ fn greet<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<Guest
         write_frame(&mut stream, MessageKind::HelloAck, &ack(false, message, Vec::new())?)?;
         bail!("protocol version {} instead of {PROTOCOL_VERSION}", hello.protocol_version);
     }
+    let passes: Vec<[u8; 32]> = hello.passes.chunks_exact(32).filter_map(|p| p.try_into().ok()).collect();
+    let announced = shared.security.trusted.announced(&hello.handshake, &passes);
     let mut handshake = handshake(&shared.security.identity, false);
-    handshake.read(&hello.handshake)?;
-    let answer = handshake.write(&[])?;
+    let answer = {
+        // The expensive part. Phones that are probably trusted need not queue.
+        let Some(_turn) = pass.greeted(announced) else { bail!("made room for another connection") };
+        handshake.read(&hello.handshake)?;
+        handshake.write(&[])?
+    };
     write_frame(&mut stream, MessageKind::HelloAck, &ack(true, "", answer)?)?;
     let (kind, payload) = read(&stream)?;
     if kind != MessageKind::Handshake {
@@ -416,7 +406,7 @@ fn lobby<P: Platform>(
     rx: &mpsc::Receiver<Event>,
     tx: &mpsc::Sender<Event>,
     phone: (&str, PublicKey, &[u8; 32]),
-    ticket: StrangerTicket,
+    pass: &Pass,
     shared: &Shared<P>,
 ) -> Result<Option<Slot>> {
     let (name, key, transcript) = phone;
@@ -427,12 +417,17 @@ fn lobby<P: Platform>(
     };
     let mut told: Option<HostInfo> = None;
     let mut trust = Trust::Idle;
-    let mut ticket = Some(ticket);
+    let mut known: Option<bool> = None;
     let stranger_until = Instant::now() + STRANGER_TIMEOUT;
     loop {
         let trusted = security.trusted.is_trusted(&key);
+        if known != Some(trusted) {
+            known = Some(trusted);
+            if !pass.identified(&key, trusted) {
+                bail!("too many unknown devices");
+            }
+        }
         if trusted {
-            ticket = None;
             security.trusted.update_name(&key, name);
         }
         let host = HostInfo { name: shared.platform.host_name(), trusted, busy: shared.active.is_busy() };
@@ -447,7 +442,7 @@ fn lobby<P: Platform>(
             }
             Trust::Committed { until, .. } if Instant::now() > *until => bail!("the phone does not go on"),
             Trust::Shown { .. } => {}
-            _ if ticket.is_some() && Instant::now() > stranger_until => return Ok(None),
+            _ if !trusted && Instant::now() > stranger_until => return Ok(None),
             _ => {}
         }
 
@@ -464,6 +459,7 @@ fn lobby<P: Platform>(
                 let Trust::Idle = trust else { bail!("a second request for trust") };
                 match security.approvals.begin(Instant::now()) {
                     Ok(attempt) => {
+                        pass.asking();
                         let nonce = generate_nonce();
                         sender.send(MessageKind::TrustCommit, &commitment(transcript, &nonce))?;
                         trust = Trust::Committed { attempt, nonce, until: Instant::now() + TRUST_REPLY_TIMEOUT };
@@ -509,7 +505,7 @@ fn lobby<P: Platform>(
             },
             Ok(Event::Start(answer)) => {
                 let phone = ActivePhone { name: name.into(), key, stream: sender.stream.try_clone()?, events: tx.clone() };
-                let slot = security.admit(&shared.active, phone);
+                let slot = security.admit(&shared.active, phone).filter(|_| pass.streaming(&key));
                 if slot.is_some() {
                     let _ = answer.send(Some(shared.platform.input()));
                     return Ok(slot);
@@ -520,8 +516,8 @@ fn lobby<P: Platform>(
             Ok(_) => {}
         }
         trust = match trust {
-            Trust::Shown { attempt, mac: true, phone: true, .. } => {
-                if let Err(e) = security.trusted.trust(key, name) {
+            Trust::Shown { attempt, comparison, mac: true, phone: true, .. } => {
+                if let Err(e) = security.trusted.trust(key, name, comparison.admission()) {
                     warn!("{e}");
                     refuse(sender, "The Mac could not save this phone.")?;
                     return Ok(None);
@@ -537,11 +533,11 @@ fn lobby<P: Platform>(
 
 // ── Session ───────────────────────────────────────────────────────────────
 
-fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, ticket: StrangerTicket) -> Result<()> {
+fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, pass: &Pass) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
-    let Guest { mut sender, receiver, key, transcript, name } = greet(stream, shared)?;
+    let Guest { mut sender, receiver, key, transcript, name } = greet(stream, shared, pass)?;
     let (tx, rx) = mpsc::channel();
     let reader = {
         let tx = tx.clone();
@@ -550,7 +546,7 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, ticket: StrangerT
             let _ = tx.send(Event::PeerGone(end));
         })?
     };
-    let result = match lobby(&mut sender, &rx, &tx, (&name, key, &transcript), ticket, shared) {
+    let result = match lobby(&mut sender, &rx, &tx, (&name, key, &transcript), pass, shared) {
         Ok(Some(slot)) => {
             info!("{name} ({key}) gets the screen");
             let result = stream_to_phone(&mut sender, (&tx, &rx), &key, shared);
@@ -836,7 +832,7 @@ mod tests {
         let key = Identity::generate().public();
         let security = Arc::new(Security::new(Identity::generate(), TrustStore::in_memory()));
         let active = Arc::new(ActiveDevice::default());
-        security.trusted.trust(key, "p").unwrap();
+        security.trusted.trust(key, "p", sidescreen_security::Admission::random()).unwrap();
         drop(security.admit(&active, phone(key).0).expect("trusted"));
 
         let (s, a) = (Arc::clone(&security), Arc::clone(&active));

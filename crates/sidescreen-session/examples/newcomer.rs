@@ -22,7 +22,7 @@ impl VideoSink for Nothing {
 fn main() -> Result<()> {
     let dir = std::env::var("SIDESCREEN_PHONE_DIR").unwrap_or_else(|_| "/tmp/sidescreen-new-phone".into());
     let identity = Identity::load_or_create(&std::path::Path::new(&dir).join("identity.json"))?;
-    let me = Me { identity, name: "New test phone".into(), app_version: "test".into() };
+    let me = Me { identity, name: "New test phone".into(), app_version: "test".into(), trusted: Default::default() };
     let connection = connect(([127, 0, 0, 1], DEFAULT_PORT).into(), &me, &Cancel::default())?;
     println!("FOUND {}", connection.host.name);
     let remote = connection.remote.clone();
@@ -32,7 +32,7 @@ fn main() -> Result<()> {
             println!("NUMBER {}", n.number());
             remote.confirm(&n);
         }
-        Event::Trusted => println!("TRUSTED"),
+        Event::Trusted(_) => println!("TRUSTED"),
         Event::TrustFailed { why, .. } => println!("REFUSED {why}"),
         _ => {}
     })?)

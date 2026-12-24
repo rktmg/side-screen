@@ -364,6 +364,7 @@ impl Macs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sidescreen_security::Admission;
 
     const A: PublicKey = PublicKey([1; 32]);
     const B: PublicKey = PublicKey([2; 32]);
@@ -378,7 +379,7 @@ mod tests {
     fn macs(trusted: &[(PublicKey, &str)]) -> Macs {
         let store = TrustStore::in_memory();
         for (k, n) in trusted {
-            store.trust(*k, n).unwrap();
+            store.trust(*k, n, Admission::random()).unwrap();
         }
         Macs::new(Arc::new(store))
     }
@@ -431,7 +432,7 @@ mod tests {
             assert_eq!(m.phase(), Phase::Connecting);
             assert_eq!(m.changed(host("MacBook", mac)), Do::Nothing);
             // Confirmed: the two halves arrive in either order.
-            m.trusted.trust(A, "MacBook").unwrap();
+            m.trusted.trust(A, "MacBook", Admission::random()).unwrap();
             let first = m.trusted();
             let second = m.changed(host("MacBook", true));
             assert!([first, second].contains(&Do::Start) && first != second);

@@ -110,14 +110,31 @@ same file. A list that was edited, or that belongs to another key, trusts nobody
 |---|---|
 | Message before streaming | 4 KB |
 | Time for the handshake, in total | 15 s |
-| Connections from devices that are not trusted | 8, each for 2 minutes |
+| Connections that have said nothing valid | 64 |
+| Unknown devices whose handshake is not complete | 32 |
+| Devices that are not trusted | 8, each for 2 minutes |
+| Connections of one trusted phone | 8 |
 | Time to confirm the number | 60 s |
 | Time for each step before that | 10 s |
 | Message from a streaming phone | 64 KB |
 | Message from a streaming Mac | one video chunk (4 MB) |
 
-A program that keeps opening connections can delay a *new* phone. Trusted phones
-that are connected do not count.
+**Trusted phones are not kept out.** Any program can open connections, so the newest
+one is never turned away. Instead the oldest of the same kind is closed. The groups in
+the table do not share places, and none of them takes one from a trusted phone.
+
+A trusted phone also shows in its very first message who it is. When two devices begin
+to trust each other, both derive a secret from that handshake. The phone sends eight
+*passes*, HMACs of its new handshake message, one for each Mac it has trusted last and
+random ones to fill up. The Mac recognizes its own and serves that phone before others:
+it does not wait while the handshakes of unknown devices are calculated, one at a time.
+A pass works once, tells others nothing, and only affects the order. The handshake must
+still prove the key. Noise itself is unchanged.
+
+What remains: the system queues connections before the app sees them. A program that
+opens them faster than they can be accepted keeps this queue full, so a phone may need
+another try; the app makes one every second. A *new* phone can be delayed further,
+because it cannot show that it is wanted.
 
 ## USB only
 

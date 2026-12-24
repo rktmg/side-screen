@@ -30,8 +30,8 @@
 //! values, this number and this side.
 
 use crate::identity::{Identity, PublicKey};
-use sidescreen_base::{info, warn, Context, Result};
-use sidescreen_crypto::{ct_eq, hkdf_expand, hkdf_extract, sha256};
+use sidescreen_base::{info, random_bytes, warn, Context, Result};
+use sidescreen_crypto::{ct_eq, hkdf_expand, hkdf_extract, hmac_sha256, sha256};
 use sidescreen_json::{hex_encode, required, required_hex, required_str, required_uint, FromJson, SchemaError, ToJson, Value};
 use sidescreen_storage::{load_json, save_json_private, StorageError};
 use std::os::unix::fs::MetadataExt;
@@ -57,12 +57,42 @@ pub enum Side {
     Phone,
 }
 
+/// A secret that both devices keep once they trust each other. With it a phone
+/// shows in its very first message that it is a trusted one, so that it can be
+/// preferred when many programs connect at once. It grants nothing else: the
+/// handshake must still prove the key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Admission(pub(crate) [u8; 32]);
+
+impl Admission {
+    /// Goes with one handshake only, because its first message is always new.
+    fn pass(&self, first_message: &[u8]) -> [u8; 32] {
+        hmac_sha256(&self.0, &[b"SideScreen v5 pass".as_slice(), first_message].concat())
+    }
+
+    /// For tests that skip the comparison.
+    pub fn random() -> Self {
+        Self(random_bytes())
+    }
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Admission(…)")
+    }
+}
+
+/// How many passes a phone sends: one for each Mac it has trusted last. It is
+/// always this number, so that it tells nobody how many Macs there are.
+pub const PASSES: usize = 8;
+
 /// One comparison: the number both users look at, and what it stands for.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Comparison {
     number: String,
     by_mac: [u8; 32],
     by_phone: [u8; 32],
+    admission: Admission,
 }
 
 impl Comparison {
@@ -76,7 +106,14 @@ impl Comparison {
             hkdf_expand(&prk, format!("SideScreen v5 {number} confirmed by the {side}").as_bytes(), &mut out);
             out
         };
-        Self { by_mac: by("Mac"), by_phone: by("phone"), number }
+        let mut admission = [0; 32];
+        hkdf_expand(&prk, b"SideScreen v5 admission", &mut admission);
+        Self { by_mac: by("Mac"), by_phone: by("phone"), number, admission: Admission(admission) }
+    }
+
+    /// To be kept with the other device's key once both users have confirmed.
+    pub fn admission(&self) -> Admission {
+        self.admission
     }
 
     /// Six digits for both users' eyes.
@@ -113,6 +150,7 @@ pub struct Peer {
     pub name: String,
     /// Seconds since 1970.
     pub trusted_since: u64,
+    pub admission: Admission,
 }
 
 /// The trusted devices, kept in a private file.
@@ -182,6 +220,10 @@ impl File {
             Ok(()) => Ok(()),
         }
     }
+}
+
+impl Default for TrustStore {
+    fn default() -> Self { Self::in_memory() }
 }
 
 impl TrustStore {
@@ -257,6 +299,23 @@ impl TrustStore {
         self.lock().peers.iter().any(|p| p.key == *key)
     }
 
+    /// For the phone's first message: shows a Mac that trusts it who is there, and
+    /// tells nothing to anybody else.
+    pub fn passes(&self, first_message: &[u8]) -> Vec<[u8; 32]> {
+        let s = self.lock();
+        let real = s.peers.iter().rev().map(|p| p.admission.pass(first_message));
+        real.chain(std::iter::repeat_with(random_bytes)).take(PASSES).collect()
+    }
+
+    /// Which trusted phone sent this first message, going by its passes, and the
+    /// pass that shows it. Until the handshake is complete this is only a claim.
+    pub fn announced(&self, first_message: &[u8], passes: &[[u8; 32]]) -> Option<(PublicKey, [u8; 32])> {
+        self.lock().peers.iter().find_map(|p| {
+            let pass = p.admission.pass(first_message);
+            passes.iter().take(PASSES).any(|q| ct_eq(q, &pass)).then_some((p.key, pass))
+        })
+    }
+
     /// The list could not be saved yet. What it says is in force until the app
     /// ends; then it depends on [`revoke`](Self::revoke)'s result.
     pub fn is_unsaved(&self) -> bool {
@@ -265,7 +324,7 @@ impl TrustStore {
 
     /// Trust a device from now on. Only call this after the user has compared
     /// the numbers. If it cannot be saved, the device is not trusted.
-    pub fn trust(&self, key: PublicKey, name: &str) -> Result<()> {
+    pub fn trust(&self, key: PublicKey, name: &str, admission: Admission) -> Result<()> {
         let mut s = self.lock();
         let mut new = s.peers.clone();
         new.retain(|p| p.key != key);
@@ -273,7 +332,7 @@ impl TrustStore {
             new.remove(0); // the one trusted longest ago
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        new.push(Peer { key, name: name.into(), trusted_since: now });
+        new.push(Peer { key, name: name.into(), trusted_since: now, admission });
         self.write(&mut s, &new)?;
         s.peers = new;
         Ok(())
@@ -330,6 +389,7 @@ impl List {
         for p in peers {
             out.extend(p.key.0);
             out.extend(p.trusted_since.to_be_bytes());
+            out.extend(p.admission.0);
             out.extend((p.name.len() as u64).to_be_bytes());
             out.extend(p.name.as_bytes());
         }
@@ -344,6 +404,7 @@ impl ToJson for List {
                 ("public_key", hex_encode(&p.key.0).into()),
                 ("name", p.name.as_str().into()),
                 ("trusted_since", p.trusted_since.into()),
+                ("admission", hex_encode(&p.admission.0).into()),
             ])
         });
         Value::object(vec![("devices", Value::Array(peers.collect())), ("tag", hex_encode(&self.tag).into())])
@@ -360,6 +421,7 @@ impl FromJson for List {
                     key: PublicKey(required_hex(d, "public_key")?.try_into().map_err(|_| SchemaError("public_key"))?),
                     name: required_str(d, "name")?,
                     trusted_since: required_uint(d, "trusted_since")?,
+                    admission: Admission(required_hex(d, "admission")?.try_into().map_err(|_| SchemaError("admission"))?),
                 })
             })
             .collect::<Result<_, _>>()
@@ -385,9 +447,9 @@ mod tests {
         let (path, me) = (file("restart"), Identity::generate());
         let store = TrustStore::open(&path, &me);
         assert!(!store.is_trusted(&A));
-        store.trust(A, "Phone \"A\" हाम्रो").unwrap();
-        store.trust(B, "B").unwrap();
-        store.trust(A, "A again").unwrap(); // not listed twice
+        store.trust(A, "Phone \"A\" हाम्रो", Admission::random()).unwrap();
+        store.trust(B, "B", Admission::random()).unwrap();
+        store.trust(A, "A again", Admission::random()).unwrap(); // not listed twice
 
         let store = TrustStore::open(&path, &me);
         assert_eq!(store.list().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["B", "A again"]);
@@ -405,7 +467,7 @@ mod tests {
     #[test]
     fn a_damaged_list_trusts_nobody() {
         let (path, me) = (file("damaged"), Identity::generate());
-        TrustStore::open(&path, &me).trust(A, "A").unwrap();
+        TrustStore::open(&path, &me).trust(A, "A", Admission::random()).unwrap();
         for bad in ["", "{}", "{\"devices\": [{\"name\": \"x\"}]}", "{\"devices\": 7}"] {
             std::fs::write(&path, bad).unwrap();
             assert!(TrustStore::open(&path, &me).list().is_empty(), "{bad}");
@@ -416,7 +478,7 @@ mod tests {
     #[test]
     fn a_list_belongs_to_one_identity_and_cannot_be_edited() {
         let (path, me) = (file("owner"), Identity::generate());
-        TrustStore::open(&path, &me).trust(A, "A").unwrap();
+        TrustStore::open(&path, &me).trust(A, "A", Admission::random()).unwrap();
         assert!(TrustStore::open(&path, &Identity::generate()).list().is_empty(), "another device's list");
         let good = std::fs::read_to_string(&path).unwrap();
         for (from, to) in [(hex_encode(&A.0), hex_encode(&B.0)), ("\"A\"".into(), "\"X\"".into())] {
@@ -435,7 +497,7 @@ mod tests {
         let (path, me) = (file("unwritable"), Identity::generate());
         std::fs::create_dir_all(path.join("x")).unwrap();
         let store = TrustStore::open(&path, &me);
-        assert!(store.trust(A, "A").is_err());
+        assert!(store.trust(A, "A", Admission::random()).is_err());
         assert!(!store.is_trusted(&A));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -445,8 +507,8 @@ mod tests {
     fn file_that_cannot_be_replaced(name: &str, me: &Identity) -> PathBuf {
         let path = file(name);
         let store = TrustStore::open(&path, me);
-        store.trust(A, "A").unwrap();
-        store.trust(B, "B").unwrap();
+        store.trust(A, "A", Admission::random()).unwrap();
+        store.trust(B, "B", Admission::random()).unwrap();
         let long = path.with_file_name(format!("{}.json", "t".repeat(249)));
         std::fs::rename(&path, &long).unwrap();
         long
@@ -472,7 +534,7 @@ mod tests {
         let mut store = TrustStore::open(&path, &me);
         assert!(store.revoke(&A).unwrap());
         assert!(store.is_unsaved() && !path.exists());
-        assert!(store.trust(PublicKey([3; 32]), "C").is_err(), "no new trust that cannot be saved");
+        assert!(store.trust(PublicKey([3; 32]), "C", Admission::random()).is_err(), "no new trust that cannot be saved");
         // Space again.
         let better = path.with_file_name("trusted.json");
         store.file.as_mut().unwrap().path = better.clone();
@@ -489,7 +551,7 @@ mod tests {
     fn a_revocation_that_could_come_back_is_an_error() {
         let (path, me) = (file("revoke-gone"), Identity::generate());
         let store = TrustStore::open(&path, &me);
-        store.trust(A, "A").unwrap();
+        store.trust(A, "A", Admission::random()).unwrap();
         // The disk is unplugged: the folder is gone, and a file is in its place.
         let (folder, away) = (path.parent().unwrap().to_path_buf(), path.parent().unwrap().with_extension("away"));
         let _ = std::fs::remove_dir_all(&away);
@@ -525,11 +587,11 @@ mod tests {
     fn two_stores_never_bring_a_revoked_device_back() {
         let (path, me) = (file("two"), Identity::generate());
         let one = TrustStore::open(&path, &me);
-        one.trust(A, "A").unwrap();
-        one.trust(B, "B").unwrap();
+        one.trust(A, "A", Admission::random()).unwrap();
+        one.trust(B, "B", Admission::random()).unwrap();
         let two = TrustStore::open(&path, &me);
         two.revoke(&A).unwrap();
-        one.trust(PublicKey([3; 32]), "C").unwrap();
+        one.trust(PublicKey([3; 32]), "C", Admission::random()).unwrap();
         for store in [&one, &two, &TrustStore::open(&path, &me)] {
             assert!(!store.is_trusted(&A));
         }
@@ -542,15 +604,15 @@ mod tests {
     fn removing_from_the_file_takes_effect_while_the_app_runs() {
         let (path, me) = (file("outside"), Identity::generate());
         let running = TrustStore::open(&path, &me);
-        running.trust(A, "A").unwrap();
-        running.trust(B, "B").unwrap();
+        running.trust(A, "A", Admission::random()).unwrap();
+        running.trust(B, "B", Admission::random()).unwrap();
         TrustStore::open(&path, &me).revoke(&A).unwrap();
         assert!(!running.is_trusted(&A) && running.is_trusted(&B));
         // It does not write A back.
         running.update_name(&B, "renamed");
         assert!(!TrustStore::open(&path, &me).is_trusted(&A));
         let c = PublicKey([3; 32]);
-        TrustStore::open(&path, &me).trust(c, "C").unwrap();
+        TrustStore::open(&path, &me).trust(c, "C", Admission::random()).unwrap();
         assert!(!running.is_trusted(&c));
         std::fs::remove_file(&path).unwrap();
         assert!(!running.is_trusted(&B) && running.list().is_empty());
@@ -561,7 +623,7 @@ mod tests {
     fn the_list_does_not_grow_without_limit() {
         let store = TrustStore::in_memory();
         for i in 0..100 {
-            store.trust(PublicKey([i; 32]), "x").unwrap();
+            store.trust(PublicKey([i; 32]), "x", Admission::random()).unwrap();
         }
         assert_eq!(store.list().len(), MAX_PEERS);
         assert!(store.is_trusted(&PublicKey([99; 32])));
@@ -571,7 +633,7 @@ mod tests {
     fn devices_with_the_same_name_can_be_told_apart() {
         let store = TrustStore::in_memory();
         for (k, n) in [(A, "Pixel"), (B, "Pixel"), (PublicKey([3; 32]), "Galaxy")] {
-            store.trust(k, n).unwrap();
+            store.trust(k, n, Admission::random()).unwrap();
         }
         let labels: Vec<_> = store.labels().into_iter().map(|l| l.1).collect();
         assert_eq!(labels, ["Pixel (01010101)", "Pixel (02020202)", "Galaxy"]);
@@ -635,6 +697,30 @@ mod tests {
             first_digit[usize::from(Comparison::new(&t, &[0; 32], &[0; 32]).number().as_bytes()[0] - b'0')] += 1;
         }
         assert!(first_digit.iter().all(|n| (1800..2200).contains(n)), "{first_digit:?}");
+    }
+
+    #[test]
+    fn a_pass_shows_the_phone_to_its_mac_only_and_for_one_handshake() {
+        let (macs, phones) = (TrustStore::in_memory(), TrustStore::in_memory());
+        let secret = Admission::random();
+        macs.trust(B, "another Mac", Admission::random()).unwrap();
+        macs.trust(A, "Mac", secret).unwrap();
+        let phone = PublicKey([7; 32]);
+        phones.trust(PublicKey([8; 32]), "another phone", Admission::random()).unwrap();
+        phones.trust(phone, "phone", secret).unwrap();
+        let passes = macs.passes(b"first");
+        assert_eq!(passes.len(), PASSES);
+        assert_eq!(phones.announced(b"first", &passes).unwrap().0, phone);
+        assert_eq!(phones.announced(b"other", &passes), None);
+        assert_eq!(TrustStore::in_memory().announced(b"first", &passes), None);
+        phones.revoke(&phone).unwrap();
+        assert_eq!(phones.announced(b"first", &passes), None);
+        // Somebody who trusts nobody sends as many, and they mean nothing.
+        assert_eq!(TrustStore::in_memory().passes(b"first").len(), PASSES);
+        let c = Comparison::new(&[1; 32], &[2; 32], &[3; 32]);
+        assert_ne!(c.admission(), Comparison::new(&[9; 32], &[2; 32], &[3; 32]).admission());
+        assert!(![Side::Mac, Side::Phone].iter().any(|s| *c.confirmation(*s) == c.admission().0));
+        assert_eq!(format!("{secret:?}"), "Admission(…)");
     }
 
     #[test]

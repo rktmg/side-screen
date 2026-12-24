@@ -11,7 +11,7 @@ use sidescreen_protocol::{
     VideoChunkHeader, VideoConfig, VideoFrameHeader, VideoStreamReceiver, PROTOCOL_VERSION,
 };
 use sidescreen_security::trust::{commitment_matches, Comparison, Nonce, Side};
-use sidescreen_security::{generate_nonce, handshake, Identity, PublicKey, Secured};
+use sidescreen_security::{generate_nonce, handshake, Admission, Identity, PublicKey, Secured, TrustStore};
 use sidescreen_video::Codec;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,8 +117,8 @@ pub enum Event {
     /// Show this number. If the user says that the Mac shows the same, call
     /// [`Remote::confirm`] with it, otherwise [`Remote::disconnect`].
     Number(Comparison),
-    /// Both users confirmed the number. Remember the Mac now.
-    Trusted,
+    /// Both users confirmed the number. Remember the Mac now, with this.
+    Trusted(Admission),
     /// There will be no trust this time, and the connection ends: a connection
     /// has room for one attempt only.
     TrustFailed {
@@ -214,6 +214,8 @@ pub struct Me {
     pub identity: Identity,
     pub name: String,
     pub app_version: String,
+    /// The Macs it trusts.
+    pub trusted: Arc<TrustStore>,
 }
 
 /// A secure connection to a Mac. Nothing is trusted or streamed yet.
@@ -241,6 +243,19 @@ pub fn connect(addr: SocketAddr, me: &Me, cancel: &Cancel) -> Result<Connection,
 
 fn greet(addr: SocketAddr, me: &Me, cancel: &Cancel) -> Result<Connection, Failure> {
     let fail = |problem, message: &str| Err(Failure::new(problem, message));
+    let other = |e: &dyn std::fmt::Display| Failure::new(Problem::Other, format!("The connection is not secure: {e}"));
+    // Before connecting: the Mac does not wait long for the first message if many
+    // others want to connect.
+    let mut handshake = handshake(&me.identity, true);
+    let first = handshake.write(&[]).map_err(|e| other(&e))?;
+    let hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        app_version: me.app_version.clone(),
+        passes: me.trusted.passes(&first).concat(),
+        handshake: first,
+    };
+    let hello = json_payload(&hello).map_err(Error::from)?;
+
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else {
         return fail(Problem::NoCable, "No Mac is connected.");
     };
@@ -251,16 +266,8 @@ fn greet(addr: SocketAddr, me: &Me, cancel: &Cancel) -> Result<Connection, Failu
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let other = |e: &dyn std::fmt::Display| Failure::new(Problem::Other, format!("The connection is not secure: {e}"));
 
-    let mut handshake = handshake(&me.identity, true);
-    let hello = Hello {
-        protocol_version: PROTOCOL_VERSION,
-        app_version: me.app_version.clone(),
-        handshake: handshake.write(&[]).map_err(|e| other(&e))?,
-    };
     const NO_ANSWER: &str = "SideScreen is not open on the Mac.";
-    let hello = json_payload(&hello).map_err(Error::from)?;
     if write_frame(&mut stream, MessageKind::Hello, &hello).is_err() {
         return fail(Problem::NoAnswer, NO_ANSWER);
     }
@@ -455,9 +462,9 @@ impl Trust {
         let late = match self {
             Self::Idle => asked.is_some_and(|t| now > t + TRUST_REPLY_TIMEOUT).then_some("The Mac does not answer."),
             Self::Committed { until, .. } => (now > *until).then_some("The Mac does not answer."),
-            Self::Shown { mac_confirmed: true, .. } if remote.shared.user().confirmed => {
+            Self::Shown { mac_confirmed: true, comparison, .. } if remote.shared.user().confirmed => {
+                events(Event::Trusted(comparison.admission()));
                 *self = Self::Done;
-                events(Event::Trusted);
                 None
             }
             Self::Shown { until, .. } => (now > *until).then_some("Nobody confirmed the number in time."),

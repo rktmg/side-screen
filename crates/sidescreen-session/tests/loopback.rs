@@ -10,7 +10,7 @@ use sidescreen_protocol::{
 };
 use sidescreen_security::{handshake, seal, Identity, Secured, SessionKeys, TrustStore};
 use sidescreen_session::client::{connect, Cancel, Event, Me, Problem, VideoSink};
-use sidescreen_session::host::{InputSink, Platform, Restart, Security, VideoOutput, VideoStream, MAX_STRANGERS};
+use sidescreen_session::host::{InputSink, Platform, Restart, Security, VideoOutput, VideoStream, MAX_NEW, MAX_PER_PHONE, MAX_STRANGERS};
 use sidescreen_video::{Codec, CodecConfig, EncodedFrame, VideoFormat};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -153,24 +153,27 @@ fn oversized_first_messages_are_refused_without_waiting_for_the_data() {
 fn strangers_are_limited_but_never_keep_a_trusted_phone_out_for_long() {
     let host = start_host(100);
     let me = trusted(&host.security, "p");
-    let idle: Vec<TcpStream> = (0..MAX_STRANGERS).map(|_| TcpStream::connect(host.addr).unwrap()).collect();
-    std::thread::sleep(Duration::from_millis(100));
-    for _ in 0..50 {
-        let mut extra = TcpStream::connect(host.addr).unwrap();
-        assert!(closed_within(&mut extra, Duration::from_secs(2)));
+    // Connections that say nothing: only so many stay open.
+    let mut idle: Vec<TcpStream> = (0..MAX_NEW + 50).map(|_| TcpStream::connect(host.addr).unwrap()).collect();
+    for old in &mut idle[..50] {
+        assert!(closed_within(old, Duration::from_secs(2)));
     }
-    drop(idle);
-    std::thread::sleep(Duration::from_millis(100));
-    // Trusted phones that are only listed do not use up the places.
-    let waiting: Vec<_> = (0..MAX_STRANGERS + 3)
-        .map(|_| {
-            let c = dial(host.addr, &me).unwrap();
-            std::thread::sleep(Duration::from_millis(20));
-            c
-        })
-        .collect();
-    assert!(dial(host.addr, &stranger("s")).is_ok());
-    drop(waiting);
+    assert!(dial(host.addr, &me).is_ok(), "while all of them are open");
+    // Unknown devices: a few, and the next has to wait.
+    let strangers: Vec<_> = (0..MAX_STRANGERS).map(|_| dial(host.addr, &stranger("s")).unwrap()).collect();
+    assert!(dial(host.addr, &stranger("s")).is_err());
+    // Trusted phones need none of these places, but one phone cannot open any
+    // number of connections either. The newest ones stay.
+    let waiting: Vec<_> = (0..MAX_PER_PHONE + 3).map(|_| dial(host.addr, &me).unwrap()).collect();
+    let ends: Vec<_> = waiting.into_iter().map(|c| std::thread::spawn(move || {
+        let remote = c.remote.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(1)); remote.disconnect(); });
+        c.run(&mut Sink::new(0, &AtomicUsize::new(0)), &mut ignore).is_ok()
+    })).collect();
+    let stayed: Vec<bool> = ends.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(stayed.iter().filter(|s| **s).count(), MAX_PER_PHONE, "{stayed:?}");
+    assert!(!stayed[0] && stayed[MAX_PER_PHONE + 2]);
+    drop((idle, strangers));
 }
 
 #[test]
@@ -198,7 +201,7 @@ fn connection_flood_does_not_disturb_a_running_session() {
 fn raw(host: &Host, me: &Me) -> (TcpStream, SessionKeys) {
     let mut s = TcpStream::connect(host.addr).unwrap();
     let mut hs = handshake(&me.identity, true);
-    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap() };
+    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap(), passes: Vec::new() };
     write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
     let ack: HelloAck = parse_json(&read_frame(&mut s).unwrap().1).unwrap();
     hs.read(&ack.handshake).unwrap();
@@ -265,7 +268,7 @@ fn broken_and_abandoned_attempts_do_not_block_the_user() {
         let mut hs = handshake(&Identity::generate(), true);
         // Malformed key exchange, or a valid one that is never finished.
         let message = if i % 2 == 0 { vec![0; 32] } else { hs.write(&[]).unwrap() };
-        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: message };
+        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: message, passes: Vec::new() };
         write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
         let _ = read_frame(&mut s);
     }

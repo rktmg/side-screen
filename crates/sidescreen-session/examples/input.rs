@@ -94,7 +94,7 @@ fn gestures(r: &Remote) {
 fn me() -> Result<Me> {
     let dir = std::env::var("SIDESCREEN_PHONE_DIR").unwrap_or_else(|_| "/tmp/sidescreen-test-phone".into());
     let identity = Identity::load_or_create(&std::path::Path::new(&dir).join("identity.json"))?;
-    Ok(Me { identity, name: "Test phone".into(), app_version: "test".into() })
+    Ok(Me { identity, name: "Test phone".into(), app_version: "test".into(), trusted: Default::default() })
 }
 
 fn main() -> Result<()> {

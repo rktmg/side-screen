@@ -4,7 +4,7 @@
 use sidescreen_base::Result;
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{InputEvent, VideoConfig};
-use sidescreen_security::{Identity, TrustStore};
+use sidescreen_security::{Admission, Identity, TrustStore};
 use sidescreen_session::client::{connect, Cancel, Connection, Event, Failure, Me, VideoSink};
 use sidescreen_session::host::{serve, ActiveDevice, InputSink, Platform, Restart, Security, VideoOutput, VideoStream};
 use sidescreen_video::{Codec, CodecConfig, EncodedFrame, VideoFormat};
@@ -102,13 +102,15 @@ pub fn start_host_secured(frame_size: usize, security: Arc<Security>) -> Host {
 }
 
 pub fn stranger(name: &str) -> Me {
-    Me { identity: Identity::generate(), name: name.into(), app_version: "t".into() }
+    Me { identity: Identity::generate(), name: name.into(), app_version: "t".into(), trusted: Arc::new(TrustStore::in_memory()) }
 }
 
 /// A phone that this Mac trusts already.
 pub fn trusted(security: &Security, name: &str) -> Me {
     let me = stranger(name);
-    security.trusted.trust(me.identity.public(), name).unwrap();
+    let admission = Admission::random();
+    security.trusted.trust(me.identity.public(), name, admission).unwrap();
+    me.trusted.trust(security.identity.public(), "Mac", admission).unwrap();
     me
 }
 
@@ -247,7 +249,7 @@ impl ByHand {
         use sidescreen_protocol::*;
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         let mut hs = sidescreen_security::handshake(&me.identity, true);
-        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap() };
+        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap(), passes: Vec::new() };
         write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
         let ack: HelloAck = parse_json(&read_frame(&mut s).unwrap().1).unwrap();
         hs.read(&ack.handshake).unwrap();

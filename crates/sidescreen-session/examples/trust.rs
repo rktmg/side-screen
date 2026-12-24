@@ -5,7 +5,7 @@
 //! `trust <data directory of the Mac> <directory of the test phone>`
 
 use sidescreen_base::Result;
-use sidescreen_security::{Identity, TrustStore};
+use sidescreen_security::{Admission, Identity, TrustStore};
 use std::path::Path;
 
 fn main() -> Result<()> {
@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     let phone = Identity::load_or_create(&Path::new(phone).join("identity.json"))?;
     let mac = Path::new(mac);
     let owner = Identity::load_or_create(&mac.join("identity.json"))?;
-    TrustStore::open(&mac.join("trusted.json"), &owner).trust(phone.public(), "Test phone")?;
+    TrustStore::open(&mac.join("trusted.json"), &owner).trust(phone.public(), "Test phone", Admission::random())?;
     println!("{} is trusted", phone.public());
     Ok(())
 }
