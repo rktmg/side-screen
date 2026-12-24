@@ -21,7 +21,7 @@ stream() { # name, display, app flags...
     "$APP" --headless "$@" >"$OUT/$name.log" 2>&1 &
     local pid=$!
     sleep 4
-    target/release/examples/record 482915 "$OUT/$name.bin" 6 --touch | tee "$OUT/$name.txt" || FAILED=1
+    target/release/examples/record 482915 "$OUT/$name.bin" 20 --touch | tee "$OUT/$name.txt" || FAILED=1
     screencapture -x -D "$display" "$OUT/$name-screen.png" || echo "no screenshot"
     kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
     cat "$OUT/$name.log"

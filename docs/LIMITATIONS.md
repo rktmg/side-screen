@@ -1,0 +1,14 @@
+# Known limitations
+
+- **Private API.** The extra display uses `CGVirtualDisplay`, which Apple does not
+  document. It may change with any macOS update and is not allowed in the Mac App
+  Store. Every call is checked first, so a change produces a message, not a crash.
+- **Deprecated API.** Screen capture uses `CGDisplayStream`. It works on macOS 11
+  to 15. Apple has announced its replacement (ScreenCaptureKit, macOS 12.3+).
+- **Signing.** The DMG is signed ad hoc and not notarized. The APK built in CI is
+  signed with a throw-away key, so uninstall the old version before installing a
+  build from another run. Set `CODESIGN_IDENTITY` and `ANDROID_KEYSTORE` to use
+  your own identities.
+- **HEVC** is used only if the Mac encodes it in hardware, otherwise H.264.
+- One phone at a time. Only the first finger moves the pointer.
+- The stream is at most 1920 × 1080 at 60 frames per second.
