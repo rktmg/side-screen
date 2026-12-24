@@ -12,8 +12,10 @@
 // ── SHA-256 (FIPS 180-4) ──────────────────────────────────────────────────
 
 mod cpace;
+mod noise;
 mod sha512;
 pub use cpace::CPace;
+pub use noise::{Finished, Handshake, NoiseError};
 pub use sha512::sha512;
 
 const K256: [u32; 64] = [
