@@ -18,7 +18,7 @@ echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sud
 sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
 (yes || true) | sdkmanager --install "$IMAGE" emulator platform-tools >/dev/null
 echo no | avdmanager create avd -n test -k "$IMAGE" -d pixel_6 --force >/dev/null
-sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
+sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg python3-pil >/dev/null 2>&1 || true
 ffmpeg -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 4 -pix_fmt yuv420p -c:v libx264 \
     -profile:v main -bf 0 -g 60 -bsf:v h264_mp4toannexb "$OUT/video.h264"
 cargo build -q --release --locked --example replay -p sidescreen-session
@@ -82,6 +82,8 @@ wait_screen() { # name, expected
         sleep 1
     done
     fail "$1: '$2' never appeared"
+    same_screen "$1" "$2" 0.99
+    python3 scripts/ci/where-different.py "$OUT/$1.png" "$OUT/expected/$2.ppm" || true
     echo "in front: $(focus)" | tee -a "$RESULTS"
 }
 adb install -r "$APK"
@@ -140,9 +142,13 @@ echo "=== 15 cold starts on a busy phone"
 adb shell 'for i in 1 2 3 4 5 6; do (end=$(($(date +%s) + 240)); while [ $(date +%s) -lt $end ]; do :; done) & done' >/dev/null 2>&1 &
 STARTED=0
 for i in $(seq 15); do
-    adb shell am force-stop com.sidescreen.client
-    adb logcat -c
-    adb shell am start -n com.sidescreen.client/android.app.NativeActivity >/dev/null
+    # adb itself sometimes fails while the emulator is this busy.
+    adb shell am force-stop com.sidescreen.client || true
+    adb logcat -c || true
+    for _ in 1 2 3; do
+        adb shell am start -n com.sidescreen.client/android.app.NativeActivity >/dev/null && break
+        sleep 1
+    done
     for _ in $(seq 30); do
         adb logcat -d -s SideScreen | grep "Window [0-9]" >/dev/null && { STARTED=$((STARTED + 1)); break; }
         sleep 1
@@ -151,6 +157,7 @@ done
 wait_screen 10-after-cold-starts start
 [[ $STARTED == 15 ]] && pass "15 of 15 cold starts" || fail "only $STARTED of 15 cold starts"
 adb logcat -d >"$OUT/logcat-cold-starts.txt"
+grep " SideScreen: " "$OUT/logcat-cold-starts.txt" | tail -5 || true
 adb shell pidof com.sidescreen.client || fail "the app is not running"
 grep -hE " SideScreen: |Fatal signal|FATAL|DEBUG   :|ANR in" "$OUT/logcat.txt" | tail -60
 SWAPS=$(grep -c "eglSwapBuffers" "$OUT/logcat.txt" || true)

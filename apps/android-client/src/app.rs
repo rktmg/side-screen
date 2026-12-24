@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 const HINT_TIME: Duration = Duration::from_secs(4);
 /// Pause before drawing to a window again that has refused a picture.
 const WINDOW_RETRY: Duration = Duration::from_secs(1);
+/// Pictures to draw after a resize. Graphics drivers may already hold a buffer
+/// of the old size, so the first picture can still come out wrong.
+const DRAWS_AFTER_RESIZE: u32 = 3;
 
 const KEY_BACK: i32 = 4;
 const KEY_DEL: i32 = 67;
@@ -42,6 +45,8 @@ struct App {
     /// Set after the window stopped accepting pictures. Some Android versions
     /// take it away before they say so.
     retry_window_at: Option<Instant>,
+    /// Pictures still to be drawn although nothing changes.
+    extra_draws: u32,
     canvas: Canvas,
     tx: Sender<Event>,
     remote: Option<Remote>,
@@ -83,6 +88,7 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         window: null_mut(),
         renderer: None,
         retry_window_at: None,
+        extra_draws: 0,
         canvas: Canvas::new(0, 0),
         tx,
         remote: None,
@@ -93,7 +99,9 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
     };
 
     loop {
-        let timeout = match app.hint_until.into_iter().chain(app.retry_window_at).min() {
+        let deadline = app.hint_until.into_iter().chain(app.retry_window_at).min();
+        let timeout = match deadline {
+            _ if app.extra_draws > 0 && app.renderer.is_some() => 16,
             Some(t) => t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1,
             None => -1,
         };
@@ -167,6 +175,7 @@ impl App {
             let (w, h) = (r.width.max(1) as usize, r.height.max(1) as usize);
             self.canvas = Canvas::new(w, h);
             self.ui.resize(w, h);
+            self.extra_draws = DRAWS_AFTER_RESIZE;
         }
     }
 
@@ -193,6 +202,9 @@ impl App {
         }
 
         if self.renderer.as_mut().is_some_and(Renderer::update_size) {
+            if let Some(r) = &self.renderer {
+                info!("Window is now {}x{}", r.width, r.height);
+            }
             self.resize();
         }
         let streaming = self.streaming();
@@ -207,7 +219,8 @@ impl App {
                 renderer.upload_ui(&self.canvas.pixels);
             }
         }
-        if redraw {
+        if redraw || self.extra_draws > 0 {
+            self.extra_draws = self.extra_draws.saturating_sub(1);
             let video = self.pictures[0].as_ref().zip(area).filter(|_| streaming);
             if !renderer.draw(video, show_ui) {
                 self.renderer = None;

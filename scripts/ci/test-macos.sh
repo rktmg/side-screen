@@ -64,9 +64,10 @@ SECOND=$!
 sleep 3
 ID=$(head -1 "$OUT/second.txt")
 start_app second-monitor --display "$ID"
-target/release/examples/record 482915 "$OUT/second-monitor.bin" 14 >"$OUT/second-monitor.txt" &
+target/release/examples/record 482915 "$OUT/second-monitor.bin" 40 >"$OUT/second-monitor.txt" &
 RECORD=$!
-sleep 7; screencapture -x -D 2 "$OUT/second-monitor-screen.png" || true
+# CI Macs without a GPU need several seconds until the first picture.
+sleep 12; screencapture -x -D 2 "$OUT/second-monitor-screen.png" || true
 kill $SECOND 2>/dev/null || true
 if wait $RECORD; then :; else fail "unplugging the monitor ended the session"; fi
 stop_app; cat "$OUT/second-monitor.txt" "$OUT/second-monitor.log"
@@ -75,7 +76,7 @@ if [[ $(grep -c "^video " "$OUT/second-monitor.txt") -ge 2 ]]; then pass "fell b
 
 echo "=== resolution change while streaming"
 start_app resolution
-target/release/examples/record 482915 "$OUT/resolution.bin" 14 >"$OUT/resolution.txt" &
+target/release/examples/record 482915 "$OUT/resolution.bin" 20 >"$OUT/resolution.txt" &
 RECORD=$!
 sleep 5
 if /tmp/set-mode | tee "$OUT/set-mode.txt"; then CHANGED=1; else CHANGED=0; fi

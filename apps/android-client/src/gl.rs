@@ -2,7 +2,7 @@
 //! texture backed directly by the decoder's GPU buffers.
 #![allow(non_snake_case)]
 
-use crate::ffi::{AHardwareBuffer, ANativeWindow};
+use crate::ffi::{AHardwareBuffer, ANativeWindow, ANativeWindow_getHeight, ANativeWindow_getWidth};
 use crate::video::Picture;
 use sidescreen_base::{bail, warn, Context, Result};
 use std::ffi::{c_char, c_void};
@@ -23,7 +23,6 @@ extern "C" {
     fn eglMakeCurrent(d: Egl, draw: Egl, read: Egl, c: Egl) -> u32;
     fn eglSwapBuffers(d: Egl, s: Egl) -> u32;
     fn eglSwapInterval(d: Egl, interval: i32) -> u32;
-    fn eglQuerySurface(d: Egl, s: Egl, attr: i32, out: *mut i32) -> u32;
     fn eglGetProcAddress(name: *const c_char) -> *mut c_void;
     fn eglGetError() -> i32;
 }
@@ -78,6 +77,7 @@ const VIDEO_FRAGMENT: &str = "#extension GL_OES_EGL_image_external : require\n\
 
 /// Everything that belongs to the window and dies with it.
 pub struct Renderer {
+    window: *mut ANativeWindow,
     display: Egl,
     surface: Egl,
     context: Egl,
@@ -179,6 +179,7 @@ impl Renderer {
             // Never queue frames behind each other: newest wins.
             eglSwapInterval(display, 0);
             let mut r = Self {
+                window,
                 display,
                 surface,
                 context,
@@ -198,12 +199,14 @@ impl Renderer {
         }
     }
 
-    /// Re-read the surface size. Returns true if it changed.
+    /// Re-read the window size. Returns true if it changed.
+    ///
+    /// This asks the window itself. EGL may keep reporting the size of the
+    /// last picture, so a resize would go unnoticed on a still screen.
     pub fn update_size(&mut self) -> bool {
-        let (mut w, mut h) = (0, 0);
-        unsafe {
-            eglQuerySurface(self.display, self.surface, 0x3057, &mut w);
-            eglQuerySurface(self.display, self.surface, 0x3056, &mut h);
+        let (w, h) = unsafe { (ANativeWindow_getWidth(self.window), ANativeWindow_getHeight(self.window)) };
+        if w <= 0 || h <= 0 {
+            return false; // the window is going away
         }
         let changed = (w, h) != (self.width, self.height);
         (self.width, self.height) = (w, h);

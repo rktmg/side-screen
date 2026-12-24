@@ -80,6 +80,9 @@ extern "C" {
     pub fn AMotionEvent_getY(e: *const AInputEvent, index: usize) -> f32;
     pub fn AMotionEvent_getAxisValue(e: *const AInputEvent, axis: i32, index: usize) -> f32;
 
+    pub fn ANativeWindow_getWidth(w: *mut ANativeWindow) -> i32;
+    pub fn ANativeWindow_getHeight(w: *mut ANativeWindow) -> i32;
+
     pub fn AHardwareBuffer_describe(b: *const AHardwareBuffer, out: *mut AHardwareBufferDesc);
 }
 
