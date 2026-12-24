@@ -162,7 +162,24 @@ adb shell pidof com.sidescreen.client || fail "the app is not running"
 grep -hE " SideScreen: |Fatal signal|FATAL|DEBUG   :|ANR in" "$OUT/logcat.txt" | tail -60
 SWAPS=$(grep -c "eglSwapBuffers" "$OUT/logcat.txt" || true)
 ((SWAPS <= 40)) && pass "no drawing to a missing window ($SWAPS refused pictures)" || fail "$SWAPS pictures drawn to a missing window"
-grep -hE "Fatal signal|DEBUG +: |ANR in com.sidescreen" "$OUT/logcat.txt" "$OUT/logcat-cold-starts.txt" && fail "crash or hang in logcat"
+# Other apps on the emulator crash and hang too; only SideScreen counts here.
+OUR_CRASH='>>> com\.sidescreen\.client <<<|ANR in com\.sidescreen|Fatal signal.*screen'
+if grep -hE "$OUR_CRASH" "$OUT/logcat.txt" "$OUT/logcat-cold-starts.txt"; then
+    fail "SideScreen crashed or hung"
+else
+    pass "no crash or hang of SideScreen"
+fi
+# Prove that the check above would notice: crash the app on purpose, last.
+adb root >/dev/null 2>&1 || true
+sleep 3; timeout 60 adb wait-for-device || true
+adb shell 'kill -SEGV $(pidof com.sidescreen.client)' || true
+sleep 8
+adb logcat -d >"$OUT/logcat-deliberate-crash.txt" || true
+if grep -hE "$OUR_CRASH" "$OUT/logcat-deliberate-crash.txt" | head -2; then
+    pass "a deliberate crash is detected"
+else
+    fail "a deliberate crash was not detected"
+fi
 cat "$OUT/host.log"
 sort "$OUT/host.txt" | cut -c1-60 | uniq -c | sort -rn | head -20
 echo "=== results"; cat "$RESULTS"
