@@ -31,7 +31,7 @@ fn wrong_code_yields_different_secret() {
 #[test]
 fn rate_limiter_eventually_blocks() {
     let c = PairingCode::generate();
-    for _ in 0..6 { c.record_failure(); }
+    for _ in 0..6 { let _ = c.try_guess(false); }
     assert!(matches!(c.check_allowed(), Err(PairingError::RateLimited { .. })));
 }
 

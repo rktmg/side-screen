@@ -185,6 +185,8 @@ impl Window {
                 (e, "Quit the other copy and open SideScreen again.")
             } else if let Some(name) = h.active.name() {
                 (format!("Streaming to {name}"), "")
+            } else if h.pairing.is_being_guessed() {
+                ("Wrong codes keep coming in".into(), "If this is not you, an app on the phone or Mac may be guessing the code.")
             } else {
                 usb_text(&h.usb.lock().map(|s| s.clone()).unwrap_or_default())
             };

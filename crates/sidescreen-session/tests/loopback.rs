@@ -72,6 +72,7 @@ impl Platform for FakeMac {
 struct Host {
     addr: SocketAddr,
     code: String,
+    pairing: PairingCode,
     input: mpsc::Receiver<InputEvent>,
     released: Arc<AtomicBool>,
     active: Arc<ActiveDevice>,
@@ -84,6 +85,7 @@ fn start_host(frame_size: usize) -> Host {
     let addr = listener.local_addr().unwrap();
     let pairing = PairingCode::generate();
     let code = pairing.expose_for_local_ui().to_string();
+    let limiter = pairing.clone();
     let (tx, input) = mpsc::channel();
     let released = Arc::new(AtomicBool::new(false));
     let active = Arc::new(ActiveDevice::default());
@@ -93,7 +95,7 @@ fn start_host(frame_size: usize) -> Host {
     let restart = Restart::default();
     let r = restart.clone();
     std::thread::spawn(move || serve(listener, mac, pairing, Arc::new(Diagnostics::default()), a, r));
-    Host { addr, code, input, released, active, restart, produced }
+    Host { addr, code, pairing: limiter, input, released, active, restart, produced }
 }
 
 fn other_code(code: &str) -> String {
@@ -371,5 +373,53 @@ fn oversized_message_from_a_paired_phone_ends_only_its_session() {
     s.write_all(&seal(&mut keys.send, &frame).unwrap()).unwrap();
     assert!(closed_within(&mut s, Duration::from_secs(3)));
     wait_idle(&host);
+    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+}
+
+// ── Pairing must not be a way to lock the user out ────────────────────────
+
+#[test]
+fn broken_and_abandoned_attempts_do_not_block_the_user() {
+    let host = start_host(100);
+    for i in 0..40 {
+        let mut s = TcpStream::connect(host.addr).unwrap();
+        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), device_name: "x".into(),
+            client_nonce: generate_nonce(),
+            // Malformed key exchange, or a valid one that is never finished.
+            pake_message: if i % 2 == 0 { vec![0; 32] } else { pake_start("000000").1 } };
+        write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
+        let _ = read_frame(&mut s);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(host.pairing.failures(), 0);
+    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+}
+
+#[test]
+fn parallel_connections_get_no_extra_guesses() {
+    let host = start_host(100);
+    let wrong = other_code(&host.code);
+    let messages: Vec<String> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..MAX_PAIRING_CONNECTIONS)
+            .map(|_| s.spawn(|| connect(host.addr, &wrong, "p", "t").err().unwrap().to_string()))
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let judged = messages.iter().filter(|m| m.contains("Wrong code")).count();
+    assert_eq!(judged, 4, "{messages:?}");
+    assert!(messages.iter().all(|m| m.contains("Wrong code") || m.contains("Too many wrong codes")), "{messages:?}");
+    assert_eq!(host.pairing.failures(), 4);
+    assert!(host.pairing.is_being_guessed());
+}
+
+#[test]
+fn unfinished_pairing_does_not_make_the_mac_busy() {
+    let host = start_host(100);
+    let mut s = TcpStream::connect(host.addr).unwrap();
+    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), device_name: "x".into(),
+        client_nonce: generate_nonce(), pake_message: pake_start("000000").1 };
+    write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
+    read_frame(&mut s).unwrap();
+    // `s` stays open, half paired.
     assert!(connect(host.addr, &host.code, "p", "t").is_ok());
 }

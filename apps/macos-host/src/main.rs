@@ -26,6 +26,7 @@ use std::time::Duration;
 /// What the window needs to know about the running server.
 pub struct Host {
     pub code: String,
+    pub pairing: PairingCode,
     pub usb: Arc<Mutex<UsbStatus>>,
     pub active: Arc<ActiveDevice>,
     pub diagnostics: Arc<Diagnostics>,
@@ -38,6 +39,7 @@ fn start_host() -> Result<Host> {
     let pairing = PairingCode::from_env_or_generate();
     let host = Host {
         code: pairing.expose_for_local_ui().to_string(),
+        pairing: pairing.clone(),
         usb: spawn_monitor(DEFAULT_PORT, Duration::from_secs(2))?,
         active: Arc::new(ActiveDevice::default()),
         diagnostics: Arc::new(Diagnostics::default()),

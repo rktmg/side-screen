@@ -14,9 +14,14 @@
 //! ```
 //!
 //! A passive observer cannot test code guesses offline. An active attacker
-//! gets exactly one guess per connection, and the host's [`PairingCode`]
-//! rate limiter slows repeated guesses with an exponential back-off instead of
-//! a permanent lock-out (a permanent lock-out let any local app deny service).
+//! gets exactly one guess per connection, and [`PairingCode::try_guess`]
+//! slows repeated guesses down.
+//!
+//! The limiter must not become a way to lock the real user out, so
+//! * only a finished, wrong guess counts; broken or abandoned connections,
+//!   which reveal nothing about the code, do not;
+//! * the wait is short and capped, and forgotten after a quiet period;
+//! * it never affects a phone that is already connected.
 //!
 //! # Transport encryption
 //! ChaCha20-Poly1305 with one key per direction. Every sealed frame is
@@ -41,8 +46,12 @@ pub const HOST_CONFIRM:   &[u8] = b"SideScreen-v4 host confirm";
 
 /// Failed attempts allowed before back-off starts.
 const FREE_ATTEMPTS: u32 = 3;
-/// Upper bound for the back-off delay.
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Upper bound for the back-off delay. A compromise: at one guess per 15 s,
+/// trying all codes takes 173 days (and the code changes at every launch),
+/// while the user never waits longer than this once wrong guesses stop.
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+/// Earlier failures no longer count after this long without a new one.
+const FORGET_AFTER: Duration = Duration::from_secs(120);
 
 // ── Pairing code + rate limiter ───────────────────────────────────────────
 
@@ -72,6 +81,7 @@ pub fn is_valid_code_format(code: &str) -> bool {
 #[derive(Debug, Default)]
 struct Limiter {
     failures:      u32,
+    last_failure:  Option<Instant>,
     blocked_until: Option<Instant>,
 }
 
@@ -85,18 +95,22 @@ impl Limiter {
             _ => Ok(()),
         }
     }
+    fn recent_failures(&self, now: Instant) -> u32 {
+        match self.last_failure {
+            Some(t) if now.saturating_duration_since(t) < FORGET_AFTER => self.failures,
+            _ => 0,
+        }
+    }
     fn fail(&mut self, now: Instant) {
-        self.failures = self.failures.saturating_add(1);
+        self.failures = self.recent_failures(now).saturating_add(1);
+        self.last_failure = Some(now);
         if self.failures > FREE_ATTEMPTS {
             let exp = (self.failures - FREE_ATTEMPTS - 1).min(16);
             let delay = Duration::from_secs(1u64 << exp).min(MAX_BACKOFF);
             self.blocked_until = Some(now + delay);
         }
     }
-    fn succeed(&mut self) {
-        self.failures = 0;
-        self.blocked_until = None;
-    }
+    fn succeed(&mut self) { *self = Self::default(); }
 }
 
 /// The host's pairing code. Clones share one rate limiter.
@@ -133,22 +147,32 @@ impl PairingCode {
     /// Only for showing on the local Mac screen. Never log or transmit it.
     pub fn expose_for_local_ui(&self) -> &str { &self.code }
 
-    /// Is a new pairing attempt allowed right now?
-    pub fn check_allowed(&self) -> Result<(), PairingError> { self.check_allowed_at(Instant::now()) }
-    pub fn record_failure(&self) { self.record_failure_at(Instant::now()) }
-    pub fn record_success(&self) {
-        if let Ok(mut l) = self.limiter.lock() { l.succeed(); }
-    }
-    pub fn failures(&self) -> u32 { self.limiter.lock().map(|l| l.failures).unwrap_or(u32::MAX) }
+    /// Would a guess be accepted right now? Lets the host answer early; the
+    /// decision is made by [`try_guess`](Self::try_guess).
+    pub fn check_allowed(&self) -> Result<(), PairingError> { self.lock().check(Instant::now()) }
 
-    fn check_allowed_at(&self, now: Instant) -> Result<(), PairingError> {
-        match self.limiter.lock() {
-            Ok(l) => l.check(now),
-            Err(_) => Err(PairingError::RateLimited { retry_after_secs: 60 }),
-        }
+    /// Submit the outcome of one completed guess. Checking and counting happen
+    /// in one step, so parallel connections cannot get extra guesses. While
+    /// blocked, the outcome is not revealed, not even if it was correct.
+    pub fn try_guess(&self, correct: bool) -> Result<bool, PairingError> {
+        self.try_guess_at(correct, Instant::now())
     }
-    fn record_failure_at(&self, now: Instant) {
-        if let Ok(mut l) = self.limiter.lock() { l.fail(now); }
+
+    fn try_guess_at(&self, correct: bool, now: Instant) -> Result<bool, PairingError> {
+        let mut l = self.lock();
+        l.check(now)?;
+        if correct { l.succeed() } else { l.fail(now) }
+        Ok(correct)
+    }
+
+    /// Wrong guesses since the last success or quiet period.
+    pub fn failures(&self) -> u32 { self.lock().recent_failures(Instant::now()) }
+
+    /// Someone keeps trying wrong codes; worth telling the user.
+    pub fn is_being_guessed(&self) -> bool { self.failures() > FREE_ATTEMPTS }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Limiter> {
+        self.limiter.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Start the host side of the key exchange with this code.
@@ -305,6 +329,8 @@ impl SessionKeys {
 /// A zero length prefix is never a valid sealed frame. The host sends it,
 /// unencrypted, to say "key confirmation failed — wrong pairing code".
 pub const REJECT_SENTINEL: [u8; 4] = [0, 0, 0, 0];
+/// Likewise invalid as a length: "too many wrong codes, try again later".
+pub const RATE_LIMIT_SENTINEL: [u8; 4] = [0, 0, 0, 1];
 const MIN_SEALED: usize = 8 + 16;
 const MAX_SEALED: usize = MAX_PLAINTEXT + 8 + 16;
 
@@ -322,6 +348,7 @@ pub enum ChannelError {
     Io(std::io::Error),
     Closed,
     Rejected,
+    RateLimited,
     BadLength(usize),
     Cipher(CipherError),
 }
@@ -332,6 +359,7 @@ impl fmt::Display for ChannelError {
             Self::Io(e) => write!(f, "I/O: {e}"),
             Self::Closed => f.write_str("the other side closed the connection"),
             Self::Rejected => f.write_str("pairing rejected (wrong code)"),
+            Self::RateLimited => f.write_str("too many wrong codes, try again in a few seconds"),
             Self::BadLength(n) => write!(f, "invalid sealed frame length {n}"),
             Self::Cipher(e) => e.fmt(f),
         }
@@ -395,6 +423,7 @@ impl SealedReader {
         if self.expected.is_none() && self.buffer.len() >= 4 {
             let len = u32::from_be_bytes(self.buffer[..4].try_into().expect("4 bytes")) as usize;
             if len == 0 { return Err(ChannelError::Rejected); }
+            if len == 1 { return Err(ChannelError::RateLimited); }
             if !(MIN_SEALED..=self.max).contains(&len) { return Err(ChannelError::BadLength(len)); }
             self.buffer.drain(..4);
             self.expected = Some(len);
@@ -469,31 +498,54 @@ mod tests {
     fn limiter_allows_free_attempts_then_backs_off() {
         let c = PairingCode::generate();
         let t0 = Instant::now();
-        for _ in 0..FREE_ATTEMPTS {
-            assert!(c.check_allowed_at(t0).is_ok());
-            c.record_failure_at(t0);
-        }
-        assert!(c.check_allowed_at(t0).is_ok());
-        c.record_failure_at(t0); // 4th failure → 1 s
-        assert!(matches!(c.check_allowed_at(t0), Err(PairingError::RateLimited { .. })));
-        assert!(c.check_allowed_at(t0 + Duration::from_secs(2)).is_ok());
+        for _ in 0..=FREE_ATTEMPTS { assert_eq!(c.try_guess_at(false, t0), Ok(false)); }
+        // Blocked: even the right code is refused, without saying it was right.
+        assert_eq!(c.try_guess_at(true, t0), Err(PairingError::RateLimited { retry_after_secs: 1 }));
+        assert_eq!(c.try_guess_at(true, t0 + Duration::from_secs(2)), Ok(true));
+        assert_eq!(c.failures(), 0);
     }
     #[test]
-    fn limiter_backoff_is_capped_and_not_permanent() {
+    fn user_is_never_locked_out_for_long() {
+        let c = PairingCode::generate();
+        let mut now = Instant::now();
+        // An attacker guesses at every opportunity for a long time.
+        for _ in 0..200 {
+            while c.try_guess_at(false, now).is_err() { now += Duration::from_millis(500); }
+        }
+        assert_eq!(c.try_guess_at(true, now + MAX_BACKOFF), Ok(true));
+    }
+    #[test]
+    fn guessing_rate_is_bounded() {
+        let c = PairingCode::generate();
+        let start = Instant::now();
+        let guesses = (0..36_000).filter(|i| c.try_guess_at(false, start + Duration::from_millis(i * 100)).is_ok()).count();
+        assert!((230..=260).contains(&guesses), "{guesses} guesses in one hour");
+    }
+    #[test]
+    fn old_failures_are_forgotten() {
         let c = PairingCode::generate();
         let t0 = Instant::now();
-        for _ in 0..40 { c.record_failure_at(t0); }
-        assert!(c.check_allowed_at(t0 + MAX_BACKOFF + Duration::from_secs(1)).is_ok());
+        for _ in 0..=FREE_ATTEMPTS { c.try_guess_at(false, t0).unwrap(); }
+        assert!(c.is_being_guessed());
+        let later = t0 + FORGET_AFTER + Duration::from_secs(1);
+        for _ in 0..FREE_ATTEMPTS { c.try_guess_at(false, later).unwrap(); }
+        assert_eq!(c.try_guess_at(true, later), Ok(true));
     }
     #[test]
-    fn limiter_shared_by_clones_and_reset_on_success() {
+    fn limiter_is_shared_by_clones() {
         let a = PairingCode::generate();
         let b = a.clone();
-        for _ in 0..5 { a.record_failure(); }
+        for _ in 0..=FREE_ATTEMPTS { a.try_guess(false).unwrap(); }
         assert!(b.check_allowed().is_err());
-        b.record_success();
-        assert!(a.check_allowed().is_ok());
-        assert_eq!(a.failures(), 0);
+    }
+    #[test]
+    fn parallel_guesses_are_counted_exactly() {
+        let c = PairingCode::generate();
+        let accepted: usize = std::thread::scope(|s| {
+            let all: Vec<_> = (0..64).map(|_| s.spawn(|| usize::from(c.try_guess(false).is_ok()))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(accepted, FREE_ATTEMPTS as usize + 1);
     }
     #[test]
     fn nonce_checks() {
@@ -574,5 +626,7 @@ mod tests {
 
         let mut r = SealedReader::new();
         assert!(matches!(r.poll(&mut &REJECT_SENTINEL[..], &mut dec), Err(ChannelError::Rejected)));
+        let mut r = SealedReader::new();
+        assert!(matches!(r.poll(&mut &RATE_LIMIT_SENTINEL[..], &mut dec), Err(ChannelError::RateLimited)));
     }
 }

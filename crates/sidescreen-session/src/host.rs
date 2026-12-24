@@ -13,7 +13,7 @@ use sidescreen_protocol::{
 };
 use sidescreen_security::{
     generate_nonce, validate_nonce, ChannelError, PairingCode, SessionKeys, CLIENT_CONFIRM,
-    HOST_CONFIRM, REJECT_SENTINEL,
+    HOST_CONFIRM, RATE_LIMIT_SENTINEL, REJECT_SENTINEL,
 };
 use sidescreen_video::{CodecConfig, EncodedFrame, VideoFormat};
 use std::io::Write;
@@ -143,6 +143,10 @@ impl ActiveDevice {
         self.name.lock().ok()?.clone()
     }
 
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
     fn try_acquire(self: &Arc<Self>) -> Option<Slot> {
         self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -226,6 +230,8 @@ pub fn serve<P: Platform>(
 
 // ── Handshake ─────────────────────────────────────────────────────────────
 
+const BUSY: &str = "Another device is already connected to this Mac.";
+
 fn reject(stream: &mut TcpStream, host_name: String, message: &str) -> Result<()> {
     let ack = HelloAck {
         protocol_version: PROTOCOL_VERSION,
@@ -271,10 +277,11 @@ fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<P
         reject(&mut stream, name(), &e.to_string())?;
         bail!("{e}");
     }
-    let Some(slot) = shared.active.try_acquire() else {
-        reject(&mut stream, name(), "Another device is already connected to this Mac.")?;
+    // Only a paired phone takes the place, so an unpaired one cannot hold it.
+    if shared.active.is_busy() {
+        reject(&mut stream, name(), BUSY)?;
         bail!("busy");
-    };
+    }
 
     let (pake, pake_message) = pairing.pake_start();
     let host_nonce = generate_nonce();
@@ -288,18 +295,13 @@ fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<P
     };
     write_frame(&mut stream, MessageKind::HelloAck, &json_payload(&ack)?)?;
 
-    let secret = match pake.finish(&hello.pake_message) {
-        Ok(s) => s,
-        Err(e) => {
-            pairing.record_failure();
-            bail!("{e}");
-        }
-    };
+    // A malformed message is not a guess: it cannot reveal anything.
+    let secret = pake.finish(&hello.pake_message)?;
     let keys = SessionKeys::for_host(&secret, &hello.client_nonce, &host_nonce);
     let (mut sender, mut receiver) = split(stream, keys, deadline)?;
 
     // Key confirmation: proves the phone used the same code.
-    let confirmed = loop {
+    let correct = loop {
         match receiver.recv() {
             Ok(Some((kind, payload))) => {
                 break kind == MessageKind::PairingConfirm && payload == CLIENT_CONFIRM
@@ -310,14 +312,24 @@ fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<P
             Err(e) => bail!("pairing: {e}"),
         }
     };
-    if !confirmed {
-        pairing.record_failure();
-        let _ = sender.stream.write_all(&REJECT_SENTINEL);
-        bail!("wrong pairing code from '{device}'");
+    match pairing.try_guess(correct) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = sender.stream.write_all(&REJECT_SENTINEL);
+            bail!("wrong pairing code from '{device}'");
+        }
+        Err(e) => {
+            let _ = sender.stream.write_all(&RATE_LIMIT_SENTINEL);
+            bail!("'{device}': {e}");
+        }
     }
-    pairing.record_success();
     receiver.paired(MAX_PHONE_MESSAGE)?;
     sender.send(MessageKind::PairingConfirm, HOST_CONFIRM)?;
+    let Some(slot) = shared.active.try_acquire() else {
+        // Another phone finished pairing in the meantime.
+        send_error(&mut sender, "BUSY", BUSY)?;
+        bail!("busy");
+    };
     info!("Paired with {device}");
     Ok(Paired { sender, receiver, slot, device })
 }

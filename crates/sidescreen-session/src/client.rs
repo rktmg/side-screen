@@ -111,6 +111,9 @@ pub fn connect(addr: SocketAddr, code: &str, device_name: &str, app_version: &st
             Err(ChannelError::Rejected | ChannelError::Cipher(_)) => {
                 bail!("Wrong code. Enter the 6 digits shown on the Mac.")
             }
+            Err(ChannelError::RateLimited) => {
+                bail!("Too many wrong codes. Wait a few seconds and try again.")
+            }
             Err(e) => bail!("Pairing failed: {e}"),
         }
     }
