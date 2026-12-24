@@ -242,7 +242,10 @@ impl App {
                 self.touching_video = false;
                 self.keep_screen_on(false);
                 match result {
-                    Ok(()) => self.ui.show_connect("Disconnected.", false),
+                    Ok(()) => {
+                        info!("Session ended");
+                        self.ui.show_connect("Disconnected.", false);
+                    }
                     Err(e) => {
                         warn!("Session: {e}");
                         self.ui.show_connect(&e.to_string(), true);
@@ -262,6 +265,7 @@ impl App {
         match action {
             Some(Action::Connect { code }) => self.start_session(code),
             Some(Action::Disconnect) => {
+                info!("Disconnecting");
                 if let Some(r) = &self.remote {
                     r.disconnect();
                 }

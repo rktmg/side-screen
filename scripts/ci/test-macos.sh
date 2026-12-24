@@ -52,4 +52,17 @@ end tell
 AS
 kill $PID 2>/dev/null || true
 cat "$OUT/window.log"
+sleep 5
+for f in ~/Library/Logs/DiagnosticReports/SideScreen*.ips; do
+    [[ -e "$f" ]] || continue
+    echo "=== crash report $f"; FAILED=1
+    tail -n +2 "$f" | python3 -c '
+import json,sys
+r=json.load(sys.stdin); print(r.get("exception"), r.get("termination"), r.get("asi"))
+imgs=r["usedImages"]
+t=r["threads"][r["faultingThread"]]; print("thread:", t.get("name") or t.get("queue"))
+for f in t["frames"][:30]: print("  ", imgs[f["imageIndex"]].get("name"), f.get("symbol"), f.get("symbolLocation"), hex(f["imageOffset"]))
+regs=t.get("threadState",{}); print({k:hex(v["value"]) for k,v in regs.items() if isinstance(v,dict) and "value" in v})
+' || head -c 3000 "$f"
+done
 exit $FAILED

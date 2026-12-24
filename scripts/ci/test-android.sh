@@ -89,7 +89,9 @@ adb shell input keyevent 4; sleep 2; shot 7-menu
 cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video does not move"
 # "Disconnect" in the dialog, at (378, 266) on the UI's 960x440 grid.
 read -r X Y <<<"$(awk "BEGIN{s=$W/960; if ($H/440 < s) s=$H/440; print int(($W-960*s)/2+378*s), int(($H-440*s)/2+266*s)}")"
-adb shell input tap $X $Y; sleep 3; shot 8-disconnected
+adb shell input tap $X $Y
+for _ in $(seq 20); do adb logcat -d | grep -q 'Session ended' && break; sleep 1; done
+sleep 2; shot 8-disconnected
 same_screen 1-start start 0.99
 same_screen 3-wrong-code wrong-code 0.99
 shows_video 4-streaming
@@ -97,7 +99,8 @@ shows_video 6-resumed
 same_screen 8-disconnected disconnected 0.99
 adb shell pidof com.sidescreen.client || fail "the app is not running"
 adb logcat -d >"$OUT/logcat.txt"
-grep -E "SideScreen|FATAL|DEBUG  :|AndroidRuntime" "$OUT/logcat.txt" | tail -60
-grep -qE "Fatal signal|FATAL EXCEPTION.*sidescreen" "$OUT/logcat.txt" && fail "crash in logcat"
+grep -E " SideScreen: |Fatal signal|FATAL|DEBUG   :" "$OUT/logcat.txt" | tail -60
+grep -qE "Fatal signal|DEBUG +: " "$OUT/logcat.txt" && fail "crash in logcat"
+cat "$OUT/host.log"
 sort "$OUT/host.txt" | cut -c1-60 | uniq -c | sort -rn | head -20
 exit $FAILED
