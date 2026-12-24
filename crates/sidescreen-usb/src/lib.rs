@@ -1,5 +1,8 @@
-//! USB transport: finds `adb`, watches for phones and keeps an
-//! `adb reverse` tunnel open to each authorized one.
+//! USB transport: watches for phones and keeps an `adb reverse` tunnel open to
+//! each authorized one.
+//!
+//! It talks to the adb server directly ([`server`]), which reports phones as
+//! they come and go. The `adb` program is started only if no server is running.
 //!
 //! adb can also reach phones over Wi-Fi. Those are never given a tunnel, and a
 //! tunnel for SideScreen's port that already exists on one is removed.
@@ -7,9 +10,12 @@
 //! The host listens on 127.0.0.1 only, so nothing is reachable over Wi-Fi
 //! or the local network.
 
+mod server;
+
+use server::Server;
 use sidescreen_base::{bail, info, warn, Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,23 +87,10 @@ pub fn find_adb() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn adb(program: &Path, args: &[&str]) -> Result<Output> {
-    let out = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .context("cannot run adb")?;
-    if !out.status.success() {
-        bail!("adb {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(out)
-}
-
-/// Parse the output of `adb devices -l`.
+/// Parse a device list with details, as `adb devices -l` prints it below its
+/// headline.
 fn parse_devices(text: &str) -> Vec<AdbDevice> {
     text.lines()
-        .skip_while(|l| !l.starts_with("List of devices"))
-        .skip(1)
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let serial = parts.next()?.to_string();
@@ -123,12 +116,11 @@ fn parse_devices(text: &str) -> Vec<AdbDevice> {
         .collect()
 }
 
-/// Does the device forward its `127.0.0.1:port` to anywhere on this Mac?
+/// Which address on this Mac the phone's `127.0.0.1:port` leads to, if any.
 /// Lines look like `UsbFfs tcp:54321 tcp:54321`.
-fn tunnel_target(program: &Path, serial: &str, port: u16) -> Result<Option<String>> {
+fn tunnel_target(server: &Server, serial: &str, port: u16) -> Result<Option<String>> {
     let spec = format!("tcp:{port}");
-    let list = adb(program, &["-s", serial, "reverse", "--list"])?;
-    Ok(String::from_utf8_lossy(&list.stdout).lines().find_map(|line| {
+    Ok(server.reverse_list(serial)?.lines().find_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         match fields[..] {
             [.., from, to] if from == spec => Some(to.to_string()),
@@ -138,62 +130,128 @@ fn tunnel_target(program: &Path, serial: &str, port: u16) -> Result<Option<Strin
 }
 
 /// Make sure `127.0.0.1:port` on the phone reaches the same port here.
-fn ensure_tunnel(program: &Path, serial: &str, port: u16) -> Result<()> {
+fn ensure_tunnel(server: &Server, serial: &str, port: u16) -> Result<()> {
     let spec = format!("tcp:{port}");
-    if tunnel_target(program, serial, port)?.as_deref() == Some(&spec) {
+    if tunnel_target(server, serial, port)?.as_deref() == Some(&spec) {
         return Ok(());
     }
-    adb(program, &["-s", serial, "reverse", &spec, &spec])?;
+    server.reverse(serial, &format!("forward:{spec};{spec}"))?;
     info!("USB tunnel ready for {serial} on port {port}");
     Ok(())
 }
 
 /// Close SideScreen's port on a device that is not attached by USB.
-fn remove_tunnel(program: &Path, serial: &str, port: u16) -> Result<()> {
-    if tunnel_target(program, serial, port)?.is_some() {
-        adb(program, &["-s", serial, "reverse", "--remove", &format!("tcp:{port}")])?;
+fn remove_tunnel(server: &Server, serial: &str, port: u16) -> Result<()> {
+    if tunnel_target(server, serial, port)?.is_some() {
+        server.reverse(serial, &format!("killforward:tcp:{port}"))?;
         warn!("Removed the tunnel of {serial}: it is not connected by USB");
     }
     Ok(())
 }
 
-/// Look at all devices once and set up or remove tunnels.
-fn poll(program: &Path, port: u16) -> UsbStatus {
-    let devices = match adb(program, &["devices", "-l"]) {
-        Ok(out) => parse_devices(&String::from_utf8_lossy(&out.stdout)),
-        Err(e) => return UsbStatus::AdbError(e.to_string()),
-    };
-    let mut tunnels = 0;
+/// Set up or remove tunnels. Returns how many work, and whether all could be
+/// dealt with.
+fn update_tunnels(server: &Server, devices: &[AdbDevice], port: u16) -> (usize, bool) {
+    let (mut tunnels, mut all_done) = (0, true);
     for d in devices.iter().filter(|d| d.state == DeviceState::Authorized) {
-        if d.is_usable() {
-            match ensure_tunnel(program, &d.serial, port) {
-                Ok(()) => tunnels += 1,
-                Err(e) => warn!("USB tunnel for {} failed: {e}", d.serial),
-            }
-        } else if let Err(e) = remove_tunnel(program, &d.serial, port) {
-            warn!("Closing the tunnel of {} failed: {e}", d.serial);
+        let result = if d.is_usable() {
+            ensure_tunnel(server, &d.serial, port).map(|()| tunnels += 1)
+        } else {
+            remove_tunnel(server, &d.serial, port)
+        };
+        if let Err(e) = result {
+            warn!("USB tunnel for {}: {e}", d.serial);
+            all_done = false;
         }
     }
-    UsbStatus::Devices { devices, tunnels }
+    (tunnels, all_done)
+}
+
+// ── Monitor ───────────────────────────────────────────────────────────────
+
+/// Look after the tunnels this often even if nothing changes, in case another
+/// program removed one. This only talks to the running adb server.
+const CHECK_EVERY: Duration = Duration::from_secs(30);
+/// A phone that was just plugged in may need a moment.
+const RETRY_TUNNELS: Duration = Duration::from_secs(1);
+/// Pauses between attempts to start the adb server.
+const RESTART_PAUSES: [Duration; 4] =
+    [Duration::from_millis(500), Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(30)];
+
+type Report<'a> = &'a mut dyn FnMut(UsbStatus);
+
+/// Follow the adb server's messages until it ends. adb reports every change by
+/// itself, so nothing is polled and no program is started.
+fn follow(server: &Server, port: u16, report: Report) -> Result<()> {
+    let mut changes = server.track()?;
+    // The server first sends the current state, then one message per change.
+    let mut wait = CHECK_EVERY;
+    loop {
+        if changes.wait(wait)? {
+            // Several changes in a row need only one look.
+            while changes.wait(Duration::from_millis(1))? {}
+        }
+        let devices = parse_devices(&server.devices()?);
+        let (tunnels, all_done) = update_tunnels(server, &devices, port);
+        report(UsbStatus::Devices { devices, tunnels });
+        wait = if all_done { CHECK_EVERY } else { RETRY_TUNNELS };
+    }
+}
+
+fn monitor(server: &Server, port: u16, report: Report) -> ! {
+    let mut failures = 0;
+    loop {
+        let mut connected = false;
+        let end = follow(server, port, &mut |s| {
+            connected = true;
+            report(s);
+        });
+        if connected {
+            info!("adb server ended");
+            failures = 0;
+        }
+        // Only now is a program started, and only if no server is running.
+        if !server.is_running() {
+            match find_adb() {
+                None => report(UsbStatus::AdbMissing),
+                Some(program) => {
+                    if let Err(e) = start_server(&program) {
+                        warn!("{e}");
+                        report(UsbStatus::AdbError(e.to_string()));
+                    }
+                }
+            }
+        } else if let (Err(e), false) = (end, connected) {
+            report(UsbStatus::AdbError(e.to_string()));
+        }
+        std::thread::sleep(RESTART_PAUSES[failures.min(RESTART_PAUSES.len() - 1)]);
+        failures += 1;
+    }
+}
+
+fn start_server(program: &Path) -> Result<()> {
+    info!("Starting the adb server");
+    let out = Command::new(program).arg("start-server").stdin(Stdio::null()).output().context("cannot run adb")?;
+    if !out.status.success() {
+        bail!("adb start-server: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 /// Start the background monitor. The returned value always holds the most
 /// recent status.
-pub fn spawn_monitor(port: u16, interval: Duration) -> Result<Arc<Mutex<UsbStatus>>> {
+pub fn spawn_monitor(port: u16) -> Result<Arc<Mutex<UsbStatus>>> {
     let status = Arc::new(Mutex::new(UsbStatus::Starting));
     let shared = Arc::clone(&status);
-    std::thread::Builder::new()
-        .name("sidescreen-usb".into())
-        .spawn(move || loop {
-            let now = find_adb().map_or(UsbStatus::AdbMissing, |program| poll(&program, port));
-            if let Ok(mut s) = shared.lock() {
-                if *s != now {
-                    info!("USB status: {now:?}");
-                    *s = now;
-                }
+    std::thread::Builder::new().name("sidescreen-usb".into()).spawn(move || {
+        monitor(&Server::local(), port, &mut |now| {
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if *s != now {
+                info!("USB status: {now:?}");
+                *s = now;
             }
-            std::thread::sleep(interval);
-        })?;
+        })
+    })?;
     Ok(status)
 }
 
@@ -202,11 +260,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_device_list_with_daemon_noise() {
-        let text = "* daemon not running; starting now at tcp:5037\n\
-                    * daemon started successfully\n\
-                    List of devices attached\n\
-                    R58M123 device usb:1-1 product:x model:SM_G991B device:o1s transport_id:1\n\
+    fn parses_a_device_list() {
+        let text = "R58M123                device usb:1-1 product:x model:SM_G991B device:o1s transport_id:1\n\
                     emulator-5554 unauthorized transport_id:2\n\
                     ZY22 offline\n\n";
         let d = parse_devices(text);
@@ -219,7 +274,7 @@ mod tests {
     }
 
     fn only(line: &str) -> AdbDevice {
-        parse_devices(&format!("List of devices attached\n{line}\n")).remove(0)
+        parse_devices(&format!("{line}\n")).remove(0)
     }
 
     #[test]
@@ -245,89 +300,170 @@ mod tests {
         }
     }
 
-    /// A stand-in for adb that logs its arguments and keeps tunnels in files.
-    struct FakeAdb {
-        dir: PathBuf,
-    }
-    impl FakeAdb {
-        fn new(name: &str, devices: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("sidescreen-adb-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("devices"), format!("List of devices attached\n{devices}\n")).unwrap();
-            let script = r#"#!/bin/sh
-cd "$(dirname "$0")" || exit 1
-echo "$*" >> calls
-[ "$1" = devices ] && exec cat devices
-serial=$2; shift 3
-case "$1" in
-    --list) [ -f "tunnel-$serial" ] && echo "host-1 $(cat "tunnel-$serial")" ;;
-    --remove) rm "tunnel-$serial" ;;
-    *) echo "$1 $2" > "tunnel-$serial" ;;
-esac
-exit 0
-"#;
-            std::fs::write(dir.join("adb"), script).unwrap();
-            std::fs::set_permissions(dir.join("adb"), std::fs::Permissions::from_mode(0o755)).unwrap();
-            Self { dir }
-        }
-        fn poll(&self) -> UsbStatus {
-            poll(&self.dir.join("adb"), 54321)
-        }
-        fn tunnel(&self, serial: &str) -> Option<String> {
-            std::fs::read_to_string(self.dir.join(format!("tunnel-{serial}"))).ok()
-        }
-        fn calls(&self) -> String {
-            std::fs::read_to_string(self.dir.join("calls")).unwrap()
-        }
-    }
-    impl Drop for FakeAdb {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
     const USB: &str = "R58M device usb:1-1 product:x model:SM_G991B device:o transport_id:1";
     const WIFI: &str = "192.168.1.23:5555 device product:x model:Pixel_6 device:oriole transport_id:2";
 
+    use server::fake::FakeServer;
+
+    /// One look at the devices.
+    fn look(adb: &FakeServer) -> (usize, bool) {
+        let server = adb.server();
+        update_tunnels(&server, &parse_devices(&server.devices().unwrap()), 54321)
+    }
+
     #[test]
     fn usb_phone_gets_a_tunnel_once() {
-        let adb = FakeAdb::new("usb", USB);
+        let adb = FakeServer::new(USB);
         for _ in 0..3 {
-            assert!(matches!(adb.poll(), UsbStatus::Devices { tunnels: 1, .. }));
+            assert_eq!(look(&adb), (1, true));
         }
-        assert_eq!(adb.tunnel("R58M").unwrap().trim(), "tcp:54321 tcp:54321");
-        assert_eq!(adb.calls().matches("reverse tcp:54321 tcp:54321").count(), 1);
+        assert_eq!(adb.tunnel("R58M").as_deref(), Some("tcp:54321 tcp:54321"));
+        assert_eq!(adb.calls().iter().filter(|c| c.contains("reverse:forward")).count(), 1);
     }
 
     #[test]
     fn wifi_phone_never_gets_a_tunnel() {
-        let adb = FakeAdb::new("wifi", WIFI);
-        assert!(matches!(adb.poll(), UsbStatus::Devices { tunnels: 0, .. }));
+        let adb = FakeServer::new(WIFI);
+        assert_eq!(look(&adb), (0, true));
         assert_eq!(adb.tunnel("192.168.1.23:5555"), None);
-        assert!(!adb.calls().contains("reverse tcp:"), "{}", adb.calls());
+        assert!(!adb.calls().iter().any(|c| c.contains("forward:tcp")), "{:?}", adb.calls());
     }
 
     #[test]
     fn existing_tunnel_over_wifi_is_removed_and_usb_kept() {
-        let adb = FakeAdb::new("both", &format!("{WIFI}\n{USB}"));
-        std::fs::write(adb.dir.join("tunnel-192.168.1.23:5555"), "tcp:54321 tcp:54321").unwrap();
-        assert!(matches!(adb.poll(), UsbStatus::Devices { tunnels: 1, .. }));
+        let adb = FakeServer::new(&format!("{WIFI}\n{USB}"));
+        adb.set_tunnel("192.168.1.23:5555", "tcp:54321 tcp:54321");
+        assert_eq!(look(&adb), (1, true));
         assert_eq!(adb.tunnel("192.168.1.23:5555"), None);
         assert!(adb.tunnel("R58M").is_some());
     }
 
     #[test]
     fn other_ports_on_a_wifi_phone_are_left_alone() {
-        let adb = FakeAdb::new("ports", WIFI);
-        std::fs::write(adb.dir.join("tunnel-192.168.1.23:5555"), "tcp:8081 tcp:8081").unwrap();
-        adb.poll();
+        let adb = FakeServer::new(WIFI);
+        adb.set_tunnel("192.168.1.23:5555", "tcp:8081 tcp:8081");
+        look(&adb);
         assert!(adb.tunnel("192.168.1.23:5555").is_some());
     }
 
     #[test]
+    fn a_tunnel_that_leads_elsewhere_is_replaced() {
+        let adb = FakeServer::new(USB);
+        adb.set_tunnel("R58M", "tcp:54321 tcp:9999");
+        assert_eq!(look(&adb), (1, true));
+        assert_eq!(adb.tunnel("R58M").as_deref(), Some("tcp:54321 tcp:54321"));
+    }
+
+    #[test]
     fn empty_list() {
-        assert!(parse_devices("List of devices attached\n\n").is_empty());
+        assert!(parse_devices("").is_empty());
+        assert!(parse_devices("\n\n").is_empty());
+    }
+
+    /// Plugging in and out is noticed at once, without asking again and again.
+    #[test]
+    fn changes_are_reported_as_they_happen() {
+        let adb = FakeServer::new("");
+        let server = adb.server();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = follow(&server, 54321, &mut |s| { let _ = tx.send(s); });
+        });
+        let tunnels = || match rx.recv_timeout(Duration::from_secs(5)).expect("a report") {
+            UsbStatus::Devices { devices, tunnels } => (devices.len(), tunnels),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(tunnels(), (0, 0));
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            adb.set_devices(&USB.replace(" device ", " unauthorized "));
+            assert_eq!(tunnels(), (1, 0));
+            adb.set_devices(USB);
+            assert_eq!(tunnels(), (1, 1));
+            adb.set_devices("");
+            assert_eq!(tunnels(), (0, 0));
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+        let quiet = adb.calls().len();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(adb.calls().len(), quiet, "nothing may be asked while nothing changes");
+    }
+
+    /// Right after plugging in, adb can refuse for a moment.
+    #[test]
+    fn a_failed_tunnel_is_tried_again() {
+        let adb = FakeServer::new(USB);
+        adb.fail_next(2);
+        let server = adb.server();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = follow(&server, 54321, &mut |s| { let _ = tx.send(s); });
+        });
+        let mut last = 0;
+        for _ in 0..5 {
+            if let UsbStatus::Devices { tunnels, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                last = tunnels;
+            }
+            if last == 1 { break; }
+        }
+        assert_eq!(last, 1);
+    }
+
+    #[test]
+    fn a_server_that_ends_is_noticed() {
+        let adb = FakeServer::new(USB);
+        let server = adb.server();
+        assert!(server.is_running());
+        let t = std::thread::spawn(move || follow(&server, 54321, &mut |_| {}).is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        adb.stop();
+        assert!(t.join().unwrap());
+    }
+
+    /// Against the real program: `cargo test -p sidescreen-usb -- --ignored`.
+    /// Restarts the adb server of the current user. `ADB_TEST_SERIAL` names a
+    /// connected device whose tunnel for port 54999 may be changed.
+    #[test]
+    #[ignore = "needs adb and restarts its server"]
+    fn with_the_real_adb_server() {
+        let adb = find_adb().expect("adb");
+        let run = |arg: &str| assert!(Command::new(&adb).arg(arg).output().unwrap().status.success());
+        run("kill-server");
+        let server = Server::local();
+        assert!(!server.is_running());
+        start_server(&adb).unwrap();
+        assert!(server.is_running());
+        if let Ok(serial) = std::env::var("ADB_TEST_SERIAL") {
+            run_connect(&adb, &serial);
+            let devices = parse_devices(&server.devices().unwrap());
+            println!("{devices:?}");
+            assert!(devices.iter().any(|d| d.serial == serial && d.state == DeviceState::Authorized));
+            ensure_tunnel(&server, &serial, 54999).unwrap();
+            assert_eq!(tunnel_target(&server, &serial, 54999).unwrap().as_deref(), Some("tcp:54999"));
+            ensure_tunnel(&server, &serial, 54999).unwrap();
+            remove_tunnel(&server, &serial, 54999).unwrap();
+            assert_eq!(tunnel_target(&server, &serial, 54999).unwrap(), None);
+        }
+        assert!(server.reverse_list("no-such-device").unwrap_err().to_string().contains("not found"));
+
+        // The monitor starts the server when it is gone.
+        let status = spawn_monitor(54999).unwrap();
+        let ready = || matches!(*status.lock().unwrap(), UsbStatus::Devices { .. });
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !ok() {
+                assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("first status", &ready);
+        run("kill-server");
+        wait("the server is started again", &|| server.is_running());
+    }
+
+    fn run_connect(adb: &Path, serial: &str) {
+        let out = Command::new(adb).args(["connect", serial]).output().unwrap();
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
