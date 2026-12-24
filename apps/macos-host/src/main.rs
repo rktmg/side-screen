@@ -1,12 +1,18 @@
 //! SideScreen for macOS: streams the screen to an Android phone over USB.
 //!
-//! `--headless` runs without a window and is used by the automated tests. Add
-//! `--extend` for an extra display, or `--display <id>` for a particular one.
+//! The app lives in the menu bar. Closing its window does not end it.
+//! `--background` starts it without the window; it is used at login.
+//!
+//! `--headless` runs without menu bar and window and is used by the automated
+//! tests. Add `--extend` for an extra display, or `--display <id>` for a
+//! particular one.
 
+mod approval;
 mod capture;
 mod cf;
 mod encoder;
 mod input;
+mod menubar;
 mod objc;
 mod permissions;
 mod platform;
@@ -14,20 +20,22 @@ mod surface;
 mod ui;
 
 use sidescreen_base::{info, warn, Context, Result};
+use sidescreen_core::login_item::{LoginItem, BACKGROUND_FLAG};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_display::{DisplayBackend, NativeDisplayBackend, Source};
 use sidescreen_protocol::DEFAULT_PORT;
-use sidescreen_security::PairingCode;
-use sidescreen_session::host::{bind, serve, ActiveDevice, Restart};
+use sidescreen_security::{Identity, TrustStore};
+use sidescreen_session::host::{bind, serve, ActiveDevice, Restart, Security};
+use sidescreen_storage::settings_dir;
 use sidescreen_usb::{spawn_monitor, UsbStatus};
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-/// What the window needs to know about the running server.
+/// What the window and the menu need to know about the running server.
 pub struct Host {
-    pub code: String,
-    pub pairing: PairingCode,
+    pub name: platform::ComputerName,
+    pub security: Arc<Security>,
+    pub login: Option<LoginItem>,
     pub usb: Arc<Mutex<UsbStatus>>,
     pub active: Arc<ActiveDevice>,
     pub diagnostics: Arc<Diagnostics>,
@@ -37,12 +45,18 @@ pub struct Host {
 }
 
 fn start_host() -> Result<Host> {
-    // The code is only ever shown in the window, never logged.
-    let pairing = PairingCode::from_env_or_generate();
+    let data = settings_dir()?;
+    let security = Arc::new(Security::new(
+        Identity::load_or_create(&data.join("identity.json"))?,
+        TrustStore::open(&data.join("trusted.json")),
+    ));
+    info!("This Mac is {}, trusted phones: {}", security.identity.public(), security.trusted.list().len());
+    let login = std::env::var_os("HOME").zip(std::env::current_exe().ok());
     let host = Host {
-        code: pairing.expose_for_local_ui().to_string(),
-        pairing: pairing.clone(),
-        usb: spawn_monitor(DEFAULT_PORT, Duration::from_secs(2))?,
+        name: platform::ComputerName::default(),
+        security: Arc::clone(&security),
+        login: login.map(|(home, program)| LoginItem::new(home.as_ref(), &data, &program)),
+        usb: spawn_monitor(DEFAULT_PORT)?,
         active: Arc::new(ActiveDevice::default()),
         diagnostics: Arc::new(Diagnostics::default()),
         restart: Restart::default(),
@@ -53,7 +67,7 @@ fn start_host() -> Result<Host> {
         diagnostics: Arc::clone(&host.diagnostics),
         selection: host.selection.clone(),
         display: Arc::new(AtomicU32::new(0)),
-        host_name: platform::computer_name(),
+        host_name: host.name.clone(),
     };
     let (active, diagnostics, restart, error) = (
         Arc::clone(&host.active),
@@ -64,7 +78,7 @@ fn start_host() -> Result<Host> {
     std::thread::Builder::new().name("sidescreen-server".into()).spawn(move || {
         let result = bind(DEFAULT_PORT).and_then(|listener| {
             info!("Waiting for a phone on 127.0.0.1:{DEFAULT_PORT}");
-            serve(listener, mac, pairing, diagnostics, active, restart)
+            serve(listener, mac, security, diagnostics, active, restart)
         });
         if let Err(e) = result {
             warn!("{e}");
@@ -102,6 +116,6 @@ fn main() -> Result<()> {
             }
         }
     }
-    ui::run(start_host()?);
+    ui::run(start_host()?, !has(BACKGROUND_FLAG));
     Ok(())
 }

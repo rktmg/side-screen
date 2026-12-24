@@ -140,7 +140,7 @@ impl Handshake {
     }
 
     fn my_turn(&self) -> bool {
-        self.step < 3 && self.initiator == (self.step % 2 == 0)
+        self.step < 3 && self.initiator == self.step.is_multiple_of(2)
     }
 
     /// The next message to send, carrying `payload`. The payload of the first

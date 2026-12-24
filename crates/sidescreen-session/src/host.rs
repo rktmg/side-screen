@@ -182,6 +182,7 @@ struct ActivePhone {
     name: String,
     key: PublicKey,
     stream: TcpStream,
+    events: mpsc::Sender<Event>,
 }
 
 impl ActiveDevice {
@@ -204,10 +205,18 @@ impl ActiveDevice {
         }
     }
 
-    fn try_acquire(self: &Arc<Self>, name: &str, key: PublicKey, stream: &TcpStream) -> Option<Slot> {
+    /// End the current connection properly, so that the phone does not try to
+    /// get it back.
+    pub fn end(&self) {
+        if let Some(p) = self.lock().as_ref() {
+            let _ = p.events.send(Event::PeerGone(Ok(())));
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, name: &str, key: PublicKey, stream: &TcpStream, events: &mpsc::Sender<Event>) -> Option<Slot> {
         let stream = stream.try_clone().ok()?;
         self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
-        *self.lock() = Some(ActivePhone { name: name.into(), key, stream });
+        *self.lock() = Some(ActivePhone { name: name.into(), key, stream, events: events.clone() });
         Some(Slot(Arc::clone(self)))
     }
 }
@@ -476,7 +485,7 @@ fn lobby<P: Platform>(
             Ok(Event::Start(answer)) => {
                 // Asked again here: trust may have been taken back.
                 let slot = if security.trusted.is_trusted(&key) {
-                    shared.active.try_acquire(name, key, &sender.stream)
+                    shared.active.try_acquire(name, key, &sender.stream, tx)
                 } else {
                     None
                 };

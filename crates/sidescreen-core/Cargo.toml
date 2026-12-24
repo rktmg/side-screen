@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 sidescreen-json = { path = "../sidescreen-json" }
+sidescreen-storage = { path = "../sidescreen-storage" }

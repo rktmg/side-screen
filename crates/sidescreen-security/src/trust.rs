@@ -103,6 +103,16 @@ impl TrustStore {
         self.lock().clone()
     }
 
+    /// The trusted devices with names that can be told apart.
+    pub fn labels(&self) -> Vec<(PublicKey, String)> {
+        let peers = self.lock();
+        let is_unique = |name: &str| peers.iter().filter(|p| p.name == name).count() == 1;
+        peers
+            .iter()
+            .map(|p| (p.key, if is_unique(&p.name) { p.name.clone() } else { format!("{} ({})", p.name, p.key) }))
+            .collect()
+    }
+
     pub fn is_trusted(&self, key: &PublicKey) -> bool {
         self.lock().iter().any(|p| p.key == *key)
     }
@@ -244,6 +254,16 @@ mod tests {
         }
         assert_eq!(store.list().len(), MAX_PEERS);
         assert!(store.is_trusted(&PublicKey([99; 32])));
+    }
+
+    #[test]
+    fn devices_with_the_same_name_can_be_told_apart() {
+        let store = TrustStore::in_memory();
+        for (k, n) in [(A, "Pixel"), (B, "Pixel"), (PublicKey([3; 32]), "Galaxy")] {
+            store.trust(k, n).unwrap();
+        }
+        let labels: Vec<_> = store.labels().into_iter().map(|l| l.1).collect();
+        assert_eq!(labels, ["Pixel (01010101)", "Pixel (02020202)", "Galaxy"]);
     }
 
     #[test]

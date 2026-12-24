@@ -67,7 +67,27 @@ pub struct Mac {
     pub selection: Selection,
     /// The display the current session shows, for input.
     pub display: Arc<AtomicU32>,
-    pub host_name: String,
+    pub host_name: ComputerName,
+}
+
+/// The computer's name from the system settings. It is asked for again now and
+/// then, because the user can change it while the app is running.
+#[derive(Clone, Default)]
+pub struct ComputerName(Arc<Mutex<Option<(Instant, String)>>>);
+
+impl ComputerName {
+    pub fn get(&self) -> String {
+        const KEEP: Duration = Duration::from_secs(20);
+        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &*cached {
+            Some((t, name)) if t.elapsed() < KEEP => name.clone(),
+            _ => {
+                let name = computer_name();
+                *cached = Some((Instant::now(), name.clone()));
+                name
+            }
+        }
+    }
 }
 
 /// Create or remove the extra display.
@@ -103,7 +123,7 @@ fn set_extended(extended: bool) -> Result<()> {
 
 impl Platform for Mac {
     fn host_name(&self) -> String {
-        self.host_name.clone()
+        self.host_name.get()
     }
 
     fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
@@ -141,7 +161,7 @@ impl Mac {
     }
 }
 
-pub fn computer_name() -> String {
+fn computer_name() -> String {
     std::process::Command::new("/usr/sbin/scutil")
         .args(["--get", "ComputerName"])
         .output()

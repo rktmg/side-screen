@@ -315,6 +315,22 @@ fn a_revoked_phone_is_disconnected_at_once_and_must_ask_again() {
     assert_eq!(host.active.name(), None);
 }
 
+/// Quitting the Mac app is an ending, not a broken cable.
+#[test]
+fn the_mac_can_end_the_connection_properly() {
+    let host = start_host(100);
+    let c = dial_and_start(host.addr, &trusted(&host.security, "p"));
+    let count = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            eventually("pictures", || count.load(Ordering::Acquire) > 5);
+            host.active.end();
+        });
+        c.run(&mut Sink::new(100, &count), &mut ignore).unwrap();
+    });
+    wait_idle(&host);
+}
+
 /// A phone that waits in the list learns immediately that trust is gone.
 #[test]
 fn a_waiting_phone_hears_about_changes() {

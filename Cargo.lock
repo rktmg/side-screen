@@ -23,6 +23,7 @@ name = "sidescreen-core"
 version = "0.5.1"
 dependencies = [
  "sidescreen-json",
+ "sidescreen-storage",
 ]
 
 [[package]]
@@ -65,12 +66,14 @@ name = "sidescreen-macos-host"
 version = "0.5.1"
 dependencies = [
  "sidescreen-base",
+ "sidescreen-core",
  "sidescreen-diagnostics",
  "sidescreen-display",
  "sidescreen-input",
  "sidescreen-protocol",
  "sidescreen-security",
  "sidescreen-session",
+ "sidescreen-storage",
  "sidescreen-usb",
  "sidescreen-video",
 ]

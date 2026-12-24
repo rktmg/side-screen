@@ -1,5 +1,7 @@
 //! Shared application settings and types used by both host and client.
 
+pub mod login_item;
+
 use sidescreen_json::{required, required_uint, FromJson, SchemaError, ToJson, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
