@@ -1,154 +1,162 @@
-//! macOS input injection via CoreGraphics CGEvent.
-//!
-//! Requires Accessibility permission:
-//!   System Settings → Privacy & Security → Accessibility → SideScreen ✓
-//!
-//! Touch → mouse translation lives in `sidescreen_input::PointerTracker`
-//! (platform-neutral and unit-tested): only the primary finger drives the
-//! cursor, moves while pressed become `LeftMouseDragged`, and Cancel always
-//! releases the button.
+//! Injects touches and keys from the phone as mouse and keyboard events.
+//! macOS silently ignores them until Accessibility access is granted.
 
+use crate::cf::{CFTypeRef, Cf};
 use sidescreen_input::{android_to_macos_vk, MouseAction, PointerTracker, TouchPhase};
 use sidescreen_protocol::{InputEvent, PointerAction};
-use tracing::warn;
+use sidescreen_session::host::InputSink;
+use std::ptr::null;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-/// Per-session input state. Releases a held button when dropped so a
-/// disconnect in the middle of a drag never leaves the mouse "stuck".
-pub struct InputInjector {
-    display_id: u32,
-    tracker:    PointerTracker,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
 }
 
-impl InputInjector {
-    pub fn new(display_id: u32) -> Self {
-        Self { display_id, tracker: PointerTracker::new() }
+#[cfg_attr(target_vendor = "apple", link(name = "CoreGraphics", kind = "framework"))]
+extern "C" {
+    fn CGEventCreateMouseEvent(source: CFTypeRef, kind: u32, at: CGPoint, button: u32) -> CFTypeRef;
+    fn CGEventCreateScrollWheelEvent2(source: CFTypeRef, unit: u32, wheels: u32, w1: i32, w2: i32, w3: i32) -> CFTypeRef;
+    fn CGEventCreateKeyboardEvent(source: CFTypeRef, key: u16, down: bool) -> CFTypeRef;
+    fn CGEventSetIntegerValueField(event: CFTypeRef, field: u32, value: i64);
+    fn CGEventSetFlags(event: CFTypeRef, flags: u64);
+    fn CGEventPost(tap: u32, event: CFTypeRef);
+    fn CGDisplayBounds(display: u32) -> CGRect;
+}
+
+const CLICK_STATE: u32 = 1; // kCGMouseEventClickState
+const PIXELS_PER_NOTCH: f32 = 40.0;
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(500);
+/// Fingers are less precise than a mouse, so allow some distance (points).
+const DOUBLE_CLICK_DISTANCE: f64 = 24.0;
+
+/// CGEventFlags bit for a modifier's virtual key code.
+fn modifier_flag(vk: u16) -> Option<u64> {
+    Some(match vk {
+        0x38 | 0x3C => 1 << 17, // Shift
+        0x3B | 0x3E => 1 << 18, // Control
+        0x3A | 0x3D => 1 << 19, // Option
+        0x37 | 0x36 => 1 << 20, // Command
+        _ => return None,
+    })
+}
+
+pub struct Injector {
+    /// Display being streamed; changes when the user switches modes.
+    display: Arc<AtomicU32>,
+    tracker: PointerTracker,
+    keys_down: Vec<u16>,
+    last_click: Option<(Instant, CGPoint)>,
+    clicks: i64,
+}
+
+fn post(event: CFTypeRef, prepare: impl FnOnce(CFTypeRef)) {
+    if let Some(e) = unsafe { Cf::own(event) } {
+        prepare(e.get());
+        unsafe { CGEventPost(0, e.get()) }; // kCGHIDEventTap
+    }
+}
+
+impl Injector {
+    pub fn new(display: Arc<AtomicU32>) -> Self {
+        Self { display, tracker: PointerTracker::new(), keys_down: Vec::new(), last_click: None, clicks: 1 }
     }
 
-    pub fn inject(&mut self, event: &InputEvent) {
-        match event {
+    fn flags(&self) -> u64 {
+        self.keys_down.iter().filter_map(|k| modifier_flag(*k)).fold(0, |a, b| a | b)
+    }
+
+    fn mouse(&mut self, action: MouseAction) {
+        let (kind, x, y) = match action {
+            MouseAction::Down { x, y } => (1, x, y),
+            MouseAction::Up { x, y } => (2, x, y),
+            MouseAction::Move { x, y } => (5, x, y),
+            MouseAction::Drag { x, y } => (6, x, y),
+        };
+        let b = unsafe { CGDisplayBounds(self.display.load(Ordering::Acquire)) };
+        // Stay strictly inside so the point never lands on a neighbour.
+        let at = CGPoint {
+            x: b.x + f64::from(x) * (b.width - 1.0).max(0.0),
+            y: b.y + f64::from(y) * (b.height - 1.0).max(0.0),
+        };
+        if kind == 1 {
+            let repeated = self.last_click.is_some_and(|(t, p)| {
+                t.elapsed() < DOUBLE_CLICK_TIME && (p.x - at.x).hypot(p.y - at.y) < DOUBLE_CLICK_DISTANCE
+            });
+            self.clicks = if repeated { self.clicks + 1 } else { 1 };
+            self.last_click = Some((Instant::now(), at));
+        }
+        let (clicks, flags) = (self.clicks, self.flags());
+        post(unsafe { CGEventCreateMouseEvent(null(), kind, at, 0) }, |e| unsafe {
+            if kind != 5 {
+                CGEventSetIntegerValueField(e, CLICK_STATE, clicks);
+            }
+            CGEventSetFlags(e, flags);
+        });
+    }
+
+    fn key(&mut self, vk: u16, down: bool) {
+        self.keys_down.retain(|k| *k != vk);
+        if down {
+            self.keys_down.push(vk);
+        }
+        let flags = self.flags();
+        post(unsafe { CGEventCreateKeyboardEvent(null(), vk, down) }, |e| unsafe {
+            CGEventSetFlags(e, flags);
+        });
+    }
+}
+
+impl InputSink for Injector {
+    fn inject(&mut self, event: &InputEvent) {
+        match *event {
             InputEvent::Pointer { x, y, action, pointer_id } => {
                 let phase = match action {
-                    PointerAction::Down   => TouchPhase::Down,
-                    PointerAction::Move   => TouchPhase::Move,
-                    PointerAction::Up     => TouchPhase::Up,
+                    PointerAction::Down => TouchPhase::Down,
+                    PointerAction::Move => TouchPhase::Move,
+                    PointerAction::Up => TouchPhase::Up,
                     PointerAction::Cancel => TouchPhase::Cancel,
                 };
-                if let Some(a) = self.tracker.handle(*pointer_id, phase, *x, *y) {
-                    self.post_mouse(a);
+                if let Some(a) = self.tracker.handle(pointer_id, phase, x, y) {
+                    self.mouse(a);
                 }
             }
             InputEvent::Scroll { delta_x, delta_y } => {
-                if let Err(e) = platform::scroll(*delta_x, *delta_y) {
-                    warn!(error = %e, "Scroll injection failed — grant Accessibility permission");
+                let px = |d: f32| (d * PIXELS_PER_NOTCH).round() as i32;
+                let (dx, dy) = (px(delta_x), px(delta_y));
+                if (dx, dy) != (0, 0) {
+                    post(unsafe { CGEventCreateScrollWheelEvent2(null(), 0, 2, dy, dx, 0) }, |_| {});
                 }
             }
             InputEvent::Key { key_code, pressed } => {
-                // Unmapped keys are skipped instead of posting a bogus key code.
-                if let Some(vk) = android_to_macos_vk(*key_code) {
-                    if let Err(e) = platform::key(vk, *pressed) {
-                        warn!(error = %e, "Key injection failed — grant Accessibility permission");
-                    }
+                if let Some(vk) = android_to_macos_vk(key_code) {
+                    self.key(vk, pressed);
                 }
             }
         }
     }
+}
 
-    fn post_mouse(&self, a: MouseAction) {
-        if let Err(e) = platform::mouse(self.display_id, a) {
-            warn!(error = %e, "Mouse injection failed — grant Accessibility permission");
+/// Never leave a button or key stuck when the phone disappears.
+impl Drop for Injector {
+    fn drop(&mut self) {
+        if let Some(a) = self.tracker.release() {
+            self.mouse(a);
+        }
+        for vk in std::mem::take(&mut self.keys_down) {
+            self.key(vk, false);
         }
     }
-}
-
-impl Drop for InputInjector {
-    fn drop(&mut self) {
-        if let Some(a) = self.tracker.release() { self.post_mouse(a); }
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod platform {
-    use super::MouseAction;
-    use anyhow::{bail, Result};
-    use std::ffi::c_void;
-
-    #[repr(C)] #[derive(Clone, Copy)] struct CGPoint { x: f64, y: f64 }
-    #[repr(C)] #[derive(Clone, Copy)] struct CGSize  { width: f64, height: f64 }
-    #[repr(C)] #[derive(Clone, Copy)] struct CGRect  { origin: CGPoint, size: CGSize }
-
-    // CGEventType
-    const CG_LEFT_MOUSE_DOWN:    u32 = 1;
-    const CG_LEFT_MOUSE_UP:      u32 = 2;
-    const CG_MOUSE_MOVED:        u32 = 5;
-    const CG_LEFT_MOUSE_DRAGGED: u32 = 6;
-    // CGMouseButton
-    const CG_MOUSE_BUTTON_LEFT: u32 = 0;
-    // CGEventTapLocation: kCGHIDEventTap
-    const CG_HID_EVENT_TAP: u32 = 0;
-    // CGScrollEventUnit: kCGScrollEventUnitPixel
-    const CG_SCROLL_UNIT_PIXEL: u32 = 0;
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGEventCreateMouseEvent(src: *const c_void, ev_type: u32, pos: CGPoint, btn: u32) -> *mut c_void;
-        fn CGEventCreateScrollWheelEvent2(
-            src: *const c_void, unit: u32, wheel_count: u32, wheel1: i32, wheel2: i32, wheel3: i32,
-        ) -> *mut c_void;
-        fn CGEventCreateKeyboardEvent(src: *const c_void, vk: u16, down: bool) -> *mut c_void;
-        fn CGEventPost(tap: u32, event: *mut c_void);
-        fn CGDisplayBounds(display_id: u32) -> CGRect;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" { fn CFRelease(cf: *const c_void); }
-
-    fn post(ev: *mut c_void, what: &str) -> Result<()> {
-        if ev.is_null() { bail!("{what} returned null"); }
-        unsafe { CGEventPost(CG_HID_EVENT_TAP, ev); CFRelease(ev); }
-        Ok(())
-    }
-
-    pub fn mouse(display_id: u32, a: MouseAction) -> Result<()> {
-        let b = unsafe { CGDisplayBounds(display_id) };
-        let (ev_type, x, y) = match a {
-            MouseAction::Move { x, y } => (CG_MOUSE_MOVED, x, y),
-            MouseAction::Down { x, y } => (CG_LEFT_MOUSE_DOWN, x, y),
-            MouseAction::Drag { x, y } => (CG_LEFT_MOUSE_DRAGGED, x, y),
-            MouseAction::Up   { x, y } => (CG_LEFT_MOUSE_UP, x, y),
-        };
-        // Keep the point strictly inside the display so it is never routed
-        // to a neighbouring screen.
-        let pt = CGPoint {
-            x: b.origin.x + f64::from(x) * (b.size.width  - 1.0).max(0.0),
-            y: b.origin.y + f64::from(y) * (b.size.height - 1.0).max(0.0),
-        };
-        let ev = unsafe { CGEventCreateMouseEvent(std::ptr::null(), ev_type, pt, CG_MOUSE_BUTTON_LEFT) };
-        post(ev, "CGEventCreateMouseEvent")
-    }
-
-    /// `delta_*` are in Android scroll-axis units (≈ one notch = 1.0).
-    /// Positive Android VSCROLL = scroll up = positive macOS wheel1.
-    pub fn scroll(delta_x: f32, delta_y: f32) -> Result<()> {
-        const PIXELS_PER_NOTCH: f32 = 40.0;
-        let dy = (delta_y * PIXELS_PER_NOTCH).round() as i32;
-        let dx = (delta_x * PIXELS_PER_NOTCH).round() as i32;
-        if dx == 0 && dy == 0 { return Ok(()); }
-        let ev = unsafe {
-            CGEventCreateScrollWheelEvent2(std::ptr::null(), CG_SCROLL_UNIT_PIXEL, 2, dy, dx, 0)
-        };
-        post(ev, "CGEventCreateScrollWheelEvent2")
-    }
-
-    pub fn key(vk: u16, pressed: bool) -> Result<()> {
-        let ev = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), vk, pressed) };
-        post(ev, "CGEventCreateKeyboardEvent")
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use super::MouseAction;
-    use anyhow::Result;
-    pub fn mouse(_: u32, _: MouseAction) -> Result<()> { Ok(()) }
-    pub fn scroll(_: f32, _: f32) -> Result<()> { Ok(()) }
-    pub fn key(_: u16, _: bool) -> Result<()> { Ok(()) }
 }

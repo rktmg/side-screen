@@ -11,6 +11,11 @@
 
 // ── SHA-256 (FIPS 180-4) ──────────────────────────────────────────────────
 
+mod cpace;
+mod sha512;
+pub use cpace::CPace;
+pub use sha512::sha512;
+
 const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -580,12 +585,8 @@ fn fe_to_bytes(h: &Fe) -> [u8; 32] {
     out
 }
 
-/// z^(p-2) = z^(2^255 - 21), by square-and-multiply over the fixed exponent.
-fn fe_invert(z: &Fe) -> Fe {
-    // p - 2 in little-endian bytes: 0xEB, 0xFF × 30, 0x7F.
-    let mut exp = [0xffu8; 32];
-    exp[0] = 0xeb;
-    exp[31] = 0x7f;
+/// z^exp for a fixed, public little-endian exponent.
+fn fe_pow(z: &Fe, exp: &[u8; 32]) -> Fe {
     let mut result: Fe = [1, 0, 0, 0, 0];
     for byte in exp.iter().rev() {
         for bit in (0..8).rev() {
@@ -596,6 +597,38 @@ fn fe_invert(z: &Fe) -> Fe {
         }
     }
     result
+}
+
+/// z^(p-2) = 1/z. p - 2 in little-endian bytes: 0xEB, 0xFF x 30, 0x7F.
+fn fe_invert(z: &Fe) -> Fe {
+    let mut exp = [0xffu8; 32];
+    exp[0] = 0xeb;
+    exp[31] = 0x7f;
+    fe_pow(z, &exp)
+}
+
+/// Elligator 2 map onto Curve25519 (RFC 9380, Z = 2); returns the
+/// u-coordinate. Runs in constant time because the input depends on a secret.
+pub fn elligator2(r: &[u8; 32]) -> [u8; 32] {
+    const ONE: Fe = [1, 0, 0, 0, 0];
+    const J: Fe = [486_662, 0, 0, 0, 0];
+    let r = fe_from_bytes(r);
+    let t = fe_mul_small(&fe_mul(&r, &r), 2);
+    let minus_j = fe_sub(&[0; 5], &J);
+    let x1 = fe_mul(&minus_j, &fe_invert(&fe_add(&ONE, &t)));
+    // g(x) = x^3 + J x^2 + x = x (x (x + J) + 1)
+    let gx = fe_mul(&x1, &fe_add(&fe_mul(&x1, &fe_add(&x1, &J)), &ONE));
+    // Euler's criterion: g^((p-1)/2) is p - 1 exactly for non-squares.
+    // (p - 1) / 2 = 2^254 - 10, little-endian 0xF6, 0xFF x 30, 0x3F.
+    let mut exp = [0xffu8; 32];
+    exp[0] = 0xf6;
+    exp[31] = 0x3f;
+    let chi = fe_to_bytes(&fe_pow(&gx, &exp));
+    let non_square = u64::from((chi[1] & 1) & (chi[2] & 1)); // p - 1 = EC FF FF ... 7F
+    let mut x = x1;
+    let mut x2 = fe_sub(&minus_j, &x1);
+    fe_cswap(non_square, &mut x, &mut x2);
+    fe_to_bytes(&x)
 }
 
 fn x25519_ladder(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {

@@ -1,6 +1,5 @@
 //! Real-time diagnostics counters. All fields are atomics — no locking needed.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Diagnostics {
@@ -39,9 +38,7 @@ impl Diagnostics {
 
     pub fn snapshot(&self) -> Snapshot {
         let samples = self.latency_samples.load(Ordering::Relaxed);
-        let avg_latency_us = if samples > 0 {
-            self.latency_sum_us.load(Ordering::Relaxed) / samples
-        } else { 0 };
+        let avg_latency_us = self.latency_sum_us.load(Ordering::Relaxed).checked_div(samples).unwrap_or(0);
         Snapshot {
             frames_received:  self.frames_received.load(Ordering::Relaxed),
             frames_encoded:   self.frames_encoded.load(Ordering::Relaxed),

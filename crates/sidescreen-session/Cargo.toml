@@ -1,0 +1,15 @@
+[package]
+name    = "sidescreen-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sidescreen-base = { path = "../sidescreen-base" }
+sidescreen-protocol = { path = "../sidescreen-protocol" }
+sidescreen-security = { path = "../sidescreen-security" }
+sidescreen-video = { path = "../sidescreen-video" }
+sidescreen-diagnostics = { path = "../sidescreen-diagnostics" }
+
+[dev-dependencies]
+sidescreen-input = { path = "../sidescreen-input" }

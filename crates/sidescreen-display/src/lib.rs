@@ -187,7 +187,7 @@ mod macos {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     // ── CoreGraphics public APIs ──────────────────────────────────────
-    #[link(name = "CoreGraphics", kind = "framework")]
+    #[cfg_attr(target_vendor = "apple", link(name = "CoreGraphics", kind = "framework"))]
     unsafe extern "C" {
         fn CGGetActiveDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
         fn CGDisplayPixelsWide(id: u32) -> usize;
@@ -197,6 +197,8 @@ mod macos {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayCopyDisplayMode(id: u32) -> *mut c_void;
         fn CGDisplayModeGetRefreshRate(mode: *mut c_void) -> f64;
+        fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: *mut c_void) -> usize;
         fn CGDisplayModeRelease(mode: *mut c_void);
 
         fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
@@ -206,7 +208,7 @@ mod macos {
         fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
     }
 
-    #[link(name = "System", kind = "dylib")]
+    #[cfg_attr(target_vendor = "apple", link(name = "System", kind = "dylib"))]
     unsafe extern "C" {
         fn dispatch_queue_create(label: *const u8, attr: *mut c_void) -> *mut c_void;
     }
@@ -384,14 +386,17 @@ mod macos {
         };
 
         Ok(ids.iter().map(|&id| {
-            let w  = unsafe { CGDisplayPixelsWide(id) } as u32;
-            let h  = unsafe { CGDisplayPixelsHigh(id) } as u32;
+            // Points; replaced by real pixels below (they differ on Retina).
+            let mut w = unsafe { CGDisplayPixelsWide(id) } as u32;
+            let mut h = unsafe { CGDisplayPixelsHigh(id) } as u32;
             let bi = unsafe { CGDisplayIsBuiltin(id) } != 0;
             let mi = unsafe { CGDisplayIsMain(id) } != 0;
             let hz = unsafe {
                 let m = CGDisplayCopyDisplayMode(id);
                 if m.is_null() { 60u16 } else {
                     let r = CGDisplayModeGetRefreshRate(m).round() as u16;
+                    let (pw, ph) = (CGDisplayModeGetPixelWidth(m), CGDisplayModeGetPixelHeight(m));
+                    if pw > 0 && ph > 0 { (w, h) = (pw as u32, ph as u32); }
                     CGDisplayModeRelease(m);
                     if r == 0 { 60 } else { r }
                 }

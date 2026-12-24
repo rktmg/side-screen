@@ -4,15 +4,24 @@
 //! fit_viewport() computes the letterbox/pillarbox rectangle so touch coordinates
 //! can be mapped correctly to the virtual display coordinate space.
 
-use thiserror::Error;
+use std::fmt;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum InputError {
-    #[error("viewport dimensions must be non-zero")]
     InvalidViewport,
-    #[error("display dimensions must be non-zero")]
     InvalidDisplay,
 }
+
+impl fmt::Display for InputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidViewport => "viewport dimensions must be non-zero",
+            Self::InvalidDisplay => "display dimensions must be non-zero",
+        })
+    }
+}
+
+impl std::error::Error for InputError {}
 
 /// A point in pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,55 +224,6 @@ pub fn android_to_macos_vk(android: u32) -> Option<u16> {
     })
 }
 
-// ── Slint key text → Android KeyEvent code ────────────────────────────────
-
-/// Translate the `text` of a Slint `KeyEvent` into an Android key code plus
-/// whether Shift must be held. Slint encodes special keys as private-use
-/// characters (`Key.UpArrow` = U+F700 …) and control characters.
-pub fn slint_key_to_android(text: &str) -> Option<(u32, bool)> {
-    let mut chars = text.chars();
-    let c = chars.next()?;
-    if chars.next().is_some() { return None; }
-    Some(match c {
-        'a'..='z' => (29 + (c as u32 - 'a' as u32), false),
-        'A'..='Z' => (29 + (c as u32 - 'A' as u32), true),
-        '0'..='9' => (7 + (c as u32 - '0' as u32), false),
-        ' '  => (62, false),
-        '\n' | '\r' => (66, false),
-        '\t' => (61, false),
-        '\u{8}'  => (67, false),  // Backspace
-        '\u{7f}' => (112, false), // Delete (forward)
-        '\u{1b}' => (111, false), // Escape
-        '\u{10}' => (59, false),  // Shift
-        '\u{11}' => (113, false), // Control
-        '\u{12}' => (57, false),  // Alt
-        '\u{17}' => (117, false), // Meta
-        '\u{F700}' => (19, false), // Up
-        '\u{F701}' => (20, false), // Down
-        '\u{F702}' => (21, false), // Left
-        '\u{F703}' => (22, false), // Right
-        '\u{F729}' => (122, false), // Home
-        '\u{F72B}' => (123, false), // End
-        '\u{F72C}' => (92, false),  // PageUp
-        '\u{F72D}' => (93, false),  // PageDown
-        ',' => (55, false), '<' => (55, true),
-        '.' => (56, false), '>' => (56, true),
-        '`' => (68, false), '~' => (68, true),
-        '-' => (69, false), '_' => (69, true),
-        '=' => (70, false), '+' => (70, true),
-        '[' => (71, false), '{' => (71, true),
-        ']' => (72, false), '}' => (72, true),
-        '\\' => (73, false), '|' => (73, true),
-        ';' => (74, false), ':' => (74, true),
-        '\'' => (75, false), '"' => (75, true),
-        '/' => (76, false), '?' => (76, true),
-        '!' => (8, true), '@' => (9, true), '#' => (10, true), '$' => (11, true),
-        '%' => (12, true), '^' => (13, true), '&' => (14, true), '*' => (15, true),
-        '(' => (16, true), ')' => (7, true),
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,22 +303,5 @@ mod tests {
         assert_eq!(android_to_macos_vk(117), Some(0x37));
         assert_eq!(android_to_macos_vk(66), Some(0x24));
         assert_eq!(android_to_macos_vk(9999), None);
-    }
-    #[test]
-    fn slint_keys_map() {
-        assert_eq!(slint_key_to_android("a"), Some((29, false)));
-        assert_eq!(slint_key_to_android("Z"), Some((54, true)));
-        assert_eq!(slint_key_to_android("0"), Some((7, false)));
-        assert_eq!(slint_key_to_android("\n"), Some((66, false)));
-        assert_eq!(slint_key_to_android("\u{F702}"), Some((21, false)));
-        assert_eq!(slint_key_to_android("?"), Some((76, true)));
-        assert_eq!(slint_key_to_android("ab"), None);
-        assert_eq!(slint_key_to_android("é"), None);
-        // Every produced key code must exist in the Mac key map.
-        for c in (32u8..127).map(char::from) {
-            if let Some((k, _)) = slint_key_to_android(&c.to_string()) {
-                assert!(android_to_macos_vk(k).is_some(), "unmapped {c:?} -> {k}");
-            }
-        }
     }
 }

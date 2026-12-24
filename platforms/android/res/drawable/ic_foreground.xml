@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A computer screen with a phone in front of it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:strokeColor="#F1F5F9" android:strokeWidth="4" android:strokeLineJoin="round" android:strokeLineCap="round"
+        android:pathData="M58,66 L32,66 Q29,66 29,63 L29,40 Q29,37 32,37 L71,37 Q74,37 74,40 L74,44 M44,74 L56,74" />
+    <path android:fillColor="#3B82F6"
+        android:pathData="M66,49 L77,49 Q80,49 80,52 L80,73 Q80,76 77,76 L66,76 Q63,76 63,73 L63,52 Q63,49 66,49 Z" />
+</vector>

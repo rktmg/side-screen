@@ -3,26 +3,18 @@ name    = "sidescreen-macos-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-build   = "build.rs"
 
 [[bin]]
 name = "sidescreen-macos-host"
 path = "src/main.rs"
 
 [dependencies]
-anyhow.workspace              = true
-tokio.workspace               = true
-tracing.workspace             = true
-tracing-subscriber.workspace  = true
-rand.workspace                = true
-slint                         = "1"
-sidescreen-protocol           = { path = "../../crates/sidescreen-protocol" }
-sidescreen-usb                = { path = "../../crates/sidescreen-usb" }
-sidescreen-security           = { path = "../../crates/sidescreen-security" }
-sidescreen-display            = { path = "../../crates/sidescreen-display" }
-sidescreen-video              = { path = "../../crates/sidescreen-video" }
-sidescreen-input              = { path = "../../crates/sidescreen-input" }
-sidescreen-diagnostics        = { path = "../../crates/sidescreen-diagnostics" }
-
-[build-dependencies]
-slint-build = "1"
+sidescreen-base        = { path = "../../crates/sidescreen-base" }
+sidescreen-diagnostics = { path = "../../crates/sidescreen-diagnostics" }
+sidescreen-display     = { path = "../../crates/sidescreen-display" }
+sidescreen-input       = { path = "../../crates/sidescreen-input" }
+sidescreen-protocol    = { path = "../../crates/sidescreen-protocol" }
+sidescreen-security    = { path = "../../crates/sidescreen-security" }
+sidescreen-session     = { path = "../../crates/sidescreen-session" }
+sidescreen-usb         = { path = "../../crates/sidescreen-usb" }
+sidescreen-video       = { path = "../../crates/sidescreen-video" }

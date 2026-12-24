@@ -1,162 +1,174 @@
-//! USB transport: ADB device detection, reverse setup, loopback listener.
+//! USB transport: finds `adb`, watches for phones and keeps an
+//! `adb reverse` tunnel open to each authorized one.
 //!
-//! All communication is USB-only via ADB reverse tunnels.
-//! The host binds exclusively to 127.0.0.1 — no Wi-Fi, no LAN.
+//! The host listens on 127.0.0.1 only, so nothing is reachable over Wi-Fi
+//! or the local network.
 
-use anyhow::{bail, Context, Result};
-use std::{collections::HashMap, ffi::OsStr, process::Command, sync::{Arc, Mutex}, time::{Duration, Instant}};
-use tokio::net::{TcpListener, TcpStream};
-use tracing::{info, warn};
+use sidescreen_base::{bail, info, warn, Context, Result};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeviceState { Authorized, Unauthorized, Offline, Other(String) }
-
-impl DeviceState {
-    pub fn is_usable(&self) -> bool { *self == DeviceState::Authorized }
+pub enum DeviceState {
+    Authorized,
+    Unauthorized,
+    Offline,
+    Other(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDevice {
     pub serial: String,
-    pub state:  DeviceState,
-    pub model:  Option<String>,
+    pub state: DeviceState,
+    pub model: Option<String>,
 }
 
-fn adb<I, S>(args: I) -> Result<std::process::Output>
-where I: IntoIterator<Item = S>, S: AsRef<OsStr> {
-    Command::new("adb").args(args).output()
-        .context("ADB not found — install android-platform-tools and ensure 'adb' is in PATH")
+/// What the USB monitor last saw.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UsbStatus {
+    #[default]
+    Starting,
+    AdbMissing,
+    AdbError(String),
+    /// All attached phones, and how many have a working tunnel.
+    Devices { devices: Vec<AdbDevice>, tunnels: usize },
 }
 
-pub fn detect_devices() -> Result<Vec<AdbDevice>> {
-    let o = adb(["devices", "-l"])?;
-    if !o.status.success() { bail!("adb devices failed: {}", String::from_utf8_lossy(&o.stderr)); }
-    let mut out = Vec::new();
-    for line in String::from_utf8_lossy(&o.stdout).lines().skip(1) {
-        let line = line.trim();
-        if line.is_empty() { continue; }
-        let mut parts = line.split_whitespace();
-        let serial = match parts.next() { Some(s) => s, None => continue };
-        let state_str = match parts.next() { Some(s) => s, None => continue };
-        let state = match state_str {
-            "device"       => DeviceState::Authorized,
-            "unauthorized" => DeviceState::Unauthorized,
-            "offline"      => DeviceState::Offline,
-            x              => DeviceState::Other(x.into()),
-        };
-        let model = line.split_whitespace()
-            .find(|s| s.starts_with("model:"))
-            .map(|s| s.trim_start_matches("model:").replace('_', " "));
-        out.push(AdbDevice { serial: serial.into(), state, model });
+/// Locate `adb`. Apps started from Finder get a minimal PATH, so the usual
+/// install locations are checked explicitly.
+pub fn find_adb() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("SIDESCREEN_ADB") {
+        candidates.push(p.into());
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|d| d.join("adb")));
+    }
+    for sdk in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(dir) = std::env::var_os(sdk) {
+            candidates.push(PathBuf::from(dir).join("platform-tools/adb"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join("Library/Android/sdk/platform-tools/adb"));
+        candidates.push(home.join("Android/Sdk/platform-tools/adb"));
+        candidates.push(home.join("platform-tools/adb"));
+        candidates.push(home.join("Downloads/platform-tools/adb"));
+    }
+    candidates.push("/opt/homebrew/bin/adb".into());
+    candidates.push("/usr/local/bin/adb".into());
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn adb(program: &PathBuf, args: &[&str]) -> Result<Output> {
+    let out = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("cannot run adb")?;
+    if !out.status.success() {
+        bail!("adb {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(out)
 }
 
-pub fn configure_reverse(serial: &str, port: u16) -> Result<()> {
+/// Parse the output of `adb devices -l`.
+fn parse_devices(text: &str) -> Vec<AdbDevice> {
+    text.lines()
+        .skip_while(|l| !l.starts_with("List of devices"))
+        .skip(1)
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let serial = parts.next()?.to_string();
+            let state = match parts.next()? {
+                "device" => DeviceState::Authorized,
+                "unauthorized" => DeviceState::Unauthorized,
+                "offline" => DeviceState::Offline,
+                other => DeviceState::Other(other.to_string()),
+            };
+            let model = parts
+                .find_map(|p| p.strip_prefix("model:"))
+                .map(|m| m.replace('_', " "));
+            Some(AdbDevice { serial, state, model })
+        })
+        .collect()
+}
+
+/// Make sure `127.0.0.1:port` on the phone reaches the same port here.
+fn ensure_tunnel(program: &PathBuf, serial: &str, port: u16) -> Result<()> {
     let spec = format!("tcp:{port}");
-    let o = adb(["-s", serial, "reverse", spec.as_str(), spec.as_str()])?;
-    if !o.status.success() {
-        bail!("adb reverse failed for {serial}: {}", String::from_utf8_lossy(&o.stderr));
+    let list = adb(program, &["-s", serial, "reverse", "--list"])?;
+    let wanted = format!("{spec} {spec}");
+    if String::from_utf8_lossy(&list.stdout).contains(&wanted) {
+        return Ok(());
     }
-    info!(serial, port, "ADB reverse configured");
+    adb(program, &["-s", serial, "reverse", &spec, &spec])?;
+    info!("USB tunnel ready for {serial} on port {port}");
     Ok(())
 }
 
-pub fn remove_all_reverse(serial: &str) -> Result<()> {
-    let o = adb(["-s", serial, "reverse", "--remove-all"])?;
-    if !o.status.success() {
-        warn!(serial, "adb reverse --remove-all failed (device may be gone)");
-    }
-    Ok(())
-}
-
-pub async fn bind_loopback(port: u16) -> Result<TcpListener> {
-    TcpListener::bind(format!("127.0.0.1:{port}")).await
-        .with_context(|| format!("Cannot bind USB-only loopback at 127.0.0.1:{port}"))
-}
-
-pub async fn connect_device_loopback(port: u16, wait: Duration) -> Result<TcpStream> {
-    tokio::time::timeout(wait, async {
-        loop {
-            match TcpStream::connect(format!("127.0.0.1:{port}")).await {
-                Ok(s)  => return Ok::<TcpStream, anyhow::Error>(s),
-                Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
-            }
+fn poll(port: u16) -> UsbStatus {
+    let Some(program) = find_adb() else {
+        return UsbStatus::AdbMissing;
+    };
+    let devices = match adb(&program, &["devices", "-l"]) {
+        Ok(out) => parse_devices(&String::from_utf8_lossy(&out.stdout)),
+        Err(e) => return UsbStatus::AdbError(e.to_string()),
+    };
+    let mut tunnels = 0;
+    for d in devices.iter().filter(|d| d.state == DeviceState::Authorized) {
+        match ensure_tunnel(&program, &d.serial, port) {
+            Ok(()) => tunnels += 1,
+            Err(e) => warn!("USB tunnel for {} failed: {e}", d.serial),
         }
-    }).await.context("Timed out waiting for USB ADB reverse bridge")?
+    }
+    UsbStatus::Devices { devices, tunnels }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReverseState { Pending, Active, Lost }
-
-pub struct AdbMonitor {
-    port:          u16,
-    poll_interval: Duration,
-    state:         Arc<Mutex<HashMap<String, ReverseState>>>,
-}
-
-impl AdbMonitor {
-    pub fn new(port: u16, poll_interval: Duration) -> Self {
-        Self { port, poll_interval, state: Arc::new(Mutex::new(HashMap::new())) }
-    }
-
-    pub fn spawn(self) -> Arc<Mutex<HashMap<String, ReverseState>>> {
-        let state_clone = Arc::clone(&self.state);
-        std::thread::Builder::new()
-            .name("sidescreen-adb-monitor".into())
-            .spawn(move || self.run())
-            .expect("spawn ADB monitor");
-        state_clone
-    }
-
-    fn run(self) {
-        let mut last: std::collections::HashSet<String> = Default::default();
-        loop {
-            if let Ok(devices) = detect_devices() {
-                let cur: std::collections::HashSet<String> = devices.iter().map(|d| d.serial.clone()).collect();
-                // Handle lost devices
-                for lost in last.difference(&cur) {
-                    warn!(serial = lost, "USB device disappeared");
-                    let _ = remove_all_reverse(lost);
-                    self.state.lock().unwrap().insert(lost.clone(), ReverseState::Lost);
+/// Start the background monitor. The returned value always holds the most
+/// recent status.
+pub fn spawn_monitor(port: u16, interval: Duration) -> Result<Arc<Mutex<UsbStatus>>> {
+    let status = Arc::new(Mutex::new(UsbStatus::Starting));
+    let shared = Arc::clone(&status);
+    std::thread::Builder::new()
+        .name("sidescreen-usb".into())
+        .spawn(move || loop {
+            let now = poll(port);
+            if let Ok(mut s) = shared.lock() {
+                if *s != now {
+                    info!("USB status: {now:?}");
+                    *s = now;
                 }
-                // Handle present devices
-                for d in &devices {
-                    if d.state == DeviceState::Authorized {
-                        let already = self.state.lock().unwrap().get(&d.serial) == Some(&ReverseState::Active);
-                        if !already {
-                            match configure_reverse(&d.serial, self.port) {
-                                Ok(()) => { self.state.lock().unwrap().insert(d.serial.clone(), ReverseState::Active); }
-                                Err(e) => { warn!(serial = d.serial, error = %e, "reverse setup failed"); }
-                            }
-                        }
-                    } else if d.state == DeviceState::Unauthorized {
-                        warn!(serial = d.serial, "Device unauthorized — approve USB debugging on the Android screen");
-                        self.state.lock().unwrap().entry(d.serial.clone()).or_insert(ReverseState::Pending);
-                    }
-                }
-                last = cur;
             }
-            std::thread::sleep(self.poll_interval);
-        }
-    }
-}
-
-pub fn wait_for_authorized_device(deadline: Duration) -> Option<AdbDevice> {
-    let start = Instant::now();
-    while start.elapsed() < deadline {
-        if let Ok(ds) = detect_devices() {
-            if let Some(d) = ds.into_iter().find(|d| d.state == DeviceState::Authorized) {
-                return Some(d);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    None
+            std::thread::sleep(interval);
+        })?;
+    Ok(status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn device_state_usable() { assert!(DeviceState::Authorized.is_usable()); assert!(!DeviceState::Offline.is_usable()); }
+
+    #[test]
+    fn parses_device_list_with_daemon_noise() {
+        let text = "* daemon not running; starting now at tcp:5037\n\
+                    * daemon started successfully\n\
+                    List of devices attached\n\
+                    R58M123 device usb:1-1 product:x model:SM_G991B device:o1s transport_id:1\n\
+                    emulator-5554 unauthorized transport_id:2\n\
+                    ZY22 offline\n\n";
+        let d = parse_devices(text);
+        assert_eq!(d.len(), 3);
+        assert_eq!(d[0].state, DeviceState::Authorized);
+        assert_eq!(d[0].model.as_deref(), Some("SM G991B"));
+        assert_eq!(d[1].state, DeviceState::Unauthorized);
+        assert_eq!(d[2].state, DeviceState::Offline);
+    }
+
+    #[test]
+    fn empty_list() {
+        assert!(parse_devices("List of devices attached\n\n").is_empty());
+    }
 }

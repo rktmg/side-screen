@@ -10,7 +10,7 @@
 //! payloads; encryption is applied at the session layer above this module.
 //!
 //! # JSON encoding
-//! Byte fields (nonces, SPAKE2 messages) are lowercase hex strings. Enum
+//! Byte fields (nonces, CPace messages) are lowercase hex strings. Enum
 //! values are lowercase snake_case strings. Unknown object keys are ignored.
 
 #![allow(clippy::match_like_matches_macro)]
@@ -19,9 +19,9 @@ use sidescreen_json::Value;
 use std::fmt;
 use std::io::{Read, Write};
 
-/// v3: SPAKE2 pairing (code never on the wire), key confirmation,
-/// dedicated CodecConfig message.
-pub const PROTOCOL_VERSION:  u16   = 3;
+/// v4: CPace pairing (code never on the wire), key confirmation, dedicated
+/// CodecConfig message, hex-encoded byte fields.
+pub const PROTOCOL_VERSION:  u16   = 4;
 pub const DEFAULT_PORT:      u16   = 54321;
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;      // 1 MiB
 pub const MAX_VIDEO_FRAME:   usize = 32 * 1024 * 1024; // 32 MiB
@@ -49,7 +49,7 @@ pub enum MessageKind {
     StreamStopped   = 13,
     PairingRequired = 14,
     StreamReset     = 15,
-    /// Sealed key-confirmation message sent by each side after SPAKE2.
+    /// Sealed key-confirmation message sent by each side after CPace.
     PairingConfirm  = 16,
     /// Codec parameter sets (SPS/PPS, plus VPS for HEVC) in Annex-B form.
     /// Payload: [codec u8 (1=H264, 2=H265)][Annex-B bytes].
@@ -97,7 +97,7 @@ pub struct Hello {
     pub device_name:      String,
     /// 32-byte random client nonce for session key derivation.
     pub client_nonce:     [u8; 32],
-    /// SPAKE2 message derived from the pairing code (the code itself is
+    /// CPace message derived from the pairing code (the code itself is
     /// never transmitted).
     pub pake_message:     Vec<u8>,
 }
@@ -135,7 +135,7 @@ pub struct HelloAck {
     pub message:          String,
     /// 32-byte random host nonce for session key derivation.
     pub host_nonce:       [u8; 32],
-    /// Host's SPAKE2 message. Empty when `accepted` is false.
+    /// Host's CPace message. Empty when `accepted` is false.
     pub pake_message:     Vec<u8>,
 }
 
@@ -740,9 +740,9 @@ mod tests {
         let hdr    = VideoFrameHeader { timestamp_micros:0, sequence:1, keyframe:false, width:1920, height:1080, codec:1 };
         assert!(rx.on_frame(&hdr).is_err());
         rx.on_config(VideoConfig { width:1920, height:1080, fps:60, codec:"h264".into(), bitrate_bps:10_000_000 });
-        assert_eq!(rx.on_frame(&hdr).unwrap(), false);
+        assert!(!rx.on_frame(&hdr).unwrap());
         let kf = VideoFrameHeader { keyframe:true, sequence:2, ..hdr };
-        assert_eq!(rx.on_frame(&kf).unwrap(), true);
+        assert!(rx.on_frame(&kf).unwrap());
         assert_eq!(rx.state, StreamState::Running);
         rx.on_reset();
         assert_eq!(rx.state, StreamState::AwaitingKeyframe);

@@ -1,24 +1,45 @@
 #!/usr/bin/env bash
-# Build the macOS host (Intel, macOS 11+) and package it as a DMG.
+# Build dist/macos/SideScreen-<version>.dmg (Intel + Apple silicon, macOS 11+).
+# Needs only Rust and the Xcode command line tools.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+cd "$(dirname "$0")/.."
 [[ "$(uname -s)" == "Darwin" ]] || { echo "ERROR: must run on macOS" >&2; exit 2; }
 
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
-TARGET="${MAC_RUST_TARGET:-x86_64-apple-darwin}"
-VERSION="${VERSION:-0.4.0}"
+export MACOSX_DEPLOYMENT_TARGET=11.0
+VERSION="$(sed -n '/workspace.package/,/^$/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+APP="dist/macos/SideScreen.app"
+DMG="dist/macos/SideScreen-$VERSION.dmg"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
 
-echo "[1/4] checks"
-bash scripts/check.sh
+BINARIES=()
+for TARGET in x86_64-apple-darwin aarch64-apple-darwin; do
+    rustup target add "$TARGET"
+    cargo build --release --locked --target "$TARGET" -p sidescreen-macos-host
+    BINARIES+=("target/$TARGET/release/sidescreen-macos-host")
+done
 
-echo "[2/4] release build ($TARGET, min macOS $MACOSX_DEPLOYMENT_TARGET)"
-rustup target add "$TARGET" >/dev/null
-cargo build --release --target "$TARGET" -p sidescreen-macos-host
+rm -rf "$APP" "$DMG"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+lipo -create "${BINARIES[@]}" -output "$APP/Contents/MacOS/SideScreen"
+sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist.in > "$APP/Contents/Info.plist"
 
-echo "[3/4] binary"
-BIN="target/$TARGET/release/sidescreen-macos-host"
-file "$BIN"
+mkdir "$WORK/icon.iconset"
+for size in 16 32 128 256 512; do
+    sips -z $size $size packaging/macos/icon.png --out "$WORK/icon.iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z $double $double packaging/macos/icon.png --out "$WORK/icon.iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$WORK/icon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 
-echo "[4/4] DMG"
-bash scripts/package-dmg.sh "$BIN" "$VERSION"
+# "-" is an ad-hoc signature. Set CODESIGN_IDENTITY to a Developer ID to sign
+# for distribution.
+codesign --force --options runtime --sign "${CODESIGN_IDENTITY:--}" "$APP"
+codesign --verify --strict --verbose=2 "$APP"
+
+mkdir "$WORK/dmg"
+cp -R "$APP" "$WORK/dmg/"
+ln -s /Applications "$WORK/dmg/Applications"
+hdiutil create -quiet -volname "SideScreen" -srcfolder "$WORK/dmg" -ov -format UDZO "$DMG"
+lipo -info "$APP/Contents/MacOS/SideScreen"
+ls -l "$DMG"

@@ -1,16 +1,16 @@
-//! Session security for SideScreen (protocol v3).
+//! Session security for SideScreen (protocol v4).
 //!
-//! # Pairing: SPAKE2 (password-authenticated key exchange)
+//! # Pairing: CPace (password-authenticated key exchange)
 //! The six-digit code shown on the Mac is **never sent over the wire**.
-//! Both sides run symmetric SPAKE2 over Ed25519 with the code as password:
+//! Both sides run CPace over X25519 with the code as password:
 //!
 //! ```text
-//! client → host : Hello    { client_nonce, pake_message }
-//! host   → client: HelloAck { host_nonce,   pake_message }
-//! both          : k = SPAKE2.finish(peer_message)              (32 bytes)
-//!                 (h2c, c2h) = HKDF-SHA256(ikm = k, salt = cn || hn)
-//! client → host : sealed(PairingConfirm)    — proves client knows the code
-//! host   → client: sealed(PairingConfirm)    — proves host knows the code
+//! client -> host : Hello    { client_nonce, pake_message }
+//! host   -> client: HelloAck { host_nonce,   pake_message }
+//! both           : k = CPace(code, peer_message)               (64 bytes)
+//!                  (h2c, c2h) = HKDF-SHA256(ikm = k, salt = cn || hn)
+//! client -> host : sealed(PairingConfirm)    proves the client knows the code
+//! host   -> client: sealed(PairingConfirm)   proves the host knows the code
 //! ```
 //!
 //! A passive observer cannot test code guesses offline. An active attacker
@@ -23,35 +23,21 @@
 //! `[u32 BE length][u64 BE sequence][ciphertext + tag]`; the sequence is the
 //! AEAD nonce and AAD, and strictly increasing sequences are enforced
 //! (replay protection).
-//!
-//! ```ignore
-//! let (state, my_msg) = pake_start(code);
-//! // … exchange messages …
-//! let shared = state.finish(&peer_msg)?;
-//! let mut keys = SessionKeys::for_client(&shared, &client_nonce, &host_nonce);
-//! ```
 
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Nonce,
-};
-use hmac::{Hmac, Mac};
-use rand::{rngs::OsRng, RngCore};
-use serde::{Deserialize, Serialize};
-use sha2::Sha256;
-use spake2::{Ed25519Group, Identity, Password, Spake2};
+#![forbid(unsafe_code)]
+
+use sidescreen_base::random_bytes;
+use sidescreen_crypto::{hkdf_expand, hkdf_extract, CPace};
+use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use thiserror::Error;
 
-type HmacSha256 = Hmac<Sha256>;
-
-/// SPAKE2 identity string; both sides must use the same value.
-const PAKE_IDENTITY: &[u8] = b"SideScreen-v3-usb-pairing";
+/// CPace channel identifier; both sides must use the same value.
+const PAKE_CHANNEL: &[u8] = b"SideScreen-v4-usb-pairing";
 /// Payloads of the key-confirmation messages.
-pub const CLIENT_CONFIRM: &[u8] = b"SideScreen-v3 client confirm";
-pub const HOST_CONFIRM:   &[u8] = b"SideScreen-v3 host confirm";
+pub const CLIENT_CONFIRM: &[u8] = b"SideScreen-v4 client confirm";
+pub const HOST_CONFIRM:   &[u8] = b"SideScreen-v4 host confirm";
 
 /// Failed attempts allowed before back-off starts.
 const FREE_ATTEMPTS: u32 = 3;
@@ -60,17 +46,24 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 // ── Pairing code + rate limiter ───────────────────────────────────────────
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum PairingError {
-    #[error("pairing code must be exactly six decimal digits")]
-    InvalidFormat,
-    #[error("pairing code did not match")]
-    Mismatch,
-    #[error("too many failed attempts — try again in {retry_after_secs} s")]
     RateLimited { retry_after_secs: u64 },
-    #[error("malformed key-exchange message")]
     BadPakeMessage,
 }
+
+impl fmt::Display for PairingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RateLimited { retry_after_secs } => {
+                write!(f, "Too many wrong codes. Try again in {retry_after_secs} s.")
+            }
+            Self::BadPakeMessage => f.write_str("malformed key-exchange message"),
+        }
+    }
+}
+
+impl std::error::Error for PairingError {}
 
 pub fn is_valid_code_format(code: &str) -> bool {
     code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
@@ -118,7 +111,7 @@ impl PairingCode {
     pub fn generate() -> Self {
         const LIMIT: u32 = u32::MAX - (u32::MAX % 1_000_000);
         let n = loop {
-            let v = OsRng.next_u32();
+            let v = u32::from_le_bytes(random_bytes());
             if v < LIMIT { break v % 1_000_000; }
         };
         Self::from_code(format!("{n:06}"))
@@ -158,42 +151,39 @@ impl PairingCode {
         if let Ok(mut l) = self.limiter.lock() { l.fail(now); }
     }
 
-    /// Start the host side of SPAKE2 with this code.
+    /// Start the host side of the key exchange with this code.
     pub fn pake_start(&self) -> (PakeState, Vec<u8>) { pake_start(&self.code) }
 }
 
-// ── SPAKE2 ────────────────────────────────────────────────────────────────
+// ── Key exchange ──────────────────────────────────────────────────────────
 
-/// In-progress SPAKE2 exchange (one per connection attempt).
-pub struct PakeState(Spake2<Ed25519Group>);
+/// In-progress key exchange (one per connection attempt).
+pub struct PakeState(CPace);
 
-/// Begin SPAKE2. Returns the state and the message to send to the peer.
+/// Begin the exchange. Returns the state and the message for the peer.
 pub fn pake_start(code: &str) -> (PakeState, Vec<u8>) {
-    let (s, msg) = Spake2::<Ed25519Group>::start_symmetric(
-        &Password::new(code.as_bytes()),
-        &Identity::new(PAKE_IDENTITY),
-    );
-    (PakeState(s), msg)
+    let state = CPace::new(code.as_bytes(), PAKE_CHANNEL, b"", b"", random_bytes());
+    let message = state.message().to_vec();
+    (PakeState(state), message)
 }
 
 impl PakeState {
-    /// Complete SPAKE2. A wrong code does NOT fail here — it produces a
+    /// Complete the exchange. A wrong code does NOT fail here: it produces a
     /// different key, which the key-confirmation step then detects.
-    pub fn finish(self, peer_message: &[u8]) -> Result<[u8; 32], PairingError> {
-        let key = self.0.finish(peer_message).map_err(|_| PairingError::BadPakeMessage)?;
-        let mut out = [0u8; 32];
-        if key.len() < 32 { return Err(PairingError::BadPakeMessage); }
-        out.copy_from_slice(&key[..32]);
-        Ok(out)
+    pub fn finish(self, peer_message: &[u8]) -> Result<[u8; 64], PairingError> {
+        let peer: &[u8; 32] = peer_message.try_into().map_err(|_| PairingError::BadPakeMessage)?;
+        // Our own message coming back is a reflection, never a real peer.
+        if *peer == self.0.message() {
+            return Err(PairingError::BadPakeMessage);
+        }
+        self.0.finish(peer, b"").ok_or(PairingError::BadPakeMessage)
     }
 }
 
 // ── Nonces ────────────────────────────────────────────────────────────────
 
 pub fn generate_nonce() -> [u8; 32] {
-    let mut b = [0u8; 32];
-    OsRng.fill_bytes(&mut b);
-    b
+    random_bytes()
 }
 
 /// Reject trivially weak nonces: all-zero or all-same byte.
@@ -203,29 +193,21 @@ pub fn validate_nonce(nonce: &[u8; 32]) -> bool {
 
 // ── HKDF-SHA256 ───────────────────────────────────────────────────────────
 
-fn hkdf_expand(prk: &[u8; 32], info: &[u8]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(prk).expect("HMAC accepts any key length");
-    mac.update(info);
-    mac.update(&[0x01u8]);
-    mac.finalize().into_bytes().into()
-}
-
-/// Derive `(host_to_client, client_to_host)` keys from the SPAKE2 secret.
+/// Derive `(host_to_client, client_to_host)` keys from the shared secret.
 pub fn derive_session_keys(
-    shared_secret: &[u8; 32],
-    client_nonce:  &[u8; 32],
-    host_nonce:    &[u8; 32],
+    shared_secret: &[u8; 64],
+    client_nonce: &[u8; 32],
+    host_nonce: &[u8; 32],
 ) -> ([u8; 32], [u8; 32]) {
     let mut salt = [0u8; 64];
     salt[..32].copy_from_slice(client_nonce);
     salt[32..].copy_from_slice(host_nonce);
+    let prk = hkdf_extract(&salt, shared_secret);
 
-    let mut mac = HmacSha256::new_from_slice(&salt).expect("HMAC accepts any key length");
-    mac.update(shared_secret);
-    let prk: [u8; 32] = mac.finalize().into_bytes().into();
-
-    (hkdf_expand(&prk, b"SideScreen-v3-host-to-client"),
-     hkdf_expand(&prk, b"SideScreen-v3-client-to-host"))
+    let (mut h2c, mut c2h) = ([0u8; 32], [0u8; 32]);
+    hkdf_expand(&prk, b"SideScreen-v4-host-to-client", &mut h2c);
+    hkdf_expand(&prk, b"SideScreen-v4-client-to-host", &mut c2h);
+    (h2c, c2h)
 }
 
 // ── ChaCha20-Poly1305 ─────────────────────────────────────────────────────
@@ -233,32 +215,43 @@ pub fn derive_session_keys(
 pub const MAX_PLAINTEXT: usize = 33 * 1024 * 1024;
 
 pub struct SessionCipher {
-    cipher:   ChaCha20Poly1305,
+    key:      [u8; 32],
     send_seq: u64,
     recv_seq: u64,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum CipherError {
-    #[error("decryption failed (authentication tag mismatch or corruption)")]
     AuthFailed,
-    #[error("replay detected: seq {received} < expected {expected}")]
     Replay { received: u64, expected: u64 },
-    #[error("message too large")]
     TooLarge,
-    #[error("send sequence exhausted")]
     SequenceExhausted,
 }
 
+impl fmt::Display for CipherError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AuthFailed => f.write_str("decryption failed (tag mismatch or corruption)"),
+            Self::Replay { received, expected } => {
+                write!(f, "replay detected: sequence {received} < expected {expected}")
+            }
+            Self::TooLarge => f.write_str("message too large"),
+            Self::SequenceExhausted => f.write_str("send sequence exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for CipherError {}
+
 impl SessionCipher {
     pub fn new(key: &[u8; 32]) -> Self {
-        Self { cipher: ChaCha20Poly1305::new(key.into()), send_seq: 0, recv_seq: 0 }
+        Self { key: *key, send_seq: 0, recv_seq: 0 }
     }
 
-    fn make_nonce(seq: u64) -> Nonce {
+    fn make_nonce(seq: u64) -> [u8; 12] {
         let mut n = [0u8; 12];
         n[4..].copy_from_slice(&seq.to_be_bytes());
-        Nonce::from(n)
+        n
     }
 
     /// Output: `[8-byte seq BE][ciphertext + 16-byte tag]`.
@@ -267,9 +260,7 @@ impl SessionCipher {
         if self.send_seq == u64::MAX { return Err(CipherError::SequenceExhausted); }
         let seq = self.send_seq;
         let aad = seq.to_be_bytes();
-        let ct  = self.cipher
-            .encrypt(&Self::make_nonce(seq), Payload { msg: plaintext, aad: &aad })
-            .map_err(|_| CipherError::AuthFailed)?;
+        let ct  = sidescreen_crypto::seal(&self.key, &Self::make_nonce(seq), &aad, plaintext);
         self.send_seq += 1;
         let mut out = Vec::with_capacity(8 + ct.len());
         out.extend_from_slice(&aad);
@@ -283,8 +274,7 @@ impl SessionCipher {
         if seq < self.recv_seq {
             return Err(CipherError::Replay { received: seq, expected: self.recv_seq });
         }
-        let pt = self.cipher
-            .decrypt(&Self::make_nonce(seq), Payload { msg: &frame[8..], aad: &frame[..8] })
+        let pt = sidescreen_crypto::open(&self.key, &Self::make_nonce(seq), &frame[..8], &frame[8..])
             .map_err(|_| CipherError::AuthFailed)?;
         self.recv_seq = seq.saturating_add(1);
         Ok(pt)
@@ -299,12 +289,12 @@ pub struct SessionKeys {
 
 impl SessionKeys {
     /// Host sends on host→client and receives on client→host.
-    pub fn for_host(secret: &[u8; 32], client_nonce: &[u8; 32], host_nonce: &[u8; 32]) -> Self {
+    pub fn for_host(secret: &[u8; 64], client_nonce: &[u8; 32], host_nonce: &[u8; 32]) -> Self {
         let (h2c, c2h) = derive_session_keys(secret, client_nonce, host_nonce);
         Self { send: SessionCipher::new(&h2c), recv: SessionCipher::new(&c2h) }
     }
     /// Client sends on client→host and receives on host→client.
-    pub fn for_client(secret: &[u8; 32], client_nonce: &[u8; 32], host_nonce: &[u8; 32]) -> Self {
+    pub fn for_client(secret: &[u8; 64], client_nonce: &[u8; 32], host_nonce: &[u8; 32]) -> Self {
         let (h2c, c2h) = derive_session_keys(secret, client_nonce, host_nonce);
         Self { send: SessionCipher::new(&c2h), recv: SessionCipher::new(&h2c) }
     }
@@ -327,18 +317,39 @@ pub fn seal(cipher: &mut SessionCipher, plaintext: &[u8]) -> Result<Vec<u8>, Cip
     Ok(out)
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ChannelError {
-    #[error("I/O: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("peer closed the connection")]
+    Io(std::io::Error),
     Closed,
-    #[error("peer rejected pairing (wrong code)")]
     Rejected,
-    #[error("invalid sealed frame length {0}")]
     BadLength(usize),
-    #[error("{0}")]
-    Cipher(#[from] CipherError),
+    Cipher(CipherError),
+}
+
+impl fmt::Display for ChannelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O: {e}"),
+            Self::Closed => f.write_str("the other side closed the connection"),
+            Self::Rejected => f.write_str("pairing rejected (wrong code)"),
+            Self::BadLength(n) => write!(f, "invalid sealed frame length {n}"),
+            Self::Cipher(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ChannelError {}
+
+impl From<std::io::Error> for ChannelError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<CipherError> for ChannelError {
+    fn from(e: CipherError) -> Self {
+        Self::Cipher(e)
+    }
 }
 
 /// Incremental reader of sealed frames. Keeps partial data across read
@@ -389,17 +400,6 @@ impl SealedReader {
     }
 }
 
-// ── Serialisable nonce ────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SessionNonce {
-    pub nonce: [u8; 32],
-}
-
-impl SessionNonce {
-    pub fn generate() -> Self { Self { nonce: generate_nonce() } }
-}
-
 // ── Tests ─────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -418,7 +418,7 @@ mod tests {
         }
     }
 
-    fn shared(code_a: &str, code_b: &str) -> ([u8; 32], [u8; 32]) {
+    fn shared(code_a: &str, code_b: &str) -> ([u8; 64], [u8; 64]) {
         let (a, ma) = pake_start(code_a);
         let (b, mb) = pake_start(code_b);
         (a.finish(&mb).unwrap(), b.finish(&ma).unwrap())
@@ -452,6 +452,8 @@ mod tests {
     fn pake_rejects_garbage() {
         let (a, _) = pake_start("123456");
         assert_eq!(a.finish(&[1, 2, 3]), Err(PairingError::BadPakeMessage));
+        let (a, own) = pake_start("123456");
+        assert_eq!(a.finish(&own), Err(PairingError::BadPakeMessage));
     }
     #[test]
     fn limiter_allows_free_attempts_then_backs_off() {
@@ -492,11 +494,11 @@ mod tests {
     #[test]
     fn keys_directional_and_secret_sensitive() {
         let (cn, hn) = ([1u8; 32], [2u8; 32]);
-        let (h2c, c2h) = derive_session_keys(&[7u8; 32], &cn, &hn);
+        let (h2c, c2h) = derive_session_keys(&[7u8; 64], &cn, &hn);
         assert_ne!(h2c, c2h);
-        let (h2c_b, _) = derive_session_keys(&[8u8; 32], &cn, &hn);
+        let (h2c_b, _) = derive_session_keys(&[8u8; 64], &cn, &hn);
         assert_ne!(h2c, h2c_b);
-        assert_eq!(derive_session_keys(&[7u8; 32], &cn, &hn), (h2c, c2h));
+        assert_eq!(derive_session_keys(&[7u8; 64], &cn, &hn), (h2c, c2h));
     }
     #[test]
     fn cipher_roundtrip_replay_tamper() {

@@ -1,356 +1,295 @@
-//! CGDisplayStream-based screen capture — macOS 10.8+.
+//! Screen capture (CGDisplayStream) feeding the encoder without copying.
 //!
-//! # API
-//! Uses `CGDisplayStreamCreateWithDispatchQueue`, which takes an Objective-C
-//! block that CoreGraphics calls on a GCD serial queue.
+//! CoreGraphics calls a block on a serial dispatch queue for every change on
+//! screen. A pacer thread repeats the last picture when the screen is still:
+//! encoders and decoders hold back the newest frame until more arrive, and a
+//! phone that asks for a keyframe must get one even if nothing moves.
 //!
-//! # Block ABI — global block, lifetime owned by Rust
-//! We build the block literal by hand and mark it `BLOCK_IS_GLOBAL`, with
-//! `isa = &_NSConcreteGlobalBlock`. For a global block, `_Block_copy` returns
-//! the same pointer and `_Block_release` is a no-op, so CoreGraphics never
-//! copies or frees our memory: the Rust side owns it completely.
-//!
-//! # Shutdown (fixes a use-after-free in the previous revision)
-//! `CGDisplayStreamStop()` is **asynchronous**. CoreGraphics delivers one final
-//! callback with `kCGDisplayStreamFrameStatusStopped` afterwards. Shutdown is:
-//! 1. set `stopped` so frame callbacks become no-ops;
-//! 2. call `CGDisplayStreamStop()`;
-//! 3. wait (bounded) for the `Stopped` callback to signal a condvar;
-//! 4. `dispatch_sync_f` an empty function on the serial capture queue, so the
-//!    callback that signalled has fully returned;
-//! 5. only then free the block and the context.
-//!
-//! If the Stopped callback never arrives within the timeout, the block and
-//! context are deliberately leaked (a few hundred bytes) instead of freed —
-//! leaking is memory-safe, freeing would not be.
+//! # Shutdown
+//! `CGDisplayStreamStop` is asynchronous: CoreGraphics delivers a final
+//! callback with status "stopped". Only after that callback has returned are
+//! the block and its context freed. If it never comes they are leaked, which
+//! is safe; freeing them would not be.
 
-use anyhow::{bail, Result};
+use crate::cf::{self, optional_symbol, CFTypeRef, Cf};
+use crate::encoder::Encoder;
+use crate::surface::Surface;
+use sidescreen_base::{bail, info, warn, Context as _, Result};
 use sidescreen_display::CaptureConfig;
-use std::ffi::c_void;
+use sidescreen_diagnostics::Diagnostics;
+use sidescreen_session::host::{VideoOutput, VideoStream};
+use sidescreen_video::{Codec, VideoFormat};
+use std::ffi::{c_char, c_void};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
-use std::sync::mpsc;
-use tracing::{info, warn};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-// ── Public frame type ─────────────────────────────────────────────────────
+type Queue = *mut c_void;
+type Stop = unsafe extern "C" fn(CFTypeRef) -> i32;
 
-#[derive(Debug)]
-pub struct RawFrame {
-    pub bytes:            Vec<u8>,
-    pub width:            u32,
-    pub height:           u32,
-    pub timestamp_micros: u64,
-    pub display_id:       u32,
-}
+const FRAME_COMPLETE: i32 = 0;
+const STREAM_STOPPED: i32 = 3;
+const PIXEL_FORMAT_420V: i32 = 0x3432_3076; // '420v', the encoder's native format
 
-// ── CoreGraphics / IOSurface / GCD types ─────────────────────────────────
+/// While the screen is still: this many quick repeats, then a slow heartbeat.
+const QUICK_REPEATS: u32 = 4;
+const QUICK_INTERVAL: Duration = Duration::from_millis(60);
+const SLOW_INTERVAL: Duration = Duration::from_secs(1);
 
-#[allow(non_camel_case_types)] type CGDirectDisplayID          = u32;
-#[allow(non_camel_case_types)] type IOSurfaceRef               = *mut c_void;
-#[allow(non_camel_case_types)] type CGDisplayStreamRef         = *mut c_void;
-#[allow(non_camel_case_types)] type CGDisplayStreamUpdateRef   = *mut c_void;
-#[allow(non_camel_case_types)] type dispatch_queue_t           = *mut c_void;
-#[allow(non_camel_case_types)] type CGDisplayStreamFrameStatus = i32;
-#[allow(non_camel_case_types)] type CFTypeRef                  = *const c_void;
+#[cfg_attr(target_vendor = "apple", link(name = "CoreGraphics", kind = "framework"))]
+extern "C" {}
 
-// CGDisplayStreamFrameStatus
-const K_FRAME_COMPLETE: CGDisplayStreamFrameStatus = 0;
-const K_FRAME_STOPPED:  CGDisplayStreamFrameStatus = 3;
-
-const K_PIXEL_FORMAT_BGRA: i32 = 0x4247_5241_u32 as i32; // 'BGRA'
-const IOSURFACE_LOCK_RO:   u32 = 1;
-const K_CF_NUMBER_FLOAT64: i32 = 6;
-
-#[repr(C)]
-struct CFDictCallbacks([u8; 0]);
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGDisplayStreamCreateWithDispatchQueue(
-        display: CGDirectDisplayID,
-        output_width: usize, output_height: usize,
-        pixel_format: i32,
-        properties: CFTypeRef,
-        queue: dispatch_queue_t,
-        handler: *const c_void,
-    ) -> CGDisplayStreamRef;
-    fn CGDisplayStreamStart(stream: CGDisplayStreamRef) -> i32;
-    fn CGDisplayStreamStop(stream: CGDisplayStreamRef) -> i32;
-    static kCGDisplayStreamMinimumFrameTime: CFTypeRef;
-    static kCGDisplayStreamShowCursor: CFTypeRef;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(cf: CFTypeRef);
-    fn CFDictionaryCreateMutable(
-        alloc: *const c_void, capacity: isize,
-        key_cb: *const CFDictCallbacks, val_cb: *const CFDictCallbacks,
-    ) -> *mut c_void;
-    fn CFDictionarySetValue(dict: *mut c_void, key: CFTypeRef, value: CFTypeRef);
-    fn CFNumberCreate(alloc: *const c_void, the_type: i32, value_ptr: *const c_void) -> CFTypeRef;
-    static kCFTypeDictionaryKeyCallBacks: CFDictCallbacks;
-    static kCFTypeDictionaryValueCallBacks: CFDictCallbacks;
-    static kCFBooleanTrue: CFTypeRef;
-}
-
-#[link(name = "IOSurface", kind = "framework")]
-unsafe extern "C" {
-    fn IOSurfaceLock(s: IOSurfaceRef, opts: u32, seed: *mut u32) -> i32;
-    fn IOSurfaceUnlock(s: IOSurfaceRef, opts: u32, seed: *mut u32) -> i32;
-    fn IOSurfaceGetBaseAddress(s: IOSurfaceRef) -> *mut u8;
-    fn IOSurfaceGetBytesPerRow(s: IOSurfaceRef) -> usize;
-    fn IOSurfaceGetWidth(s: IOSurfaceRef) -> usize;
-    fn IOSurfaceGetHeight(s: IOSurfaceRef) -> usize;
-}
-
-#[link(name = "System", kind = "dylib")]
-unsafe extern "C" {
-    fn dispatch_queue_create(label: *const u8, attr: *mut c_void) -> dispatch_queue_t;
+extern "C" {
+    fn dispatch_queue_create(label: *const c_char, attr: *mut c_void) -> Queue;
     fn dispatch_release(obj: *mut c_void);
-    fn dispatch_sync_f(queue: dispatch_queue_t, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_sync_f(q: Queue, context: *mut c_void, work: extern "C" fn(*mut c_void));
     static _NSConcreteGlobalBlock: c_void;
 }
+extern "C" fn nothing(_: *mut c_void) {}
 
-extern "C" fn noop(_: *mut c_void) {}
-
-// ── ObjC block layout ─────────────────────────────────────────────────────
+// ── Objective-C block ─────────────────────────────────────────────────────
 
 #[repr(C)]
-struct BlockDescriptor1 {
+struct BlockDescriptor {
     reserved: usize,
-    size:     usize,
+    size: usize,
 }
+static DESCRIPTOR: BlockDescriptor = BlockDescriptor { reserved: 0, size: size_of::<Block>() };
 
-static BLOCK_DESC: BlockDescriptor1 = BlockDescriptor1 {
-    reserved: 0,
-    size:     std::mem::size_of::<CaptureBlock>(),
-};
-
-// Block_private.h
-const BLOCK_IS_GLOBAL:      i32 = 1 << 28;
-const BLOCK_HAS_DESCRIPTOR: i32 = 1 << 29;
-
+/// A global block: the runtime never copies or frees it, so Rust owns it.
 #[repr(C)]
-struct CaptureBlock {
-    isa:        *const c_void,
-    flags:      i32,
-    reserved:   i32,
-    invoke:     unsafe extern "C" fn(
-        *mut CaptureBlock,
-        CGDisplayStreamFrameStatus,
-        u64,
-        IOSurfaceRef,
-        CGDisplayStreamUpdateRef,
-    ),
-    descriptor: *const BlockDescriptor1,
-    // Captured variable: pointer obtained from Arc::into_raw.
-    ctx:        *const CaptureContext,
+struct Block {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*mut Block, i32, u64, CFTypeRef, CFTypeRef),
+    descriptor: *const BlockDescriptor,
+    context: Arc<Inner>,
 }
 
-// ── Capture context ───────────────────────────────────────────────────────
-
-struct CaptureContext {
-    tx:           mpsc::SyncSender<RawFrame>,
-    display_id:   u32,
-    stopped:      AtomicBool,
-    stream_ended: (Mutex<bool>, Condvar),
-}
-
-/// Called by CoreGraphics on the serial capture queue.
-unsafe extern "C" fn block_invoke(
-    blk:     *mut CaptureBlock,
-    status:  CGDisplayStreamFrameStatus,
-    _time:   u64,
-    surface: IOSurfaceRef,
-    _update: CGDisplayStreamUpdateRef,
-) {
-    // Safety: the context outlives every callback (see module docs).
-    let ctx = unsafe { &*(*blk).ctx };
-
-    if status == K_FRAME_STOPPED {
-        let (lock, cv) = &ctx.stream_ended;
-        if let Ok(mut ended) = lock.lock() {
-            *ended = true;
-            cv.notify_all();
+unsafe extern "C" fn on_frame(block: *mut Block, status: i32, _time: u64, surface: CFTypeRef, _update: CFTypeRef) {
+    // Safety: the block outlives every callback, see the module docs.
+    let inner = unsafe { &(*block).context };
+    match status {
+        STREAM_STOPPED => {
+            *lock(&inner.stopped) = true;
+            inner.stopped_signal.notify_all();
         }
-        return;
-    }
-    if status != K_FRAME_COMPLETE || surface.is_null() { return; }
-    if ctx.stopped.load(Ordering::Acquire) { return; }
-
-    let mut seed = 0u32;
-    if unsafe { IOSurfaceLock(surface, IOSURFACE_LOCK_RO, &mut seed) } != 0 {
-        warn!("IOSurface lock failed");
-        return;
-    }
-
-    let frame = unsafe {
-        let base       = IOSurfaceGetBaseAddress(surface);
-        let bpr        = IOSurfaceGetBytesPerRow(surface);
-        let w          = IOSurfaceGetWidth(surface) as u32;
-        let h          = IOSurfaceGetHeight(surface) as u32;
-        let row_bytes  = (w as usize) * 4;
-        let ts         = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
-            .unwrap_or(0);
-
-        // Copy row by row to strip IOSurface stride padding.
-        let mut bytes = Vec::with_capacity(row_bytes * h as usize);
-        if bpr >= row_bytes && !base.is_null() {
-            for row in 0..h as usize {
-                bytes.extend_from_slice(std::slice::from_raw_parts(base.add(row * bpr), row_bytes));
+        FRAME_COMPLETE if !surface.is_null() && !inner.quit.load(Ordering::Acquire) => {
+            if let Some(s) = unsafe { Surface::new(surface, inner.now()) } {
+                inner.diagnostics.frame_received();
+                inner.new_picture(Arc::new(s));
             }
         }
-        RawFrame { bytes, width: w, height: h, timestamp_micros: ts, display_id: ctx.display_id }
-    };
-
-    unsafe { IOSurfaceUnlock(surface, IOSURFACE_LOCK_RO, &mut seed) };
-
-    if frame.bytes.is_empty() { return; }
-    // Bounded channel: if the encoder is behind, drop this frame (latest wins
-    // on the next screen update anyway).
-    let _ = ctx.tx.try_send(frame);
+        _ => {}
+    }
 }
 
-// ── CaptureSession ────────────────────────────────────────────────────────
-
-pub struct CaptureSession {
-    stream: CGDisplayStreamRef,
-    queue:  dispatch_queue_t,
-    block:  *mut CaptureBlock,
-    ctx:    *const CaptureContext,
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-unsafe impl Send for CaptureSession {}
+// ── Pipeline ──────────────────────────────────────────────────────────────
 
-impl Drop for CaptureSession {
-    fn drop(&mut self) {
-        // Safety: ctx is valid until we decide to free it below.
-        let ctx = unsafe { &*self.ctx };
-        ctx.stopped.store(true, Ordering::Release);
+struct Pacing {
+    last: Option<Arc<Surface>>,
+    /// `last` has not been encoded yet because the cable was busy.
+    pending: bool,
+    encoded_at: Instant,
+    repeats: u32,
+    last_pts: u64,
+}
 
-        unsafe { CGDisplayStreamStop(self.stream); }
+struct Inner {
+    encoder: Encoder,
+    out: VideoOutput,
+    diagnostics: Arc<Diagnostics>,
+    start: Instant,
+    pacing: Mutex<Pacing>,
+    keyframe: AtomicBool,
+    quit: AtomicBool,
+    stopped: Mutex<bool>,
+    stopped_signal: Condvar,
+}
 
-        // Wait for the final Stopped callback.
-        let ended = {
-            let (lock, cv) = &ctx.stream_ended;
-            match lock.lock() {
-                Ok(guard) => cv
-                    .wait_timeout_while(guard, Duration::from_secs(2), |e| !*e)
-                    .map(|(g, _)| *g)
-                    .unwrap_or(false),
-                Err(_) => false,
-            }
+impl Inner {
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    fn new_picture(&self, s: Arc<Surface>) {
+        let mut p = lock(&self.pacing);
+        p.last = Some(s);
+        p.repeats = 0;
+        p.pending = true;
+        if !self.out.congested() {
+            self.encode(&mut p);
+        }
+    }
+
+    fn encode(&self, p: &mut Pacing) {
+        let Some(s) = p.last.clone() else { return };
+        let keyframe = self.keyframe.swap(false, Ordering::AcqRel);
+        p.last_pts = self.now().max(p.last_pts + 1);
+        p.pending = false;
+        p.encoded_at = Instant::now();
+        if let Err(e) = self.encoder.encode(&s, p.last_pts, keyframe) {
+            self.out.failed(e.to_string());
+        }
+    }
+
+    /// Called every few milliseconds by the pacer thread.
+    fn tick(&self) {
+        if self.out.congested() {
+            return;
+        }
+        let mut p = lock(&self.pacing);
+        let still = p.encoded_at.elapsed();
+        let due = p.pending
+            || self.keyframe.load(Ordering::Acquire)
+            || still >= SLOW_INTERVAL
+            || (p.repeats < QUICK_REPEATS && still >= QUICK_INTERVAL);
+        if due {
+            p.repeats = p.repeats.saturating_add(1);
+            self.encode(&mut p);
+        }
+    }
+}
+
+pub struct Capture {
+    inner: Arc<Inner>,
+    stream: Option<Cf>,
+    stop: Stop,
+    queue: Queue,
+    block: *mut Block,
+    pacer: Option<JoinHandle<()>>,
+}
+
+impl VideoStream for Capture {
+    fn format(&self) -> VideoFormat {
+        self.inner.encoder.format()
+    }
+    fn request_keyframe(&self) {
+        self.inner.keyframe.store(true, Ordering::Release);
+    }
+}
+
+impl Capture {
+    pub fn start(config: &CaptureConfig, bitrate_bps: u32, out: VideoOutput, diagnostics: Arc<Diagnostics>) -> Result<Self> {
+        type Create = unsafe extern "C" fn(u32, usize, usize, i32, CFTypeRef, Queue, *const Block) -> CFTypeRef;
+        // Looked up at run time: Apple has announced the removal of this API,
+        // and the app should then explain that instead of failing to launch.
+        const GONE: &str = "This macOS version no longer supports the screen capture method SideScreen uses";
+        let (create, start, stop, frame_time_key, cursor_key, matrix_key) = unsafe {
+            (
+                optional_symbol::<Create>(c"CGDisplayStreamCreateWithDispatchQueue").context(GONE)?,
+                optional_symbol::<Stop>(c"CGDisplayStreamStart").context(GONE)?,
+                optional_symbol::<Stop>(c"CGDisplayStreamStop").context(GONE)?,
+                *optional_symbol::<*const CFTypeRef>(c"kCGDisplayStreamMinimumFrameTime").context(GONE)?,
+                *optional_symbol::<*const CFTypeRef>(c"kCGDisplayStreamShowCursor").context(GONE)?,
+                *optional_symbol::<*const CFTypeRef>(c"kCGDisplayStreamYCbCrMatrix").context(GONE)?,
+            )
         };
+        let matrix_709 = unsafe { *optional_symbol::<*const CFTypeRef>(c"kCGDisplayStreamYCbCrMatrix_ITU_R_709_2").context(GONE)? };
 
-        unsafe {
-            if ended {
-                // Make sure the callback that signalled has returned.
-                dispatch_sync_f(self.queue, std::ptr::null_mut(), noop);
-                CFRelease(self.stream as CFTypeRef);
-                dispatch_release(self.queue);
-                drop(Box::from_raw(self.block));
-                drop(Arc::from_raw(self.ctx));
-            } else {
-                // Leak instead of risking a use-after-free.
-                warn!("CGDisplayStream did not confirm stop within 2 s — leaking capture context");
+        let format = VideoFormat {
+            width: config.width,
+            height: config.height,
+            fps: config.fps,
+            bitrate_bps,
+            codec: Codec::H265,
+        };
+        let inner = Arc::new(Inner {
+            encoder: Encoder::new(format, &out)?,
+            out,
+            diagnostics,
+            start: Instant::now(),
+            pacing: Mutex::new(Pacing {
+                last: None,
+                pending: false,
+                encoded_at: Instant::now(),
+                repeats: 0,
+                last_pts: 0,
+            }),
+            keyframe: AtomicBool::new(true),
+            quit: AtomicBool::new(false),
+            stopped: Mutex::new(false),
+            stopped_signal: Condvar::new(),
+        });
+
+        let queue = unsafe { dispatch_queue_create(c"com.sidescreen.capture".as_ptr(), null_mut()) };
+        let block = Box::into_raw(Box::new(Block {
+            isa: &raw const _NSConcreteGlobalBlock,
+            flags: 1 << 28, // BLOCK_IS_GLOBAL
+            reserved: 0,
+            invoke: on_frame,
+            descriptor: &DESCRIPTOR,
+            context: Arc::clone(&inner),
+        }));
+        let mut capture = Self { inner, stream: None, stop, queue, block, pacer: None };
+
+        let frame_time = cf::double(1.0 / f64::from(config.fps.max(1)));
+        let properties = cf::dictionary(&[
+            (frame_time_key, frame_time.get()),
+            (cursor_key, cf::boolean(true)),
+            (matrix_key, matrix_709),
+        ]);
+        let stream = unsafe {
+            Cf::own(create(
+                config.display_id, config.width as usize, config.height as usize,
+                PIXEL_FORMAT_420V, properties.get(), queue, block,
+            ))
+        };
+        let Some(stream) = stream else {
+            bail!("The Mac's screen could not be captured. Allow Screen Recording for SideScreen in System Preferences, then reopen it.");
+        };
+        let st = unsafe { start(stream.get()) };
+        if st != 0 {
+            // Never started, so no callback can be pending.
+            bail!("Screen capture could not start (error {st}). Check the Screen Recording permission.");
+        }
+        capture.stream = Some(stream);
+
+        let inner = Arc::clone(&capture.inner);
+        capture.pacer = Some(std::thread::Builder::new().name("sidescreen-pacer".into()).spawn(move || {
+            while !inner.quit.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(8));
+                inner.tick();
+            }
+        })?);
+        info!("Capturing display {} at {}x{}", config.display_id, config.width, config.height);
+        Ok(capture)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.inner.quit.store(true, Ordering::Release);
+        if let Some(t) = self.pacer.take() {
+            let _ = t.join();
+        }
+        if let Some(stream) = &self.stream {
+            unsafe { (self.stop)(stream.get()) };
+            let guard = lock(&self.inner.stopped);
+            let (guard, _) = self
+                .inner
+                .stopped_signal
+                .wait_timeout_while(guard, Duration::from_secs(2), |stopped| !*stopped)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*guard {
+                warn!("screen capture did not confirm that it stopped");
+                std::mem::forget(self.stream.take());
+                return;
             }
         }
-    }
-}
-
-// ── Public API ────────────────────────────────────────────────────────────
-
-unsafe fn make_properties(fps: u16) -> *mut c_void {
-    unsafe {
-        let dict = CFDictionaryCreateMutable(
-            std::ptr::null(), 0,
-            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks,
-        );
-        if dict.is_null() { return dict; }
-        let min_frame_time: f64 = 1.0 / f64::from(fps.max(1));
-        let num = CFNumberCreate(std::ptr::null(), K_CF_NUMBER_FLOAT64,
-            &min_frame_time as *const f64 as *const c_void);
-        if !num.is_null() {
-            CFDictionarySetValue(dict, kCGDisplayStreamMinimumFrameTime, num);
-            CFRelease(num);
+        unsafe {
+            // Wait until the callback that signalled has returned.
+            dispatch_sync_f(self.queue, null_mut(), nothing);
+            self.stream = None;
+            dispatch_release(self.queue);
+            drop(Box::from_raw(self.block));
         }
-        CFDictionarySetValue(dict, kCGDisplayStreamShowCursor, kCFBooleanTrue);
-        dict
     }
-}
-
-pub fn start_capture(config: &CaptureConfig, tx: mpsc::SyncSender<RawFrame>) -> Result<CaptureSession> {
-    info!(
-        display_id = config.display_id,
-        w = config.width, h = config.height, fps = config.fps,
-        "Starting CGDisplayStream"
-    );
-
-    let ctx = Arc::into_raw(Arc::new(CaptureContext {
-        tx,
-        display_id:   config.display_id,
-        stopped:      AtomicBool::new(false),
-        stream_ended: (Mutex::new(false), Condvar::new()),
-    }));
-
-    let blk = Box::into_raw(Box::new(CaptureBlock {
-        isa:        unsafe { &raw const _NSConcreteGlobalBlock },
-        flags:      BLOCK_IS_GLOBAL | BLOCK_HAS_DESCRIPTOR,
-        reserved:   0,
-        invoke:     block_invoke,
-        descriptor: &BLOCK_DESC,
-        ctx,
-    }));
-
-    let free_all = |q: dispatch_queue_t| unsafe {
-        if !q.is_null() { dispatch_release(q); }
-        drop(Box::from_raw(blk));
-        drop(Arc::from_raw(ctx));
-    };
-
-    let queue = unsafe {
-        dispatch_queue_create(b"com.sidescreen.capture\0".as_ptr(), std::ptr::null_mut())
-    };
-    if queue.is_null() {
-        free_all(queue);
-        bail!("dispatch_queue_create failed");
-    }
-
-    let props = unsafe { make_properties(config.fps) };
-    let stream = unsafe {
-        CGDisplayStreamCreateWithDispatchQueue(
-            config.display_id,
-            config.width as usize, config.height as usize,
-            K_PIXEL_FORMAT_BGRA,
-            props as CFTypeRef,
-            queue,
-            blk as *const c_void,
-        )
-    };
-    if !props.is_null() { unsafe { CFRelease(props as CFTypeRef); } }
-
-    if stream.is_null() {
-        free_all(queue);
-        bail!(
-            "CGDisplayStreamCreateWithDispatchQueue returned NULL for display {}.\n\
-             Grant Screen Recording permission:\n\
-             System Settings → Privacy & Security → Screen Recording → SideScreen",
-            config.display_id
-        );
-    }
-
-    let status = unsafe { CGDisplayStreamStart(stream) };
-    if status != 0 {
-        // The stream never started, so no callbacks can be queued.
-        unsafe { CFRelease(stream as CFTypeRef); }
-        free_all(queue);
-        bail!("CGDisplayStreamStart failed: {status}");
-    }
-
-    info!("Capture started for display {}", config.display_id);
-    Ok(CaptureSession { stream, queue, block: blk, ctx })
 }

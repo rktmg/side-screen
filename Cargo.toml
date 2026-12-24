@@ -1,38 +1,32 @@
 [workspace]
 resolver = "2"
 members = [
+    "apps/android-client",
+    "apps/macos-host",
+    "crates/sidescreen-base",
+    "crates/sidescreen-core",
     "crates/sidescreen-crypto",
+    "crates/sidescreen-diagnostics",
+    "crates/sidescreen-display",
+    "crates/sidescreen-input",
+    "crates/sidescreen-integration-tests",
     "crates/sidescreen-json",
     "crates/sidescreen-protocol",
-    "crates/sidescreen-usb",
-    "crates/sidescreen-core",
     "crates/sidescreen-security",
-    "crates/sidescreen-video",
-    "crates/sidescreen-input",
-    "crates/sidescreen-display",
+    "crates/sidescreen-session",
     "crates/sidescreen-storage",
-    "crates/sidescreen-diagnostics",
-    "crates/sidescreen-integration-tests",
-    "apps/macos-host",
-    "apps/android-client",
+    "crates/sidescreen-ui",
+    "crates/sidescreen-usb",
+    "crates/sidescreen-video",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 
-[workspace.dependencies]
-anyhow             = "1"
-serde              = { version = "1", features = ["derive"] }
-serde_json         = "1"
-tokio              = { version = "1", features = ["full"] }
-thiserror          = "2"
-tracing            = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rand               = "0.8"
-chacha20poly1305   = "0.10"
-sha2               = "0.10"
-hmac               = { version = "0.12", features = ["std"] }
-spake2             = "0.4"
-log                = "0.4"
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"

@@ -179,52 +179,6 @@ pub fn mediacodec_csd(codec: Codec, annexb: &[u8]) -> (Vec<u8>, Option<Vec<u8>>)
     }
 }
 
-// ── YUV → RGBA ────────────────────────────────────────────────────────────
-
-/// One plane of a YUV 4:2:0 image (layout as reported by Android AImage).
-#[derive(Debug, Clone, Copy)]
-pub struct Plane<'a> {
-    pub data:         &'a [u8],
-    pub row_stride:   usize,
-    pub pixel_stride: usize,
-}
-
-/// Convert YUV 4:2:0 (planar or semi-planar, any strides) to packed RGBA8.
-/// Uses BT.709 limited-range coefficients, which VideoToolbox uses for HD
-/// content. `out` must hold `width * height * 4` bytes.
-pub fn yuv420_to_rgba(y: Plane, u: Plane, v: Plane, width: usize, height: usize, out: &mut [u8]) -> bool {
-    if out.len() < width * height * 4 || width == 0 || height == 0 { return false; }
-    let last_y = (height - 1) * y.row_stride + (width - 1) * y.pixel_stride;
-    let cw = width.div_ceil(2) - 1;
-    let ch = height.div_ceil(2) - 1;
-    let last_u = ch * u.row_stride + cw * u.pixel_stride;
-    let last_v = ch * v.row_stride + cw * v.pixel_stride;
-    if last_y >= y.data.len() || last_u >= u.data.len() || last_v >= v.data.len() { return false; }
-
-    // Fixed-point (×1024) BT.709 limited range.
-    for row in 0..height {
-        let yr = row * y.row_stride;
-        let ur = (row / 2) * u.row_stride;
-        let vr = (row / 2) * v.row_stride;
-        let o  = row * width * 4;
-        for col in 0..width {
-            let yy = i32::from(y.data[yr + col * y.pixel_stride]) - 16;
-            let uu = i32::from(u.data[ur + (col / 2) * u.pixel_stride]) - 128;
-            let vv = i32::from(v.data[vr + (col / 2) * v.pixel_stride]) - 128;
-            let c = 1192 * yy.max(0);
-            let r = (c + 1836 * vv) >> 10;
-            let g = (c - 218 * uu - 546 * vv) >> 10;
-            let b = (c + 2163 * uu) >> 10;
-            let px = o + col * 4;
-            out[px]     = r.clamp(0, 255) as u8;
-            out[px + 1] = g.clamp(0, 255) as u8;
-            out[px + 2] = b.clamp(0, 255) as u8;
-            out[px + 3] = 255;
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,21 +205,5 @@ mod tests {
         let (c0, c1) = mediacodec_csd(Codec::H265, &d);
         assert_eq!(c0, d.to_vec());
         assert_eq!(c1, None);
-    }
-    #[test]
-    fn yuv_white_black_and_bounds() {
-        // 2x2 image, semi-planar (NV12-like): U and V interleaved.
-        let y = [235u8, 235, 16, 16];
-        let uv = [128u8, 128];
-        let up = Plane { data: &uv[..], row_stride: 2, pixel_stride: 2 };
-        let vp = Plane { data: &uv[1..], row_stride: 2, pixel_stride: 2 };
-        let yp = Plane { data: &y, row_stride: 2, pixel_stride: 1 };
-        let mut out = [0u8; 16];
-        assert!(yuv420_to_rgba(yp, up, vp, 2, 2, &mut out));
-        assert!(out[0] >= 254 && out[1] >= 254 && out[2] >= 254);
-        assert_eq!(&out[8..11], &[0, 0, 0]);
-        assert_eq!(out[3], 255);
-        let mut small = [0u8; 4];
-        assert!(!yuv420_to_rgba(yp, up, vp, 2, 2, &mut small));
     }
 }

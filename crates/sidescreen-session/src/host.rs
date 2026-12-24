@@ -1,0 +1,500 @@
+//! Mac side: accept a phone, pair, stream video and receive input.
+
+use crate::{split, Receiver, Sender, HANDSHAKE_TIMEOUT, PEER_SILENCE_LIMIT, PING_INTERVAL};
+use sidescreen_base::{bail, info, warn, Context, Error, Result};
+use sidescreen_diagnostics::Diagnostics;
+use sidescreen_protocol::{
+    codec_config_payload, json_payload, parse_json, read_frame, split_video_payload, write_frame,
+    Hello, HelloAck, InputEvent, MessageKind, ProtocolErrorMessage, VideoConfig, VideoFrameHeader,
+    PROTOCOL_VERSION,
+};
+use sidescreen_security::{
+    generate_nonce, validate_nonce, ChannelError, PairingCode, SessionKeys, CLIENT_CONFIRM,
+    HOST_CONFIRM, REJECT_SENTINEL,
+};
+use sidescreen_video::{CodecConfig, EncodedFrame, VideoFormat};
+use std::io::Write;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+/// Encoded frames allowed to wait for the cable before capture skips frames.
+const MAX_QUEUED_FRAMES: usize = 3;
+
+// ── What the platform provides ────────────────────────────────────────────
+
+/// Injects input events into the operating system. Dropping it must release
+/// any button that is still held.
+pub trait InputSink: Send {
+    fn inject(&mut self, event: &InputEvent);
+}
+
+/// A running capture + encode pipeline. Dropping it stops the pipeline.
+pub trait VideoStream {
+    fn format(&self) -> VideoFormat;
+    /// Produce a keyframe soon, even if the screen is not changing.
+    fn request_keyframe(&self);
+}
+
+pub trait Platform: Send + Sync + 'static {
+    fn host_name(&self) -> String;
+    /// Start streaming. Encoded output goes to `out`. Called again after
+    /// [`Restart::request`], e.g. to switch to another display.
+    fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>>;
+    /// Input for one session. It must follow display changes by itself.
+    fn input(&self) -> Box<dyn InputSink>;
+}
+
+/// Where the platform's encoder delivers its output. Cheap to clone.
+#[derive(Clone)]
+pub struct VideoOutput {
+    tx: mpsc::Sender<Event>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl VideoOutput {
+    /// True while the cable cannot keep up. Skip capturing (not encoding!)
+    /// while this holds: dropping an encoded frame would corrupt later ones.
+    pub fn congested(&self) -> bool {
+        self.queued.load(Ordering::Acquire) >= MAX_QUEUED_FRAMES
+    }
+
+    /// Parameter sets; must precede the first keyframe that uses them.
+    pub fn codec_config(&self, config: CodecConfig) {
+        let _ = self.tx.send(Event::CodecConfig(config));
+    }
+
+    pub fn frame(&self, frame: EncodedFrame) {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(Event::Frame(frame)).is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The pipeline stopped working; ends the session.
+    pub fn failed(&self, reason: String) {
+        let _ = self.tx.send(Event::VideoFailed(reason));
+    }
+}
+
+/// Restarts the video of the running session, if there is one.
+#[derive(Clone, Default)]
+pub struct Restart(Arc<std::sync::Mutex<Option<mpsc::Sender<Event>>>>);
+
+impl Restart {
+    pub fn request(&self) {
+        if let Ok(slot) = self.0.lock() {
+            if let Some(tx) = slot.as_ref() {
+                let _ = tx.send(Event::Restart);
+            }
+        }
+    }
+
+    fn set(&self, tx: Option<mpsc::Sender<Event>>) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = tx;
+        }
+    }
+}
+
+enum Event {
+    Restart,
+    CodecConfig(CodecConfig),
+    Frame(EncodedFrame),
+    VideoFailed(String),
+    Pong(Vec<u8>),
+    ResetRequested,
+    /// The reading side ended: `Ok` after a Goodbye.
+    PeerGone(Result<()>),
+}
+
+// ── Server ────────────────────────────────────────────────────────────────
+
+struct Shared<P> {
+    platform: P,
+    pairing: PairingCode,
+    diagnostics: Arc<Diagnostics>,
+    /// Name of the phone currently streaming, for the window.
+    active: Arc<ActiveDevice>,
+    restart: Restart,
+}
+
+/// Which phone is streaming right now, if any.
+#[derive(Default)]
+pub struct ActiveDevice {
+    busy: AtomicBool,
+    name: std::sync::Mutex<Option<String>>,
+}
+
+impl ActiveDevice {
+    pub fn name(&self) -> Option<String> {
+        self.name.lock().ok()?.clone()
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<Slot> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Slot(Arc::clone(self)))
+    }
+}
+
+/// Held for the lifetime of a session: only one phone streams at a time.
+struct Slot(Arc<ActiveDevice>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Ok(mut n) = self.0.name.lock() {
+            *n = None;
+        }
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
+/// Listen on the loopback interface only.
+pub fn bind(port: u16) -> Result<TcpListener> {
+    TcpListener::bind(("127.0.0.1", port))
+        .context(&format!("Port {port} is in use. Is SideScreen already running?"))
+}
+
+/// Accept phones forever.
+pub fn serve<P: Platform>(
+    listener: TcpListener,
+    platform: P,
+    pairing: PairingCode,
+    diagnostics: Arc<Diagnostics>,
+    active: Arc<ActiveDevice>,
+    restart: Restart,
+) -> Result<()> {
+    let shared = Arc::new(Shared { platform, pairing, diagnostics, active, restart });
+    loop {
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) => {
+                warn!("accept: {e}");
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+        let shared = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("sidescreen-session".into())
+            .spawn(move || match session(stream, &shared) {
+                Ok(()) => info!("Session ended"),
+                Err(e) => warn!("Session ended: {e}"),
+            });
+        if let Err(e) = spawned {
+            warn!("cannot start session thread: {e}");
+        }
+    }
+}
+
+// ── Handshake ─────────────────────────────────────────────────────────────
+
+fn reject(stream: &mut TcpStream, host_name: String, message: &str) -> Result<()> {
+    let ack = HelloAck {
+        protocol_version: PROTOCOL_VERSION,
+        host_name,
+        accepted: false,
+        message: message.into(),
+        host_nonce: [0; 32],
+        pake_message: Vec::new(),
+    };
+    write_frame(stream, MessageKind::HelloAck, &json_payload(&ack)?)?;
+    Ok(())
+}
+
+struct Paired {
+    sender: Sender,
+    receiver: Receiver,
+    slot: Slot,
+    device: String,
+}
+
+fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<Paired> {
+    let pairing = &shared.pairing;
+    let name = || shared.platform.host_name();
+
+    let (kind, payload) = read_frame(&mut stream).context("handshake")?;
+    if kind != MessageKind::Hello {
+        bail!("expected Hello, got {kind:?}");
+    }
+    let hello: Hello = parse_json(&payload)?;
+
+    if hello.protocol_version != PROTOCOL_VERSION {
+        reject(&mut stream, name(), "The Mac and phone apps have different versions. Update both.")?;
+        bail!("protocol version mismatch");
+    }
+    if !validate_nonce(&hello.client_nonce) {
+        reject(&mut stream, name(), "Malformed handshake")?;
+        bail!("malformed Hello");
+    }
+    if let Err(e) = pairing.check_allowed() {
+        reject(&mut stream, name(), &e.to_string())?;
+        bail!("{e}");
+    }
+    let Some(slot) = shared.active.try_acquire() else {
+        reject(&mut stream, name(), "Another device is already connected to this Mac.")?;
+        bail!("busy");
+    };
+
+    let (pake, pake_message) = pairing.pake_start();
+    let host_nonce = generate_nonce();
+    let ack = HelloAck {
+        protocol_version: PROTOCOL_VERSION,
+        host_name: name(),
+        accepted: true,
+        message: String::new(),
+        host_nonce,
+        pake_message,
+    };
+    write_frame(&mut stream, MessageKind::HelloAck, &json_payload(&ack)?)?;
+
+    let secret = match pake.finish(&hello.pake_message) {
+        Ok(s) => s,
+        Err(e) => {
+            pairing.record_failure();
+            bail!("{e}");
+        }
+    };
+    let keys = SessionKeys::for_host(&secret, &hello.client_nonce, &host_nonce);
+    let (mut sender, mut receiver) = split(stream, keys)?;
+
+    // Key confirmation: proves the phone used the same code.
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let confirmed = loop {
+        match receiver.recv() {
+            Ok(Some((kind, payload))) => {
+                break kind == MessageKind::PairingConfirm && payload == CLIENT_CONFIRM
+            }
+            Ok(None) if Instant::now() < deadline => {}
+            Ok(None) => bail!("pairing timed out"),
+            Err(ChannelError::Cipher(_)) => break false,
+            Err(e) => bail!("pairing: {e}"),
+        }
+    };
+    if !confirmed {
+        pairing.record_failure();
+        let _ = sender.stream.write_all(&REJECT_SENTINEL);
+        bail!("wrong pairing code from '{}'", hello.device_name);
+    }
+    pairing.record_success();
+    sender.send(MessageKind::PairingConfirm, HOST_CONFIRM)?;
+    info!("Paired with {}", hello.device_name);
+    Ok(Paired { sender, receiver, slot, device: hello.device_name })
+}
+
+// ── Session ───────────────────────────────────────────────────────────────
+
+fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>) -> Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let Paired { mut sender, receiver, slot, device } = handshake(stream, shared)?;
+    if let Ok(mut n) = slot.0.name.lock() {
+        *n = Some(device);
+    }
+    shared.diagnostics.reconnected();
+
+    let (tx, rx) = mpsc::channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let input = shared.platform.input();
+    let reader = {
+        let tx = tx.clone();
+        std::thread::Builder::new().name("sidescreen-input".into()).spawn(move || {
+            let end = read_loop(receiver, input, &tx);
+            let _ = tx.send(Event::PeerGone(end));
+        })?
+    };
+    shared.restart.set(Some(tx.clone()));
+
+    let result = loop {
+        let output = VideoOutput { tx: tx.clone(), queued: Arc::clone(&queued) };
+        let video = match shared.platform.start(output) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = send_error(&mut sender, "VIDEO_FAILED", &e.to_string());
+                break Err(e);
+            }
+        };
+        let outcome = stream_loop(&mut sender, video.as_ref(), &rx, &queued, &shared.diagnostics);
+        drop(video);
+        match outcome {
+            Ok(Outcome::Ended) => break Ok(()),
+            Ok(Outcome::Restart) => {
+                if let Some(end) = discard_old_video(&rx, &queued) {
+                    break end;
+                }
+            }
+            Err(e) => {
+                let _ = send_error(&mut sender, "SESSION_FAILED", &e.to_string());
+                break Err(e);
+            }
+        }
+    };
+
+    shared.restart.set(None);
+    let _ = sender.send(MessageKind::Goodbye, &[]);
+    // Unblocks the reading thread, which then drops the input sink.
+    let _ = sender.stream.shutdown(Shutdown::Both);
+    let _ = reader.join();
+    drop(slot);
+    result
+}
+
+fn send_error(sender: &mut Sender, code: &str, message: &str) -> Result<()> {
+    let error = ProtocolErrorMessage { code: code.into(), message: message.into(), recoverable: false };
+    sender.send(MessageKind::Error, &json_payload(&error)?)?;
+    Ok(())
+}
+
+/// Forget frames of a pipeline that has been stopped. Returns the ending if
+/// the phone left meanwhile.
+fn discard_old_video(rx: &mpsc::Receiver<Event>, queued: &AtomicUsize) -> Option<Result<()>> {
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            Event::Frame(_) => {
+                queued.fetch_sub(1, Ordering::AcqRel);
+            }
+            Event::PeerGone(end) => return Some(end),
+            _ => {}
+        }
+    }
+    None
+}
+
+enum Outcome {
+    Ended,
+    Restart,
+}
+
+fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &mpsc::Sender<Event>) -> Result<()> {
+    let mut last = Instant::now();
+    loop {
+        let Some((kind, payload)) = receiver.recv()? else {
+            if last.elapsed() > PEER_SILENCE_LIMIT {
+                bail!("the phone stopped responding");
+            }
+            continue;
+        };
+        last = Instant::now();
+        let event = match kind {
+            MessageKind::InputEvent => {
+                match parse_json::<InputEvent>(&payload) {
+                    Ok(ev) => input.inject(&ev),
+                    Err(e) => warn!("bad input event: {e}"),
+                }
+                continue;
+            }
+            MessageKind::Ping => Event::Pong(payload),
+            MessageKind::StreamReset => Event::ResetRequested,
+            MessageKind::Goodbye => return Ok(()),
+            MessageKind::Pong => continue,
+            other => {
+                warn!("unexpected {other:?} from the phone");
+                continue;
+            }
+        };
+        if tx.send(event).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+fn stream_loop(
+    sender: &mut Sender,
+    video: &dyn VideoStream,
+    rx: &mpsc::Receiver<Event>,
+    queued: &AtomicUsize,
+    diagnostics: &Diagnostics,
+) -> Result<Outcome> {
+    let format = video.format();
+    let config = VideoConfig {
+        width: format.width,
+        height: format.height,
+        fps: format.fps,
+        codec: format.codec.as_str().into(),
+        bitrate_bps: format.bitrate_bps,
+    };
+    sender.send(MessageKind::VideoConfig, &json_payload(&config)?)?;
+    sender.send(MessageKind::StreamStarted, &[])?;
+    video.request_keyframe();
+    info!("Streaming {}x{} {}", format.width, format.height, format.codec.as_str());
+
+    let mut codec_config: Option<CodecConfig> = None;
+    let mut config_sent = false;
+    let mut sequence = 0u64;
+    let mut next_ping = Instant::now() + PING_INTERVAL;
+
+    loop {
+        let wait = next_ping.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                sender.send(MessageKind::Ping, &[])?;
+                next_ping = Instant::now() + PING_INTERVAL;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("internal channel closed"),
+            Ok(Event::PeerGone(end)) => return end.map(|()| Outcome::Ended),
+            Ok(Event::Restart) => return Ok(Outcome::Restart),
+            Ok(Event::VideoFailed(reason)) => return Err(Error::new(reason)),
+            Ok(Event::Pong(payload)) => {
+                sender.send(MessageKind::Pong, &payload)?;
+            }
+            Ok(Event::ResetRequested) => {
+                info!("Phone asked for a fresh stream");
+                config_sent = false;
+                video.request_keyframe();
+            }
+            Ok(Event::CodecConfig(c)) => {
+                codec_config = Some(c);
+                config_sent = false;
+            }
+            Ok(Event::Frame(frame)) => {
+                // Counted as queued until it has really been written.
+                let sent = send_frame(sender, &frame, codec_config.as_ref(), &mut config_sent, &mut sequence);
+                queued.fetch_sub(1, Ordering::AcqRel);
+                match sent? {
+                    Some(bytes) => {
+                        diagnostics.bytes_sent(bytes as u64);
+                        diagnostics.frame_encoded();
+                    }
+                    None => diagnostics.frame_dropped(),
+                }
+            }
+        }
+    }
+}
+
+/// `Ok(None)`: the decoder cannot use this frame yet, so it was not sent.
+fn send_frame(
+    sender: &mut Sender,
+    frame: &EncodedFrame,
+    codec_config: Option<&CodecConfig>,
+    config_sent: &mut bool,
+    sequence: &mut u64,
+) -> Result<Option<usize>> {
+    let mut bytes = 0;
+    if !*config_sent {
+        // Parameter sets go first, and a keyframe must follow them.
+        let Some(c) = codec_config.filter(|_| frame.keyframe) else {
+            return Ok(None);
+        };
+        bytes += sender.send(MessageKind::CodecConfig, &codec_config_payload(c.codec.wire_id(), &c.data)?)?;
+        *config_sent = true;
+    }
+    *sequence += 1;
+    let header = VideoFrameHeader {
+        timestamp_micros: frame.timestamp_micros,
+        sequence: *sequence,
+        keyframe: frame.keyframe,
+        width: frame.format.width,
+        height: frame.format.height,
+        codec: frame.format.codec.wire_id(),
+    };
+    for chunk in split_video_payload(&header, &frame.bytes)? {
+        bytes += sender.send(MessageKind::VideoFrame, &chunk)?;
+    }
+    Ok(Some(bytes))
+}

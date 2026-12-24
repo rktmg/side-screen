@@ -27,7 +27,7 @@ fn fit_viewport_landscape_into_square() {
     assert_eq!(rw, 1000);
     assert_eq!(rh, 563);
     assert_eq!(ox, 0);
-    assert_eq!(oy, 219);
+    assert_eq!(oy, 218); // (1000 - 563) / 2, rounded down
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn touch_center_of_video_area() {
 #[test]
 fn touch_outside_clamped_to_border() {
     let (_, my) = touch_to_mac_normalized(0.5, 0.0, 1920, 1080, 1000, 1000).unwrap();
-    assert!(my >= 0.0 && my <= 1.0, "y should be clamped, got {my}");
+    assert!((0.0..=1.0).contains(&my), "y should be clamped, got {my}");
 }
 
 #[test]

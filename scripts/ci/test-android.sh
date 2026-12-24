@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Run the APK in an emulator against a test host that streams a video file.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+APK="$1"; API="$2"
+OUT="$PWD/test-output"; mkdir -p "$OUT"
+SDK="$ANDROID_HOME"
+IMAGE="system-images;android-$API;google_apis;x86_64"
+export PATH="$SDK/platform-tools:$SDK/emulator:$(ls -d "$SDK"/cmdline-tools/*/bin | tail -1):$PATH"
+
+echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
+sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
+(yes || true) | sdkmanager --install "$IMAGE" emulator platform-tools >/dev/null
+echo no | avdmanager create avd -n test -k "$IMAGE" -d pixel_6 --force >/dev/null
+sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
+ffmpeg -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 4 -pix_fmt yuv420p -c:v libx264 \
+    -profile:v main -bf 0 -g 60 -bsf:v h264_mp4toannexb "$OUT/video.h264"
+cargo build -q --release --locked --example replay -p sidescreen-session
+
+emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 >"$OUT/emulator.log" 2>&1 &
+adb wait-for-device
+timeout 400 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done'
+adb shell settings put global window_animation_scale 0
+adb shell input keyevent 82 || true
+sleep 8
+
+FAILED=0
+fail() { echo "FAIL: $*"; FAILED=1; }
+shot() { adb exec-out screencap -p >"$OUT/$1.png"; }
+adb install -r "$APK"
+adb logcat -c
+stdbuf -oL target/release/examples/replay 482915 "$OUT/video.h264" 1920 1080 30 >"$OUT/host.txt" 2>"$OUT/host.log" &
+adb reverse tcp:54321 tcp:54321
+
+adb shell am start -W -n com.sidescreen.client/android.app.NativeActivity
+sleep 5; shot 1-start
+# Dismiss the system's one-time "viewing full screen" hint if present.
+adb shell input keyevent 66 || true
+
+type_code() { for d in $(sed 's/./& /g' <<<"$1"); do adb shell input keyevent $((7 + d)); done; }
+type_code 111111; sleep 1; shot 2-typed
+adb shell input keyevent 66; sleep 4; shot 3-wrong-code
+type_code 482915; adb shell input keyevent 66
+sleep 6; shot 4-streaming
+sleep 1; shot 5-streaming-later
+grep -q PAIRED "$OUT/host.txt" || fail "did not pair"
+
+adb shell input tap 1200 540
+adb shell input swipe 800 400 1400 700 300
+adb shell input keyevent 29
+sleep 1
+grep -q "action: Down" "$OUT/host.txt" || fail "no touch arrived"
+grep -q "Key { key_code: 29, pressed: true }" "$OUT/host.txt" || fail "no key arrived"
+
+# Leave the app and come back while streaming.
+adb shell input keyevent 3; sleep 3
+adb shell am start -n com.sidescreen.client/android.app.NativeActivity; sleep 4; shot 6-resumed
+adb shell input keyevent 4; sleep 2; shot 7-menu
+SIZE=($(adb shell wm size | tail -1 | grep -oE '[0-9]+'))
+W=$((SIZE[0] > SIZE[1] ? SIZE[0] : SIZE[1])); H=$((SIZE[0] > SIZE[1] ? SIZE[1] : SIZE[0]))
+echo "screen ${W}x$H"
+adb shell pidof com.sidescreen.client || fail "the app is not running"
+adb logcat -d >"$OUT/logcat.txt"
+grep -E "SideScreen|FATAL|DEBUG  :|AndroidRuntime" "$OUT/logcat.txt" | tail -60
+grep -qE "Fatal signal|FATAL EXCEPTION.*sidescreen" "$OUT/logcat.txt" && fail "crash in logcat"
+sort "$OUT/host.txt" | cut -c1-60 | uniq -c | sort -rn | head -20
+exit $FAILED

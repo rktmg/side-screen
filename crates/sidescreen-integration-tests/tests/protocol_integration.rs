@@ -81,8 +81,9 @@ fn split_video_payload_reassembles() {
     assert!(chunks.len() >= 2);
     assert!(VideoFrameHeader::decode(&chunks[0]).unwrap().keyframe);
     assert!(!VideoFrameHeader::decode(&chunks[1]).unwrap().keyframe);
+    const DATA: usize = VideoFrameHeader::WIRE_LEN + VideoChunkHeader::WIRE_LEN;
     let re: Vec<u8> = chunks.iter()
-        .flat_map(|c| c[VideoFrameHeader::WIRE_LEN..].iter().copied())
+        .flat_map(|c| c[DATA..].iter().copied())
         .collect();
     assert_eq!(re, nal);
 }
@@ -94,14 +95,14 @@ fn stream_receiver_full_lifecycle() {
     assert!(matches!(rx.on_frame(&hdr), Err(StreamError::ConfigNotReceived)));
     rx.on_config(VideoConfig { width:1920, height:1080, fps:60, codec:"h264".into(), bitrate_bps:10_000_000 });
     assert_eq!(rx.state, StreamState::AwaitingKeyframe);
-    assert_eq!(rx.on_frame(&hdr).unwrap(), false);
+    assert!(!rx.on_frame(&hdr).unwrap());
     assert_eq!(rx.frames_dropped, 1);
     let kf = VideoFrameHeader { keyframe:true, sequence:2, ..hdr };
-    assert_eq!(rx.on_frame(&kf).unwrap(), true);
+    assert!(rx.on_frame(&kf).unwrap());
     assert_eq!(rx.state, StreamState::Running);
     assert_eq!(rx.keyframes_received, 1);
     let gap = VideoFrameHeader { sequence:10, keyframe:false, ..hdr };
-    assert_eq!(rx.on_frame(&gap).unwrap(), true);
+    assert!(rx.on_frame(&gap).unwrap());
     assert!(rx.frames_dropped > 1);
     rx.on_reset();
     assert_eq!(rx.state, StreamState::AwaitingKeyframe);

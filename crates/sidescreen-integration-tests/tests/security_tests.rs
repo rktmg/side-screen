@@ -1,7 +1,7 @@
-//! Security crate integration tests (protocol v3: SPAKE2 + sealed frames).
+//! Security crate integration tests (protocol v4: CPace + sealed frames).
 use sidescreen_security::*;
 
-fn pake(code_client: &str, code_host: &str) -> ([u8; 32], [u8; 32]) {
+fn pake(code_client: &str, code_host: &str) -> ([u8; 64], [u8; 64]) {
     let (c, cm) = pake_start(code_client);
     let (h, hm) = pake_start(code_host);
     (c.finish(&hm).unwrap(), h.finish(&cm).unwrap())
