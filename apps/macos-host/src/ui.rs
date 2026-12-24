@@ -3,7 +3,7 @@
 use crate::objc::{class, msg, object_with_methods, string, Id, Rect, Sel};
 use crate::{permissions, platform, Host};
 use sidescreen_base::warn;
-use sidescreen_usb::{DeviceState, UsbStatus};
+use sidescreen_usb::{DeviceState, Transport, UsbStatus};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,10 +162,12 @@ fn usb_text(status: &UsbStatus) -> (String, &'static str) {
         UsbStatus::Devices { devices, tunnels } => {
             let name = |d: &sidescreen_usb::AdbDevice| d.model.clone().unwrap_or_else(|| d.serial.clone());
             if *tunnels > 0 {
-                let names: Vec<_> = devices.iter().filter(|d| d.state == DeviceState::Authorized).map(name).collect();
+                let names: Vec<_> = devices.iter().filter(|d| d.is_usable()).map(name).collect();
                 (format!("{} is ready", names.join(", ")), "Open SideScreen on the phone and enter the code.")
             } else if devices.iter().any(|d| d.state == DeviceState::Unauthorized) {
                 ("Phone is waiting for permission".into(), "Unlock the phone and tap Allow for USB debugging.")
+            } else if !devices.is_empty() && devices.iter().all(|d| d.transport == Transport::Other) {
+                ("Phone is not connected by USB".into(), "adb reaches it over Wi-Fi only. SideScreen works only with a USB data cable.")
             } else if devices.is_empty() {
                 ("No phone connected".into(), "Use a USB data cable and turn on USB debugging on the phone.")
             } else {
