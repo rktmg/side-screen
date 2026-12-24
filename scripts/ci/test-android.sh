@@ -222,22 +222,46 @@ bars_stay_away 11-after-notifications "after the notifications"
 adb shell input keyevent 3; sleep 3
 adb shell am start -n com.sidescreen.client/android.app.NativeActivity >/dev/null || true
 bars_stay_away 12-after-home "after leaving the app and coming back"
-adb root >/dev/null 2>&1 || true
-sleep 3; timeout 60 adb wait-for-device || true
-adb reverse tcp:54321 tcp:54321 || true
-came_back() { adb logcat -d -s SideScreen | grep -c "showed the system bars again" || true; }
-BEFORE=$(came_back)
-if show_the_bars "$API"; then
+
+# What follows needs root. Getting it cuts the connection, and the app then
+# rightly shows a message about that. So keep what there is, and go on with a
+# new process and a clean screen.
+section "adb as root"
+timeout 60 adb logcat -d >"$OUT/logcat-before-root.txt" || fail "the log before 'adb root' is missing"
+timeout 60 adb shell dumpsys window >"$OUT/windows-before-root.txt" || true
+no_connection_errors "$OUT/logcat-before-root.txt" "before adb restarted"
+become_root || exit 1
+TUNNEL=0
+for _ in 1 2 3 4 5; do adb reverse tcp:54321 tcp:54321 && { TUNNEL=1; break; }; sleep 2; done
+((TUNNEL)) || { fail "no tunnel to the test Mac after 'adb root'"; exit 1; }
+# The lost connection belongs to it; anything else does not.
+timeout 60 adb logcat -d >"$OUT/logcat-root.txt" || fail "the log after 'adb root' is missing"
+connection_errors "$OUT/logcat-root.txt" | sed 's/^/expected: /' | grep "Connection lost: " || true
+grep -v "Session: Connection lost: " "$OUT/logcat-root.txt" >"$OUT/logcat-root-rest.txt" || true
+no_connection_errors "$OUT/logcat-root-rest.txt" "other than the cut one while adb restarted"
+restart_app || exit 1
+BEFORE=$FAILED; FAILED=0; CLEAN=0
+if prepare 90; then wait_screen 13-after-root available; fi
+if ((!FAILED)); then CLEAN=1; FAILED=$BEFORE; pass "the app started again with a clean screen"; fi
+if ((!CLEAN)); then
+    fail "no clean screen after 'adb root', so the return of the navigation bar was not tested"
+elif ((API != 28 && API != 29)); then
+    skip "Android showing the bars by itself: only Android 9 and 10 take the flags away"
+else
+    section "Android shows the navigation bar"
+    came_back() { adb logcat -d -s SideScreen | grep -c "showed the system bars again" || true; }
+    BEFORE=$(came_back)
+    show_the_bars "$API" || true
     for _ in $(seq 20); do (($(came_back) > BEFORE)) && break; sleep 0.5; done
     if (($(came_back) > BEFORE)); then
         pass "the app notices when Android shows the bars"
     else
         fail "the app did not notice that Android shows the bars, or this test could not make Android show them"
     fi
-    bars_stay_away 13-after-the-bars "after Android has shown the bars"
-else
-    skip "Android showing the bars by itself: only Android 9 and 10 take the flags away"
+    bars_stay_away 14-after-the-bars "after Android has shown the bars"
 fi
+timeout 60 adb logcat -d >"$OUT/logcat-after-root.txt" || fail "the log of the navigation bar is missing"
+no_connection_errors "$OUT/logcat-after-root.txt" "after the app started again"
 
 # Prove that the check for crashes would notice one: crash the app, last.
 adb shell 'kill -SEGV $(pidof com.sidescreen.client)' || true

@@ -104,6 +104,62 @@ bars_stay_away() { # name of the screenshot, after what
     if ((FAILED)); then fail "the screen is not filled $2"; else pass "the screen is filled $2"; FAILED=$before; fi
 }
 
+# Restart adb on the phone as root and wait until it answers as root. This
+# cuts every connection through adb, also the app's one to the test Mac.
+become_root() {
+    local said user="" begin=$SECONDS asked=$SECONDS
+    said=$(timeout 60 adb root 2>&1 | tr -d '\r') || true
+    echo "adb root: $said" | tee "$OUT/adb-root.txt"
+    if [[ "$said" == *"cannot run as root"* ]]; then
+        fail "this emulator allows no root: $said"
+        return 1
+    fi
+    while ((SECONDS - begin < 120)); do
+        # At first the old adb may still answer, so ask who it is.
+        sleep 2
+        timeout 20 adb wait-for-device 2>>"$OUT/adb-root.txt" || true
+        user=$(timeout 15 adb shell id -u 2>>"$OUT/adb-root.txt" | tr -d '\r') || true
+        if [[ "$user" == 0 ]]; then
+            record "adb came back as root after $((SECONDS - begin))s"
+            return 0
+        fi
+        if [[ -n "$user" ]] && ((SECONDS - asked >= 30)); then
+            asked=$SECONDS
+            timeout 60 adb root >>"$OUT/adb-root.txt" 2>&1 || true
+        fi
+    done
+    timeout 15 adb devices -l >>"$OUT/adb-root.txt" 2>&1 || true
+    fail "adb did not come back as root within 120s (user: ${user:-no answer}; 'adb root' said: ${said:-nothing})"
+    return 1
+}
+
+# End the app and start it as a new process with an empty log.
+restart_app() {
+    local old new="" cleared=0
+    old=$(adb shell pidof com.sidescreen.client | tr -d '\r') || true
+    adb shell am force-stop com.sidescreen.client || true
+    for _ in 1 2 3 4 5; do adb logcat -c && { cleared=1; break; }; sleep 1; done
+    ((cleared)) || { fail "the old log cannot be cleared"; return 1; }
+    adb shell am start -W -n com.sidescreen.client/android.app.NativeActivity || true
+    for _ in $(seq 30); do
+        new=$(adb shell pidof com.sidescreen.client | tr -d '\r') || true
+        if [[ -n "$new" && "$new" != "$old" ]] && adb logcat -d -s SideScreen | grep "SideScreen [0-9.]* starting" >/dev/null; then
+            echo "the app runs as process $new (before: ${old:-none})"
+            return 0
+        fi
+        sleep 1
+    done
+    fail "the app did not start again (process before: ${old:-none}, now: ${new:-none})"
+    return 1
+}
+
+# Errors of the connection in a log. Only the test itself may cause any.
+connection_errors() { grep -E "[WE] SideScreen: (Session|send|breach of the protocol|unexpected)" "$1" || true; }
+no_connection_errors() { # log, when
+    local found; found=$(connection_errors "$1")
+    if [[ -n "$found" ]]; then fail "a connection error that this test did not cause, $2: $(head -3 <<<"$found" | xargs -0)"; else pass "no connection error $2"; fi
+}
+
 # Make Android 9 or 10 take the flags for hiding the bars away from the app.
 # The window manager does that whenever the system UI, which has just reported
 # hidden bars, reports visible ones; here both reports come from this script.

@@ -7,7 +7,7 @@ android.c, so that test-android.sh itself can be tested on Linux.
 
 TROUBLE is what goes wrong, see test-the-emulator-test.sh. This proves things
 about the test script, not about Android."""
-import io, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+import ctypes, io, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 
 SOCKET = os.environ.get("FAKE_EMULATOR", "/tmp/fake-emulator.socket")
 
@@ -27,6 +27,7 @@ class Phone:
     def __init__(self, directory, phone, app, api, trouble):
         self.directory, self.command, self.api, self.trouble = directory, [phone, app, os.path.join(directory, "phone")], int(api), trouble
         self.size, self.p, self.starts, self.log, self.log_start, self.frames = (1080, 2400), None, 0, [], 0, None
+        self.root, self.gone_until, self.tunnel = False, 0, True
         for d in ("files", "no_backup"):
             os.makedirs(os.path.join(directory, "phone", d))
 
@@ -34,7 +35,8 @@ class Phone:
         return self.p is not None and self.p.poll() is None
 
     def say(self, line):
-        self.log.append("12-24 00:00:00.000  4000  4001 " + line)
+        pid = self.p.pid if self.p else 1
+        self.log.append(f"12-24 00:00:00.000 {pid:5} {pid:5} " + line)
 
     def read(self, pipe, answers):
         for line in pipe:
@@ -86,6 +88,36 @@ class Phone:
                 self.p.stdin.close()
             except BrokenPipeError:
                 pass
+
+    def cut_connections(self):
+        """End the app's TCP connections, as adb does when it goes away."""
+        if not self.running():
+            return
+        directory = f"/proc/{self.p.pid}/fd"
+        process = os.pidfd_open(self.p.pid)
+        for fd in os.listdir(directory):
+            try:
+                if not os.readlink(f"{directory}/{fd}").startswith("socket:"):
+                    continue
+                copy = ctypes.CDLL(None, use_errno=True).syscall(438, process, int(fd), 0)  # pidfd_getfd
+                if copy >= 0:
+                    with socket.socket(fileno=copy) as s:
+                        s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        os.close(process)
+
+    def restart_adb(self):
+        """`adb root`: for a while nothing answers, and the tunnels are gone."""
+        self.root, self.tunnel = True, False
+        self.gone_until = time.time() + (1e9 if self.trouble == "no way back" else 4)
+
+        def without_tunnel():
+            while not self.tunnel:
+                self.cut_connections()
+                time.sleep(0.2)
+
+        threading.Thread(target=without_tunnel, daemon=True).start()
 
     def screenshot(self):
         import numpy
@@ -140,12 +172,32 @@ class Phone:
         if self.trouble == "lost emulator" and self.starts > 1:
             return None
         text = " ".join(a)
+        if time.time() < self.gone_until:
+            if a[0] != "wait-for-device":
+                return None
+            time.sleep(min(self.gone_until - time.time(), 20))
+        if a[0] == "root":
+            if self.trouble == "no root":
+                return "adbd cannot run as root in production builds\n"
+            if self.root:
+                return "adbd is already running as root\n"
+            self.restart_adb()
+            return "restarting adbd as root\n"
+        if a[0] == "reverse":
+            self.tunnel = True
+            return ""
+        if text == "id -u":
+            return "0\n" if self.root else "2000\n"
+        if a[0] == "devices":
+            return "List of devices attached\nemulator-5554 device\n"
+        if self.root and self.trouble == "no second start" and text.startswith("am start"):
+            return "Error: Activity not started\n"
         if text in ("logcat -d -s SideScreen", "dumpsys window displays") and self.trouble == "slow emulator" and self.starts == 1 and self.frames is not None:
             time.sleep(17)  # as on Android 9 in the CI while it showed the video
         if text == "logcat -d -s SideScreen; dumpsys window displays":
             log, displays = (self.adb(part.split()) for part in text.split("; "))
             return log + displays
-        if a[0] in ("kill-server", "install", "reverse", "root", "wait-for-device", "settings", "true"):
+        if a[0] in ("kill-server", "install", "wait-for-device", "settings", "true"):
             return ""
         if a[0] == "getprop":
             return {"sys.boot_completed": "1", "ro.build.version.release": "9", "ro.build.version.sdk": str(self.api)}[a[1]] + "\r\n"
@@ -187,8 +239,12 @@ class Phone:
             self.do("focus " + str(int(a[2] == "collapse")))
             return ""
         if text.startswith("service call window"):
+            if not self.root:
+                return None
             if a[-1] == "0":
                 self.do("bars take")
+                if self.trouble == "connection error":
+                    self.cut_connections()
             return "Result: Parcel(00000000    '....')\n"
         if text == "exec-out screencap -p":
             return self.screenshot()
