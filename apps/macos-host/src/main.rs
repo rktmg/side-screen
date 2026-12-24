@@ -12,6 +12,7 @@ mod capture;
 mod cf;
 mod encoder;
 mod input;
+mod launch;
 mod menubar;
 mod objc;
 mod permissions;
@@ -55,7 +56,7 @@ fn start_host() -> Result<Host> {
         name: platform::ComputerName::default(),
         security: Arc::clone(&security),
         login: login.map(|(home, program)| LoginItem::new(home.as_ref(), &data, &program)),
-        usb: spawn_monitor(DEFAULT_PORT)?,
+        usb: spawn_monitor(DEFAULT_PORT, launch::MacSystem)?,
         active: Arc::new(ActiveDevice::default()),
         diagnostics: Arc::new(Diagnostics::default()),
         restart: Restart::default(),

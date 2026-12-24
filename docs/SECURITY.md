@@ -114,6 +114,26 @@ reaches over Wi-Fi and emulators get no tunnel, and an existing tunnel for
 SideScreen's port on them is removed. This relies on what adb reports; the Mac
 cannot see how a connection to its local port was forwarded.
 
+## Starting adb
+
+SideScreen may record the screen and use mouse and keyboard, and macOS extends such
+permissions to programs that an app starts. So `adb` is started only if no adb server
+is running, and only like this:
+
+- It is looked for in `/opt/homebrew/bin`, `/usr/local/bin` and
+  `~/Library/Android/sdk/platform-tools`. `PATH`, other variables and the Downloads
+  folder are ignored.
+- The program and every folder above it must belong to the user or root, and other
+  users must not be able to change them. Group "admin" is accepted, as Homebrew needs.
+- It must have a valid signature from Google (team EQHXZ8M8AV).
+- It answers for itself: it gets none of SideScreen's permissions, open files or
+  variables. If macOS does not offer that, it is not started, and the window says how
+  to start it by hand.
+
+An adb server that runs already is used without knowing which program it is. Any local
+program could pose as one. It can then only do what every local program can: connect to
+SideScreen's port and be treated as an unknown device.
+
 ## Encryption
 
 Every message is `[length u32][sequence u64][ciphertext][tag]`, using

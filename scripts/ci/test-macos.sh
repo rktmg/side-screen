@@ -103,6 +103,31 @@ sleep 3; stop_app; kill $ADB; cat "$OUT/wifi.log" "$OUT/wifi-adb-calls.txt"
 if grep -q "reverse:forward" "$OUT/wifi-adb-calls.txt"; then fail "a Wi-Fi phone got a tunnel"; else pass "a Wi-Fi phone gets no tunnel"; fi
 if grep -q "reverse:killforward:tcp:54321" "$OUT/wifi-adb-calls.txt"; then pass "its old tunnel is removed"; else fail "its old tunnel stayed"; fi
 
+echo "=== starting adb"
+ADB_PROGRAM="$HOME/Library/Android/sdk/platform-tools/adb"
+if [[ -x "$ADB_PROGRAM" ]] && codesign -dv "$ADB_PROGRAM" 2>&1 | tee "$OUT/adb-signature.txt" | grep -q "TeamIdentifier=EQHXZ8M8AV"; then
+    "$ADB_PROGRAM" kill-server 2>/dev/null || true
+    mkdir -p "$HOME/Downloads/platform-tools" /tmp/planted
+    printf '#!/bin/sh\ntouch /tmp/planted/ran\n' | tee "$HOME/Downloads/platform-tools/adb" >/tmp/planted/adb
+    chmod +x "$HOME/Downloads/platform-tools/adb" /tmp/planted/adb
+    PATH="/tmp/planted:$PATH" SIDESCREEN_ADB=/tmp/planted/adb ANDROID_HOME=/tmp/planted start_app adb
+    sleep 5
+    if [[ -e /tmp/planted/ran ]]; then fail "a planted adb was started"; else pass "planted programs are ignored"; fi
+    if SERVER="$(pgrep -f "adb.*fork-server" | head -1)"; then
+        pass "Google's adb was started"
+        # Whose permissions it has.
+        sudo launchctl procinfo "$SERVER" 2>/dev/null | grep "responsible path" | tee "$OUT/adb-responsible.txt" || true
+        if grep -q "SideScreen" "$OUT/adb-responsible.txt"; then fail "adb has SideScreen's permissions"
+        elif [[ -s "$OUT/adb-responsible.txt" ]]; then pass "adb does not have SideScreen's permissions"
+        else skip "macOS does not say whose permissions adb has"; fi
+    else
+        fail "adb was not started"
+    fi
+    stop_app; cat "$OUT/adb.log"; rm -rf "$HOME/Downloads/platform-tools"
+else
+    skip "starting adb: no adb signed by Google here"
+fi
+
 # Everything in the app's windows, as a screen reader sees it.
 windows() {
     osascript <<'AS' || true

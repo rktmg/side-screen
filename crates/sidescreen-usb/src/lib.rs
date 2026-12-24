@@ -2,7 +2,8 @@
 //! each authorized one.
 //!
 //! It talks to the adb server directly ([`server`]), which reports phones as
-//! they come and go. The `adb` program is started only if no server is running.
+//! they come and go. The `adb` program is started only if no server is running,
+//! and only after thorough checks ([`program`]).
 //!
 //! adb can also reach phones over Wi-Fi. Those are never given a tunnel, and a
 //! tunnel for SideScreen's port that already exists on one is removed.
@@ -10,12 +11,13 @@
 //! The host listens on 127.0.0.1 only, so nothing is reachable over Wi-Fi
 //! or the local network.
 
+mod program;
 mod server;
 
+pub use program::System;
+
 use server::Server;
-use sidescreen_base::{bail, info, warn, Context, Result};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use sidescreen_base::{info, warn, Result};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -59,32 +61,6 @@ pub enum UsbStatus {
     AdbError(String),
     /// All attached phones, and how many have a working tunnel.
     Devices { devices: Vec<AdbDevice>, tunnels: usize },
-}
-
-/// Locate `adb`. Apps started from Finder get a minimal PATH, so the usual
-/// install locations are checked explicitly.
-pub fn find_adb() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = std::env::var_os("SIDESCREEN_ADB") {
-        candidates.push(p.into());
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|d| d.join("adb")));
-    }
-    for sdk in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Some(dir) = std::env::var_os(sdk) {
-            candidates.push(PathBuf::from(dir).join("platform-tools/adb"));
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join("Library/Android/sdk/platform-tools/adb"));
-        candidates.push(home.join("Android/Sdk/platform-tools/adb"));
-        candidates.push(home.join("platform-tools/adb"));
-        candidates.push(home.join("Downloads/platform-tools/adb"));
-    }
-    candidates.push("/opt/homebrew/bin/adb".into());
-    candidates.push("/usr/local/bin/adb".into());
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// Parse a device list with details, as `adb devices -l` prints it below its
@@ -198,7 +174,7 @@ fn follow(server: &Server, port: u16, report: Report) -> Result<()> {
     }
 }
 
-fn monitor(server: &Server, port: u16, report: Report) -> ! {
+fn monitor(server: &Server, port: u16, system: &dyn System, report: Report) -> ! {
     let mut failures = 0;
     loop {
         let mut connected = false;
@@ -212,13 +188,13 @@ fn monitor(server: &Server, port: u16, report: Report) -> ! {
         }
         // Only now is a program started, and only if no server is running.
         if !server.is_running() {
-            match find_adb() {
-                None => report(UsbStatus::AdbMissing),
-                Some(program) => {
-                    if let Err(e) = start_server(&program) {
-                        warn!("{e}");
-                        report(UsbStatus::AdbError(e.to_string()));
-                    }
+            info!("Starting the adb server");
+            match program::start_server(system) {
+                Ok(true) => {}
+                Ok(false) => report(UsbStatus::AdbMissing),
+                Err(e) => {
+                    warn!("{e}");
+                    report(UsbStatus::AdbError(e.to_string()));
                 }
             }
         } else if let (Err(e), false) = (end, connected) {
@@ -229,22 +205,13 @@ fn monitor(server: &Server, port: u16, report: Report) -> ! {
     }
 }
 
-fn start_server(program: &Path) -> Result<()> {
-    info!("Starting the adb server");
-    let out = Command::new(program).arg("start-server").stdin(Stdio::null()).output().context("cannot run adb")?;
-    if !out.status.success() {
-        bail!("adb start-server: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
-}
-
 /// Start the background monitor. The returned value always holds the most
 /// recent status.
-pub fn spawn_monitor(port: u16) -> Result<Arc<Mutex<UsbStatus>>> {
+pub fn spawn_monitor(port: u16, system: impl System + 'static) -> Result<Arc<Mutex<UsbStatus>>> {
     let status = Arc::new(Mutex::new(UsbStatus::Starting));
     let shared = Arc::clone(&status);
     std::thread::Builder::new().name("sidescreen-usb".into()).spawn(move || {
-        monitor(&Server::local(), port, &mut |now| {
+        monitor(&Server::local(), port, &system, &mut |now| {
             let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
             if *s != now {
                 info!("USB status: {now:?}");
@@ -426,15 +393,29 @@ mod tests {
     #[test]
     #[ignore = "needs adb and restarts its server"]
     fn with_the_real_adb_server() {
-        let adb = find_adb().expect("adb");
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        /// The system's own adb, without a signature.
+        struct Linux(PathBuf);
+        impl System for Linux {
+            fn check_signature(&self, _: &Path) -> Result<()> { Ok(()) }
+            fn run(&self, _: &Path, args: &[&str]) -> Result<()> {
+                assert!(Command::new(&self.0).args(args).output()?.status.success());
+                Ok(())
+            }
+        }
+        let adb = PathBuf::from("/usr/local/bin/adb");
+        assert!(adb.exists(), "put adb there for this test");
         let run = |arg: &str| assert!(Command::new(&adb).arg(arg).output().unwrap().status.success());
         run("kill-server");
         let server = Server::local();
         assert!(!server.is_running());
-        start_server(&adb).unwrap();
+        assert!(program::start_server(&Linux(adb.clone())).unwrap());
         assert!(server.is_running());
         if let Ok(serial) = std::env::var("ADB_TEST_SERIAL") {
-            run_connect(&adb, &serial);
+            let out = Command::new(&adb).args(["connect", &serial]).output().unwrap();
+            println!("{}", String::from_utf8_lossy(&out.stdout));
+            std::thread::sleep(Duration::from_millis(500));
             let devices = parse_devices(&server.devices().unwrap());
             println!("{devices:?}");
             assert!(devices.iter().any(|d| d.serial == serial && d.state == DeviceState::Authorized));
@@ -447,7 +428,7 @@ mod tests {
         assert!(server.reverse_list("no-such-device").unwrap_err().to_string().contains("not found"));
 
         // The monitor starts the server when it is gone.
-        let status = spawn_monitor(54999).unwrap();
+        let status = spawn_monitor(54999, Linux(adb.clone())).unwrap();
         let ready = || matches!(*status.lock().unwrap(), UsbStatus::Devices { .. });
         let wait = |what: &str, ok: &dyn Fn() -> bool| {
             let t = std::time::Instant::now();
@@ -459,11 +440,5 @@ mod tests {
         wait("first status", &ready);
         run("kill-server");
         wait("the server is started again", &|| server.is_running());
-    }
-
-    fn run_connect(adb: &Path, serial: &str) {
-        let out = Command::new(adb).args(["connect", serial]).output().unwrap();
-        println!("{}", String::from_utf8_lossy(&out.stdout));
-        std::thread::sleep(Duration::from_millis(500));
     }
 }
