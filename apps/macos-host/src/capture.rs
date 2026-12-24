@@ -37,6 +37,8 @@ const PIXEL_FORMAT_420V: i32 = 0x3432_3076; // '420v', the encoder's native form
 const QUICK_REPEATS: u32 = 4;
 const QUICK_INTERVAL: Duration = Duration::from_millis(60);
 const SLOW_INTERVAL: Duration = Duration::from_secs(1);
+/// How often to check whether the streamed display was changed.
+const WATCH_INTERVAL: Duration = Duration::from_millis(400);
 
 #[cfg_attr(target_vendor = "apple", link(name = "CoreGraphics", kind = "framework"))]
 extern "C" {}
@@ -177,7 +179,9 @@ impl VideoStream for Capture {
 }
 
 impl Capture {
-    pub fn start(config: &CaptureConfig, bitrate_bps: u32, out: VideoOutput, diagnostics: Arc<Diagnostics>) -> Result<Self> {
+    /// `display_changed` is polled; when it returns true, a restart is
+    /// requested once so that the platform can choose and measure again.
+    pub fn start(config: &CaptureConfig, bitrate_bps: u32, out: VideoOutput, diagnostics: Arc<Diagnostics>, mut display_changed: impl FnMut() -> bool + Send + 'static) -> Result<Self> {
         type Create = unsafe extern "C" fn(u32, usize, usize, i32, CFTypeRef, Queue, *const Block) -> CFTypeRef;
         // Looked up at run time: Apple has announced the removal of this API,
         // and the app should then explain that instead of failing to launch.
@@ -254,9 +258,18 @@ impl Capture {
 
         let inner = Arc::clone(&capture.inner);
         capture.pacer = Some(std::thread::Builder::new().name("sidescreen-pacer".into()).spawn(move || {
+            let mut next_watch = Some(Instant::now() + WATCH_INTERVAL);
             while !inner.quit.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(8));
                 inner.tick();
+                if next_watch.is_some_and(|t| Instant::now() >= t) {
+                    next_watch = Some(Instant::now() + WATCH_INTERVAL);
+                    if display_changed() {
+                        info!("The streamed display changed");
+                        inner.out.restart();
+                        next_watch = None;
+                    }
+                }
             }
         })?);
         info!("Capturing display {} at {}x{}", config.display_id, config.width, config.height);

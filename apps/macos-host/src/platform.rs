@@ -4,10 +4,10 @@ use crate::capture::Capture;
 use crate::input::Injector;
 use sidescreen_base::{bail, info, warn, Context, Result};
 use sidescreen_diagnostics::Diagnostics;
-use sidescreen_display::{fit_stream_size, CaptureConfig, DisplayBackend, DisplayDescriptor, DisplayMode, NativeDisplayBackend};
+use sidescreen_display::{fit_stream_size, CaptureConfig, ChangeDetector, DisplayBackend, DisplayDescriptor, DisplayMode, NativeDisplayBackend, Source};
 use sidescreen_session::host::{InputSink, Platform, VideoOutput, VideoStream};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_STREAM: (u32, u32) = (1920, 1080);
@@ -15,22 +15,63 @@ const EXTRA_DISPLAY: (u32, u32) = (1920, 1080);
 const FPS: u16 = 60;
 const BITRATE_BPS: u32 = 20_000_000;
 
+/// Ask macOS to keep this program informed about display changes. Without a
+/// registered callback, a program without a window sees outdated sizes.
+pub fn follow_display_changes() {
+    #[cfg_attr(target_vendor = "apple", link(name = "CoreGraphics", kind = "framework"))]
+    extern "C" {
+        fn CGDisplayRegisterReconfigurationCallback(
+            callback: extern "C" fn(u32, u32, *mut std::ffi::c_void),
+            context: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    // The capture polls for changes, so the callback itself has nothing to do.
+    extern "C" fn changed(_: u32, _: u32, _: *mut std::ffi::c_void) {}
+    unsafe { CGDisplayRegisterReconfigurationCallback(changed, std::ptr::null_mut()) };
+}
+
+/// The user's display choice, shared by the window and running sessions.
+#[derive(Clone, Default)]
+pub struct Selection(Arc<Mutex<Source>>);
+
+impl Selection {
+    pub fn get(&self) -> Source {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn set(&self, source: Source) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = source;
+    }
+
+    /// The display to stream right now.
+    pub fn display(&self) -> Option<DisplayDescriptor> {
+        let displays = NativeDisplayBackend.enumerate().ok()?;
+        self.get().choose(&displays).cloned()
+    }
+
+    /// Switch to another display, creating or removing the extra one.
+    pub fn switch(&self, source: Source) -> Result<()> {
+        if source == Source::Extra {
+            set_extended(true)?;
+            self.set(source);
+        } else {
+            // Leave the extra display before it disappears.
+            self.set(source);
+            set_extended(false)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct Mac {
     pub diagnostics: Arc<Diagnostics>,
-    /// The display the current session shows.
+    pub selection: Selection,
+    /// The display the current session shows, for input.
     pub display: Arc<AtomicU32>,
     pub host_name: String,
 }
 
-/// The extra display if there is one, otherwise the main one.
-pub fn streamed_display() -> Option<DisplayDescriptor> {
-    let displays = NativeDisplayBackend.enumerate().ok()?;
-    let pick = |f: fn(&DisplayDescriptor) -> bool| displays.iter().find(|d| f(d)).cloned();
-    pick(|d| d.is_virtual).or_else(|| pick(|d| d.is_main)).or_else(|| displays.first().cloned())
-}
-
 /// Create or remove the extra display.
-pub fn set_extended(extended: bool) -> Result<()> {
+fn set_extended(extended: bool) -> Result<()> {
     let existing = NativeDisplayBackend.enumerate()?.into_iter().find(|d| d.is_virtual);
     match (extended, existing) {
         (true, None) => {
@@ -66,16 +107,37 @@ impl Platform for Mac {
     }
 
     fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
-        let d = streamed_display().context("No display found")?;
-        let display_id = d.id.parse().context("display id")?;
-        self.display.store(display_id, Ordering::Release);
-        let (width, height) = fit_stream_size(d.width, d.height, MAX_STREAM.0, MAX_STREAM.1);
-        let config = CaptureConfig { display_id, width, height, fps: FPS };
-        Ok(Box::new(Capture::start(&config, BITRATE_BPS, out, Arc::clone(&self.diagnostics))?))
+        // While macOS rearranges displays, listing or capturing them can fail
+        // for a moment.
+        const ATTEMPTS: u32 = 4;
+        let mut attempt = 1;
+        loop {
+            match self.start_once(out.clone()) {
+                Err(e) if attempt < ATTEMPTS => {
+                    warn!("starting the video, attempt {attempt}: {e}");
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn input(&self) -> Box<dyn InputSink> {
         Box::new(Injector::new(Arc::clone(&self.display)))
+    }
+}
+
+impl Mac {
+    fn start_once(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
+        let d = self.selection.display().context("No display found")?;
+        let display_id = d.numeric_id().context("display id")?;
+        self.display.store(display_id, Ordering::Release);
+        let (width, height) = fit_stream_size(d.width, d.height, MAX_STREAM.0, MAX_STREAM.1);
+        let config = CaptureConfig { display_id, width, height, fps: FPS };
+        let (selection, mut detector) = (self.selection.clone(), ChangeDetector::new(&d));
+        let changed = move || detector.observe(selection.display().as_ref());
+        Ok(Box::new(Capture::start(&config, BITRATE_BPS, out, Arc::clone(&self.diagnostics), changed)?))
     }
 }
 

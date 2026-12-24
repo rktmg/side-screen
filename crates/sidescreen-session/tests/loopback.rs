@@ -423,3 +423,70 @@ fn unfinished_pairing_does_not_make_the_mac_busy() {
     // `s` stays open, half paired.
     assert!(connect(host.addr, &host.code, "p", "t").is_ok());
 }
+
+// ── Display changes while streaming ───────────────────────────────────────
+
+/// A Mac whose display takes another size each time the stream has run a while.
+struct ResizingMac(std::sync::Mutex<Vec<(u32, u32)>>, mpsc::Sender<InputEvent>);
+
+impl Platform for ResizingMac {
+    fn host_name(&self) -> String { "Test Mac".into() }
+    fn input(&self) -> Box<dyn InputSink> { Box::new(FakeInput(self.1.clone(), Arc::default())) }
+    fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
+        let mut sizes = self.0.lock().unwrap();
+        let (width, height) = sizes[0];
+        let last = sizes.len() == 1;
+        if !last { sizes.remove(0); }
+        let format = VideoFormat { width, height, ..FORMAT };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            out.codec_config(CodecConfig { codec: Codec::H264, data: PARAMS.to_vec() });
+            for n in 0u64.. {
+                while out.congested() && !stopped.load(Ordering::Acquire) { std::thread::yield_now(); }
+                if stopped.load(Ordering::Acquire) { return; }
+                out.frame(EncodedFrame { timestamp_micros: n, sequence: n, keyframe: n == 0, format, bytes: vec![1; 500] });
+                if n == 30 && !last { out.restart(); }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Ok(Box::new(SizedVideo(format, stop)))
+    }
+}
+struct SizedVideo(VideoFormat, Arc<AtomicBool>);
+impl VideoStream for SizedVideo {
+    fn format(&self) -> VideoFormat { self.0 }
+    fn request_keyframe(&self) {}
+}
+impl Drop for SizedVideo {
+    fn drop(&mut self) { self.1.store(true, Ordering::Release); }
+}
+
+#[test]
+fn display_size_changes_reach_the_phone_without_reconnecting() {
+    const SIZES: [(u32, u32); 3] = [(1920, 1080), (1024, 768), (1080, 1920)];
+    struct Sizes(Vec<(u32, u32)>, usize, sidescreen_session::client::Remote);
+    impl VideoSink for Sizes {
+        fn configure(&mut self, c: &VideoConfig, _: Codec, _: &[u8]) -> Result<()> {
+            self.0.push((c.width, c.height));
+            self.1 = 0;
+            Ok(())
+        }
+        fn decode(&mut self, _: &[u8], _: u64, keyframe: bool) -> Result<()> {
+            assert_eq!(keyframe, self.1 == 0, "each size must start with a keyframe");
+            self.1 += 1;
+            if self.0.len() == SIZES.len() && self.1 == 50 { self.2.disconnect(); }
+            Ok(())
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pairing = PairingCode::generate();
+    let code = pairing.expose_for_local_ui().to_string();
+    let mac = ResizingMac(std::sync::Mutex::new(SIZES.to_vec()), mpsc::channel().0);
+    std::thread::spawn(move || serve(listener, mac, pairing, Arc::default(), Arc::default(), Restart::default()));
+    let conn = connect(addr, &code, "p", "t").unwrap();
+    let mut sink = Sizes(Vec::new(), 0, conn.remote.clone());
+    conn.run(&mut sink).unwrap();
+    assert_eq!(sink.0, SIZES);
+}

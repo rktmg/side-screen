@@ -35,6 +35,9 @@
 
 #![allow(non_camel_case_types, dead_code, clippy::missing_safety_doc)]
 
+mod select;
+pub use select::{menu, menu_index, ChangeDetector, Source};
+
 use sidescreen_json::{
     required_bool, required_str, required_uint, FromJson, SchemaError, ToJson, Value,
 };

@@ -1,7 +1,7 @@
 //! SideScreen for macOS: streams the screen to an Android phone over USB.
 //!
-//! `--headless` runs without a window (add `--extend` for an extra display);
-//! it is used by the automated tests.
+//! `--headless` runs without a window and is used by the automated tests. Add
+//! `--extend` for an extra display, or `--display <id>` for a particular one.
 
 mod capture;
 mod cf;
@@ -13,8 +13,9 @@ mod platform;
 mod surface;
 mod ui;
 
-use sidescreen_base::{info, warn, Result};
+use sidescreen_base::{info, warn, Context, Result};
 use sidescreen_diagnostics::Diagnostics;
+use sidescreen_display::{DisplayBackend, NativeDisplayBackend, Source};
 use sidescreen_protocol::DEFAULT_PORT;
 use sidescreen_security::PairingCode;
 use sidescreen_session::host::{bind, serve, ActiveDevice, Restart};
@@ -31,6 +32,7 @@ pub struct Host {
     pub active: Arc<ActiveDevice>,
     pub diagnostics: Arc<Diagnostics>,
     pub restart: Restart,
+    pub selection: platform::Selection,
     pub server_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -44,10 +46,12 @@ fn start_host() -> Result<Host> {
         active: Arc::new(ActiveDevice::default()),
         diagnostics: Arc::new(Diagnostics::default()),
         restart: Restart::default(),
+        selection: platform::Selection::default(),
         server_error: Arc::new(Mutex::new(None)),
     };
     let mac = platform::Mac {
         diagnostics: Arc::clone(&host.diagnostics),
+        selection: host.selection.clone(),
         display: Arc::new(AtomicU32::new(0)),
         host_name: platform::computer_name(),
     };
@@ -76,15 +80,23 @@ fn main() -> Result<()> {
     info!("SideScreen {}", env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = std::env::args().collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
+    platform::follow_display_changes();
 
     if has("--headless") {
-        if has("--extend") {
-            platform::set_extended(true)?;
-        }
         info!("Screen Recording: {}, Accessibility: {}", permissions::can_capture(), permissions::can_control());
         let host = start_host()?;
+        if has("--extend") {
+            host.selection.switch(Source::Extra)?;
+        } else if let Some(i) = args.iter().position(|a| a == "--display") {
+            let id = args.get(i + 1).context("--display needs an id")?.parse()?;
+            host.selection.switch(Source::Physical(id))?;
+        }
+        for d in NativeDisplayBackend.enumerate()? {
+            info!("Display {}: {} x {}{}{}", d.id, d.width, d.height,
+                if d.is_main { ", main" } else { "" }, if d.is_virtual { ", extra" } else { "" });
+        }
         loop {
-            std::thread::sleep(Duration::from_secs(1));
+            cf::run_event_loop(1.0);
             if let Some(e) = host.server_error.lock().ok().and_then(|e| e.clone()) {
                 sidescreen_base::bail!("{e}");
             }

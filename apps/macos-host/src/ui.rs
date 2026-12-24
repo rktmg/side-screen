@@ -1,8 +1,9 @@
 //! The Mac window, built directly on AppKit. Main thread only.
 
 use crate::objc::{class, msg, object_with_methods, string, Id, Rect, Sel};
-use crate::{permissions, platform, Host};
+use crate::{permissions, Host};
 use sidescreen_base::warn;
+use sidescreen_display::{menu, menu_index, DisplayBackend, NativeDisplayBackend, Source};
 use sidescreen_usb::{DeviceState, Transport, UsbStatus};
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -26,6 +27,8 @@ struct Window {
     footer: Id,
     /// Result of a display change running in the background.
     mode_busy: AtomicBool,
+    /// What the items of `mode` stand for.
+    mode_entries: Mutex<Vec<(String, Source)>>,
     mode_error: Mutex<Option<String>>,
     last_stats: Mutex<Option<(Instant, u64, u64)>>,
 }
@@ -110,13 +113,15 @@ extern "C" fn on_tick(_: Id, _: Sel, _: Id) {
 
 extern "C" fn on_mode(_: Id, _: Sel, _: Id) {
     let Some(w) = WINDOW.get() else { return };
-    let extended = unsafe { msg![w.mode, "indexOfSelectedItem"; isize] } == 1;
+    let index = unsafe { msg![w.mode, "indexOfSelectedItem"; isize] };
+    let entry = w.mode_entries.lock().ok().and_then(|e| e.get(usize::try_from(index).ok()?).map(|e| e.1));
+    let Some(source) = entry else { return };
     if w.mode_busy.swap(true, Ordering::AcqRel) {
         return;
     }
     // Creating a display takes a moment; keep the window responsive.
     std::thread::spawn(move || {
-        let result = platform::set_extended(extended);
+        let result = w.host.selection.switch(source);
         if let Err(e) = &result {
             warn!("switching display: {e}");
         }
@@ -146,6 +151,25 @@ fn open_settings(pane: &str) {
         let url = msg![class(c"NSURL"), "URLWithString:", url => Id; Id];
         let workspace = msg![class(c"NSWorkspace"), "sharedWorkspace"; Id];
         msg![workspace, "openURL:", url => Id; i8];
+    }
+}
+
+/// The name macOS shows for a display, such as "DELL U2720Q".
+fn screen_name(id: u32) -> Option<String> {
+    unsafe {
+        let screens = msg![class(c"NSScreen"), "screens"; Id];
+        let count = msg![screens, "count"; usize];
+        (0..count).find_map(|i| {
+            let screen = msg![screens, "objectAtIndex:", i => usize; Id];
+            let info = msg![screen, "deviceDescription"; Id];
+            let number = msg![info, "objectForKey:", string("NSScreenNumber") => Id; Id];
+            if number.is_null() || msg![number, "unsignedIntValue"; u32] != id {
+                return None;
+            }
+            let name = msg![screen, "localizedName"; Id];
+            let utf8 = msg![name, "UTF8String"; *const std::ffi::c_char];
+            (!utf8.is_null()).then(|| std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned())
+        })
     }
 }
 
@@ -197,9 +221,10 @@ impl Window {
             msg![self.mode, "setEnabled:", i8::from(!busy) => i8; ()];
             if !busy {
                 let error = self.mode_error.lock().ok().and_then(|e| e.clone());
-                let d = platform::streamed_display();
-                let extended = d.as_ref().is_some_and(|d| d.is_virtual);
-                msg![self.mode, "selectItemAtIndex:", isize::from(extended) => isize; ()];
+                let displays = NativeDisplayBackend.enumerate().unwrap_or_default();
+                let d = h.selection.get().choose(&displays).cloned();
+                let entries = menu(&displays, screen_name);
+                msg![self.mode, "selectItemAtIndex:", self.show_entries(&entries, d.as_ref()) => isize; ()];
                 let note = match (error, d) {
                     (Some(e), _) => e,
                     (None, Some(d)) if d.is_virtual => {
@@ -215,6 +240,22 @@ impl Window {
             self.control.show(permissions::can_control(), "Needed for touch and keyboard. The screen works without it.");
             set_text(self.footer, &self.stats());
         }
+    }
+
+    /// Update the menu items if displays came or went. Returns the index of
+    /// the entry to select.
+    unsafe fn show_entries(&self, entries: &[(String, Source)], shown: Option<&sidescreen_display::DisplayDescriptor>) -> isize {
+        let Ok(mut current) = self.mode_entries.lock() else { return 0 };
+        if *current != entries {
+            unsafe {
+                msg![self.mode, "removeAllItems"; ()];
+                for (title, _) in entries {
+                    msg![self.mode, "addItemWithTitle:", string(title) => Id; ()];
+                }
+            }
+            *current = entries.to_vec();
+        }
+        menu_index(entries, shown) as isize
     }
 
     fn stats(&self) -> String {
@@ -296,12 +337,9 @@ pub fn run(host: Host) {
         row_title(view, "Phone shows:", 200.0);
         let mode = msg![msg![class(c"NSPopUpButton"), "alloc"; Id], "initWithFrame:pullsDown:",
             Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 } => Rect, 0 => i8; Id];
-        for title in ["The same as this Mac", "An extra display"] {
-            msg![mode, "addItemWithTitle:", string(title) => Id; ()];
-        }
         msg![mode, "setTarget:", controller => Id; ()];
         msg![mode, "setAction:", selector(c"modeChanged:") => Sel; ()];
-        place(view, mode, VALUE_X - 3.0, 196.0, 200.0, 26.0);
+        place(view, mode, VALUE_X - 3.0, 196.0, value_w + 3.0, 26.0);
         let mode_note = label(view, "", 11.0, true, VALUE_X, 226.0, value_w, 32.0);
 
         let permission = |title: &str, action: &std::ffi::CStr, top: f64| {
@@ -320,6 +358,7 @@ pub fn run(host: Host) {
         let _ = WINDOW.set(Window {
             host, phone, phone_hint, mode, mode_note, capture, control, footer,
             mode_busy: AtomicBool::new(false),
+            mode_entries: Mutex::new(Vec::new()),
             mode_error: Mutex::new(None),
             last_stats: Mutex::new(None),
         });

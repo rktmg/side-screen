@@ -23,6 +23,19 @@ extern "C" {
     static kCFBooleanFalse: CFTypeRef;
 }
 
+/// Run this thread's event loop for about `seconds`. macOS only refreshes a
+/// program's view of the displays while its main thread does this.
+pub fn run_event_loop(seconds: f64) {
+    extern "C" {
+        fn CFRunLoopRunInMode(mode: CFTypeRef, seconds: f64, return_after_source: u8) -> i32;
+        static kCFRunLoopDefaultMode: CFTypeRef;
+    }
+    const FINISHED: i32 = 1; // nothing to wait for
+    if unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 0) } == FINISHED {
+        std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+    }
+}
+
 /// An owned CoreFoundation reference.
 pub struct Cf(CFTypeRef);
 

@@ -81,6 +81,12 @@ impl VideoOutput {
         }
     }
 
+    /// What is being captured has changed: ask for a new `start`. The phone
+    /// stays connected.
+    pub fn restart(&self) {
+        let _ = self.tx.send(Event::Restart);
+    }
+
     /// The pipeline stopped working; ends the session.
     pub fn failed(&self, reason: String) {
         let _ = self.tx.send(Event::VideoFailed(reason));
