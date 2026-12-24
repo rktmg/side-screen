@@ -809,7 +809,7 @@ mod tests {
         let mut b = Vec::new();
         b.extend_from_slice(b"SSRN");
         b.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-        b.push(MessageKind::Hello as u8);
+        b.push(MessageKind::Ping as u8);
         b.extend_from_slice(&(MAX_CONTROL_FRAME as u32 + 1).to_be_bytes());
         assert!(matches!(read_frame(&mut b.as_slice()), Err(ProtocolError::FrameTooLarge(_))));
     }
