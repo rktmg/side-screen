@@ -19,8 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-/// Encoded frames allowed to wait for the cable before capture skips frames.
-const MAX_QUEUED_FRAMES: usize = 3;
+/// Encoded frames that may be on their way (not yet confirmed by the phone)
+/// before capture skips frames. This bounds the delay on a slow phone: without
+/// it, socket buffers would fill with seconds of old video.
+const MAX_FRAMES_IN_FLIGHT: usize = 4;
 
 // ── What the platform provides ────────────────────────────────────────────
 
@@ -50,14 +52,14 @@ pub trait Platform: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct VideoOutput {
     tx: mpsc::Sender<Event>,
-    queued: Arc<AtomicUsize>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl VideoOutput {
-    /// True while the cable cannot keep up. Skip capturing (not encoding!)
+    /// True while the cable or the phone cannot keep up. Skip capturing (not encoding!)
     /// while this holds: dropping an encoded frame would corrupt later ones.
     pub fn congested(&self) -> bool {
-        self.queued.load(Ordering::Acquire) >= MAX_QUEUED_FRAMES
+        self.in_flight.load(Ordering::Acquire) >= MAX_FRAMES_IN_FLIGHT
     }
 
     /// Parameter sets; must precede the first keyframe that uses them.
@@ -66,9 +68,9 @@ impl VideoOutput {
     }
 
     pub fn frame(&self, frame: EncodedFrame) {
-        self.queued.fetch_add(1, Ordering::AcqRel);
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
         if self.tx.send(Event::Frame(frame)).is_err() {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -104,6 +106,8 @@ enum Event {
     Frame(EncodedFrame),
     VideoFailed(String),
     Pong(Vec<u8>),
+    /// The phone received everything up to this sequence number.
+    Ack(u64),
     ResetRequested,
     /// The reading side ended: `Ok` after a Goodbye.
     PeerGone(Result<()>),
@@ -299,7 +303,7 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>) -> Result<()> {
     shared.diagnostics.reconnected();
 
     let (tx, rx) = mpsc::channel();
-    let queued = Arc::new(AtomicUsize::new(0));
+    let mut progress = Progress { sent: 0, acked: 0, in_flight: Arc::new(AtomicUsize::new(0)) };
     let input = shared.platform.input();
     let reader = {
         let tx = tx.clone();
@@ -311,7 +315,7 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>) -> Result<()> {
     shared.restart.set(Some(tx.clone()));
 
     let result = loop {
-        let output = VideoOutput { tx: tx.clone(), queued: Arc::clone(&queued) };
+        let output = VideoOutput { tx: tx.clone(), in_flight: Arc::clone(&progress.in_flight) };
         let video = match shared.platform.start(output) {
             Ok(v) => v,
             Err(e) => {
@@ -319,12 +323,12 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>) -> Result<()> {
                 break Err(e);
             }
         };
-        let outcome = stream_loop(&mut sender, video.as_ref(), &rx, &queued, &shared.diagnostics);
+        let outcome = stream_loop(&mut sender, video.as_ref(), &rx, &mut progress, &shared.diagnostics);
         drop(video);
         match outcome {
             Ok(Outcome::Ended) => break Ok(()),
             Ok(Outcome::Restart) => {
-                if let Some(end) = discard_old_video(&rx, &queued) {
+                if let Some(end) = discard_old_video(&rx, &mut progress) {
                     break end;
                 }
             }
@@ -350,14 +354,35 @@ fn send_error(sender: &mut Sender, code: &str, message: &str) -> Result<()> {
     Ok(())
 }
 
+/// Frame accounting for one session; survives video restarts.
+struct Progress {
+    sent: u64,
+    acked: u64,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Progress {
+    /// A frame that will never be confirmed.
+    fn dropped(&self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn on_ack(&mut self, sequence: u64) {
+        // Ignore nonsense from a faulty phone instead of underflowing.
+        if sequence > self.acked && sequence <= self.sent {
+            self.in_flight.fetch_sub((sequence - self.acked) as usize, Ordering::AcqRel);
+            self.acked = sequence;
+        }
+    }
+}
+
 /// Forget frames of a pipeline that has been stopped. Returns the ending if
 /// the phone left meanwhile.
-fn discard_old_video(rx: &mpsc::Receiver<Event>, queued: &AtomicUsize) -> Option<Result<()>> {
+fn discard_old_video(rx: &mpsc::Receiver<Event>, progress: &mut Progress) -> Option<Result<()>> {
     while let Ok(event) = rx.try_recv() {
         match event {
-            Event::Frame(_) => {
-                queued.fetch_sub(1, Ordering::AcqRel);
-            }
+            Event::Frame(_) => progress.dropped(),
+            Event::Ack(n) => progress.on_ack(n),
             Event::PeerGone(end) => return Some(end),
             _ => {}
         }
@@ -390,6 +415,10 @@ fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &mpsc::S
             }
             MessageKind::Ping => Event::Pong(payload),
             MessageKind::StreamReset => Event::ResetRequested,
+            MessageKind::FrameAck => match payload.as_slice().try_into() {
+                Ok(n) => Event::Ack(u64::from_be_bytes(n)),
+                Err(_) => bail!("malformed FrameAck"),
+            },
             MessageKind::Goodbye => return Ok(()),
             MessageKind::Pong => continue,
             other => {
@@ -407,7 +436,7 @@ fn stream_loop(
     sender: &mut Sender,
     video: &dyn VideoStream,
     rx: &mpsc::Receiver<Event>,
-    queued: &AtomicUsize,
+    progress: &mut Progress,
     diagnostics: &Diagnostics,
 ) -> Result<Outcome> {
     let format = video.format();
@@ -425,7 +454,6 @@ fn stream_loop(
 
     let mut codec_config: Option<CodecConfig> = None;
     let mut config_sent = false;
-    let mut sequence = 0u64;
     let mut next_ping = Instant::now() + PING_INTERVAL;
 
     loop {
@@ -442,6 +470,7 @@ fn stream_loop(
             Ok(Event::Pong(payload)) => {
                 sender.send(MessageKind::Pong, &payload)?;
             }
+            Ok(Event::Ack(n)) => progress.on_ack(n),
             Ok(Event::ResetRequested) => {
                 info!("Phone asked for a fresh stream");
                 config_sent = false;
@@ -452,15 +481,15 @@ fn stream_loop(
                 config_sent = false;
             }
             Ok(Event::Frame(frame)) => {
-                // Counted as queued until it has really been written.
-                let sent = send_frame(sender, &frame, codec_config.as_ref(), &mut config_sent, &mut sequence);
-                queued.fetch_sub(1, Ordering::AcqRel);
-                match sent? {
+                match send_frame(sender, &frame, codec_config.as_ref(), &mut config_sent, &mut progress.sent)? {
                     Some(bytes) => {
                         diagnostics.bytes_sent(bytes as u64);
                         diagnostics.frame_encoded();
                     }
-                    None => diagnostics.frame_dropped(),
+                    None => {
+                        progress.dropped();
+                        diagnostics.frame_dropped();
+                    }
                 }
             }
         }

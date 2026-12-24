@@ -21,6 +21,7 @@ struct FakeMac {
     input: mpsc::Sender<InputEvent>,
     released: Arc<AtomicBool>,
     frame_size: usize,
+    produced: Arc<AtomicUsize>,
 }
 struct FakeVideo {
     keyframe: Arc<AtomicBool>,
@@ -45,7 +46,7 @@ impl Platform for FakeMac {
     fn host_name(&self) -> String { "Test Mac".into() }
     fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
         let (keyframe, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (k, s, size) = (Arc::clone(&keyframe), Arc::clone(&stop), self.frame_size);
+        let (k, s, size, produced) = (Arc::clone(&keyframe), Arc::clone(&stop), self.frame_size, Arc::clone(&self.produced));
         std::thread::spawn(move || {
             let mut n = 0u64;
             while !s.load(Ordering::Acquire) {
@@ -56,6 +57,7 @@ impl Platform for FakeMac {
                     bytes[..8].copy_from_slice(&n.to_be_bytes());
                     out.frame(EncodedFrame { timestamp_micros: n, sequence: n, keyframe: key, format: FORMAT, bytes });
                     n += 1;
+                    produced.store(n as usize, Ordering::Release);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -74,6 +76,7 @@ struct Host {
     released: Arc<AtomicBool>,
     active: Arc<ActiveDevice>,
     restart: Restart,
+    produced: Arc<AtomicUsize>,
 }
 
 fn start_host(frame_size: usize) -> Host {
@@ -84,12 +87,13 @@ fn start_host(frame_size: usize) -> Host {
     let (tx, input) = mpsc::channel();
     let released = Arc::new(AtomicBool::new(false));
     let active = Arc::new(ActiveDevice::default());
-    let mac = FakeMac { input: tx, released: Arc::clone(&released), frame_size };
+    let produced = Arc::new(AtomicUsize::new(0));
+    let mac = FakeMac { input: tx, released: Arc::clone(&released), frame_size, produced: Arc::clone(&produced) };
     let a = Arc::clone(&active);
     let restart = Restart::default();
     let r = restart.clone();
     std::thread::spawn(move || serve(listener, mac, pairing, Arc::new(Diagnostics::default()), a, r));
-    Host { addr, code, input, released, active, restart }
+    Host { addr, code, input, released, active, restart, produced }
 }
 
 fn other_code(code: &str) -> String {
@@ -104,6 +108,10 @@ struct Sink<'a> {
     fail_at: Option<usize>,
     size: usize,
     count: &'a AtomicUsize,
+    delay: Duration,
+    /// Largest number of frames the host was ahead of this decoder.
+    produced: Option<Arc<AtomicUsize>>,
+    max_lag: usize,
 }
 impl VideoSink for Sink<'_> {
     fn configure(&mut self, c: &VideoConfig, codec: Codec, annexb: &[u8]) -> Result<()> {
@@ -121,6 +129,10 @@ impl VideoSink for Sink<'_> {
             Some(prev) => assert_eq!(ts, prev + 1, "no frame may be lost"),
         }
         self.last = Some(ts);
+        std::thread::sleep(self.delay);
+        if let Some(p) = &self.produced {
+            self.max_lag = self.max_lag.max(p.load(Ordering::Acquire).saturating_sub(ts as usize));
+        }
         self.frames += 1;
         self.count.fetch_add(1, Ordering::Release);
         if self.fail_at == Some(self.frames) { sidescreen_base::bail!("simulated decoder error"); }
@@ -133,7 +145,7 @@ fn run_client(host: &Host, fail_at: Option<usize>, size: usize, until: usize) ->
     assert_eq!(conn.host_name, "Test Mac");
     let remote = conn.remote.clone();
     let count = AtomicUsize::new(0);
-    let mut sink = Sink { configured: 0, frames: 0, last: None, fail_at, size, count: &count };
+    let mut sink = Sink { configured: 0, frames: 0, last: None, fail_at, size, count: &count, delay: Duration::ZERO, produced: None, max_lag: 0 };
     let (active, count, remote) = (&host.active, &count, &remote);
     std::thread::scope(|s| {
         s.spawn(move || {
@@ -200,6 +212,29 @@ fn switching_displays_restarts_the_video_in_place() {
     // `Sink` asserts that every restart begins with a keyframe.
     let (configured, _) = run_client(&host, None, 2_000, 250);
     assert!(configured >= 3, "configured {configured} times");
+}
+
+/// A slow phone must see recent pictures, not a growing backlog, and
+/// disconnecting must not wait for old frames.
+#[test]
+fn slow_decoder_does_not_build_up_delay() {
+    let host = start_host(1_000);
+    let conn = connect(host.addr, &host.code, "Slow", "t").unwrap();
+    let remote = conn.remote.clone();
+    let count = AtomicUsize::new(0);
+    let mut sink = Sink {
+        configured: 0, frames: 0, last: None, fail_at: None, size: 1_000, count: &count,
+        delay: Duration::from_millis(20), produced: Some(Arc::clone(&host.produced)), max_lag: 0,
+    };
+    let stopped = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        remote.disconnect();
+        Instant::now()
+    });
+    conn.run(&mut sink).unwrap();
+    assert!(stopped.join().unwrap().elapsed() < Duration::from_millis(300));
+    assert!(sink.frames > 20);
+    assert!(sink.max_lag <= 6, "phone was {} frames behind", sink.max_lag);
 }
 
 #[test]

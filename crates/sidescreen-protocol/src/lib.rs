@@ -54,6 +54,8 @@ pub enum MessageKind {
     /// Codec parameter sets (SPS/PPS, plus VPS for HEVC) in Annex-B form.
     /// Payload: [codec u8 (1=H264, 2=H265)][Annex-B bytes].
     CodecConfig     = 17,
+    /// Phone -> Mac after each complete video frame. Payload: [sequence u64].
+    FrameAck        = 18,
 }
 
 impl TryFrom<u8> for MessageKind {
@@ -66,6 +68,7 @@ impl TryFrom<u8> for MessageKind {
             10 => Self::DisplayInfo, 11 => Self::InputAck, 12 => Self::StreamStarted,
             13 => Self::StreamStopped, 14 => Self::PairingRequired, 15 => Self::StreamReset,
             16 => Self::PairingConfirm, 17 => Self::CodecConfig,
+            18 => Self::FrameAck,
             _  => return Err(ProtocolError::UnknownKind(v)),
         })
     }
@@ -815,10 +818,10 @@ mod tests {
     }
     #[test]
     fn new_kinds_roundtrip() {
-        for k in [MessageKind::PairingConfirm, MessageKind::CodecConfig] {
+        for k in [MessageKind::PairingConfirm, MessageKind::CodecConfig, MessageKind::FrameAck] {
             assert_eq!(MessageKind::try_from(k as u8).unwrap(), k);
         }
-        assert!(MessageKind::try_from(18).is_err());
+        assert!(MessageKind::try_from(19).is_err());
     }
     #[test]
     fn codec_config_roundtrip() {

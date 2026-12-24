@@ -26,6 +26,7 @@ pub trait VideoSink {
 enum Outgoing {
     Input(InputEvent),
     Pong(Vec<u8>),
+    FrameAck(u64),
     Reset(String),
     Stop,
 }
@@ -136,7 +137,7 @@ impl Connection {
                     let _ = sender.stream.shutdown(Shutdown::Both);
                 })?;
 
-            let result = read_loop(&mut receiver, sink, &remote);
+            let result = read_loop(&mut receiver, sink, &remote, user_stopped);
             // A read error after the user pressed "disconnect" is expected.
             let user_stopped = user_stopped.load(Ordering::Acquire);
             remote.disconnect();
@@ -157,6 +158,7 @@ fn write_loop(sender: &mut Sender, outgoing: &mpsc::Receiver<Outgoing>) -> bool 
                 let _ = sender.send(MessageKind::Goodbye, &[]);
                 return true;
             }
+            Ok(Outgoing::FrameAck(n)) => sender.send(MessageKind::FrameAck, &n.to_be_bytes()),
             Ok(Outgoing::Pong(p)) => sender.send(MessageKind::Pong, &p),
             Ok(Outgoing::Input(ev)) => json_payload(&ev)
                 .map_err(Into::into)
@@ -179,7 +181,7 @@ struct VideoState {
     decoder_ready: bool,
 }
 
-fn read_loop(receiver: &mut Receiver, sink: &mut dyn VideoSink, remote: &Remote) -> Result<()> {
+fn read_loop(receiver: &mut Receiver, sink: &mut dyn VideoSink, remote: &Remote, stopped: &AtomicBool) -> Result<()> {
     let mut video = VideoState {
         config: None,
         receiver: VideoStreamReceiver::new(),
@@ -188,6 +190,10 @@ fn read_loop(receiver: &mut Receiver, sink: &mut dyn VideoSink, remote: &Remote)
     };
     let mut last = Instant::now();
     loop {
+        // Data that was already received can still be read after a shutdown.
+        if stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let Some((kind, payload)) = receiver.recv().context("Connection lost")? else {
             if last.elapsed() > PEER_SILENCE_LIMIT {
                 bail!("The Mac stopped responding");
@@ -213,7 +219,13 @@ fn read_loop(receiver: &mut Receiver, sink: &mut dyn VideoSink, remote: &Remote)
                 video.decoder_ready = true;
             }
             MessageKind::VideoFrame => {
-                if let Err(e) = video.on_chunk(&payload, sink) {
+                let result = video.on_chunk(&payload, sink);
+                // Confirm every frame, decoded or not: the Mac waits for it.
+                // Blocking is fine here, it only slows the Mac down.
+                if let Some(n) = last_chunk_of(&payload) {
+                    let _ = remote.tx.send(Outgoing::FrameAck(n));
+                }
+                if let Err(e) = result {
                     warn!("video: {e}; requesting a fresh stream");
                     video.receiver.on_reset();
                     video.assembler.reset();
@@ -234,6 +246,13 @@ fn read_loop(receiver: &mut Receiver, sink: &mut dyn VideoSink, remote: &Remote)
             other => warn!("unexpected {other:?} from the Mac"),
         }
     }
+}
+
+/// Sequence number if this chunk completes a frame.
+fn last_chunk_of(payload: &[u8]) -> Option<u64> {
+    let header = VideoFrameHeader::decode(payload).ok()?;
+    let chunk = VideoChunkHeader::decode(&payload[VideoFrameHeader::WIRE_LEN..]).ok()?;
+    (chunk.index + 1 == chunk.count).then_some(header.sequence)
 }
 
 impl VideoState {

@@ -65,11 +65,20 @@ stdbuf -oL target/release/examples/replay 482915 "$OUT/video.h264" 1920 1080 30 
 adb reverse tcp:54321 tcp:54321
 
 adb shell am start -W -n com.sidescreen.client/android.app.NativeActivity
-sleep 5; shot 1-start
+wait_screen 1-start start
 
+# Slow emulators need time: poll until the expected screen is there.
+wait_screen() { # name, expected
+    for _ in $(seq 20); do
+        shot "$1"
+        [[ "$(ffmpeg -hide_banner -i "$OUT/$1.png" -i "$OUT/expected/$2.ppm" -lavfi "[0]format=rgb24[a];[1]format=rgb24[b];[a][b]ssim" -f null - 2>&1 | grep -oE 'All:[0-9.]+' | cut -c5-)" > 0.99 ]] && return
+        sleep 1
+    done
+    fail "$1: '$2' never appeared"
+}
 type_code() { for d in $(sed 's/./& /g' <<<"$1"); do adb shell input keyevent $((7 + d)); done; }
 type_code 111111; sleep 1; shot 2-typed
-adb shell input keyevent 66; sleep 4; shot 3-wrong-code
+adb shell input keyevent 66; wait_screen 3-wrong-code wrong-code
 type_code 482915; adb shell input keyevent 66
 sleep 6; shot 4-streaming
 sleep 1; shot 5-streaming-later
@@ -91,7 +100,7 @@ cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video do
 read -r X Y <<<"$(awk "BEGIN{s=$W/960; if ($H/440 < s) s=$H/440; print int(($W-960*s)/2+378*s), int(($H-440*s)/2+266*s)}")"
 adb shell input tap $X $Y
 for _ in $(seq 20); do adb logcat -d | grep -q 'Session ended' && break; sleep 1; done
-sleep 2; shot 8-disconnected
+wait_screen 8-disconnected disconnected
 same_screen 1-start start 0.99
 same_screen 3-wrong-code wrong-code 0.99
 shows_video 4-streaming
