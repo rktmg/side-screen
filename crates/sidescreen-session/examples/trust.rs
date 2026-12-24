@@ -14,7 +14,9 @@ fn main() -> Result<()> {
         sidescreen_base::bail!("usage: trust <mac directory> <phone directory>");
     };
     let phone = Identity::load_or_create(&Path::new(phone).join("identity.json"))?;
-    TrustStore::open(&Path::new(mac).join("trusted.json")).trust(phone.public(), "Test phone")?;
+    let mac = Path::new(mac);
+    let owner = Identity::load_or_create(&mac.join("identity.json"))?;
+    TrustStore::open(&mac.join("trusted.json"), &owner).trust(phone.public(), "Test phone")?;
     println!("{} is trusted", phone.public());
     Ok(())
 }

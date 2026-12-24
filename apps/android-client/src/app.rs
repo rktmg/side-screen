@@ -2,6 +2,7 @@
 
 use crate::ffi::*;
 use crate::gl::{system_font, Renderer};
+use crate::keystore::{private_directory, Keystore};
 use crate::video::{FrameSource, Picture, Player};
 use crate::system::Environment;
 use crate::{Glue, Looper, Resources};
@@ -10,7 +11,7 @@ use sidescreen_base::{info, warn, Error};
 use sidescreen_input::fit_viewport;
 use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT};
 use sidescreen_security::trust::Comparison;
-use sidescreen_security::{Identity, PublicKey, TrustStore};
+use sidescreen_security::{Identity, Kept, PublicKey, TrustStore};
 use sidescreen_session::client::{self, connect, Cancel, Failure, HostInfo, Me, Problem, Remote};
 use sidescreen_session::discovery::{self, Do, Macs, Phase};
 use sidescreen_ui::{Action, Back, Canvas, Direction, Font, Mac, Missing, Rect, Screen, Status, Tone, Touch, Ui};
@@ -179,21 +180,33 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
 }
 
 /// This phone's key and the Macs it trusts, from the app's private directory.
+/// If they cannot be read or kept now, everything works, but the Mac asks again
+/// after the next start. The files are not touched then.
 fn open_identity(activity: *mut ANativeActivity) -> (Me, Arc<TrustStore>) {
     // Safety: the activity outlives this thread, and the path never changes.
-    let dir = unsafe {
+    let files = unsafe {
         let p = (*activity).internal_data_path;
         (!p.is_null()).then(|| PathBuf::from(OsStr::from_bytes(CStr::from_ptr(p).to_bytes())))
     };
-    let (identity, trusted) = match &dir {
-        Some(d) => (Identity::load_or_create(&d.join("identity.json")), TrustStore::open(&d.join("trusted.json"))),
-        None => (Err(Error::new("no directory for the app's data")), TrustStore::in_memory()),
+    let no_backup = unsafe { private_directory(activity) };
+    if let (Some(old), Some(new)) = (&files, &no_backup) {
+        // Test versions kept them where Android 12 could transfer them.
+        for name in ["identity.json", "trusted.json"] {
+            if old != new && std::fs::remove_file(old.join(name)).is_ok() {
+                warn!("removed an unprotected {name}");
+            }
+        }
+    }
+    let (identity, trusted) = match no_backup.or(files) {
+        Some(d) => match Identity::load_or_create_in(&d.join("identity.json"), &Keystore(activity)) {
+            (identity, Kept::Temporary) => (identity, TrustStore::in_memory()),
+            (identity, _) => {
+                let trusted = TrustStore::open(&d.join("trusted.json"), &identity);
+                (identity, trusted)
+            }
+        },
+        None => (Identity::generate(), TrustStore::in_memory()),
     };
-    let identity = identity.unwrap_or_else(|e| {
-        // Works, but the Mac asks again after every start.
-        warn!("{e}");
-        Identity::generate()
-    });
     info!("This phone is {}, trusted Macs: {}", identity.public(), trusted.list().len());
     (Me { identity, name: device_name(), app_version: env!("CARGO_PKG_VERSION").into() }, Arc::new(trusted))
 }

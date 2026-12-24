@@ -11,6 +11,7 @@ mod app;
 mod ffi;
 mod gl;
 mod jni;
+mod keystore;
 mod system;
 mod video;
 

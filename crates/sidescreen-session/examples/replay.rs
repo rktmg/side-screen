@@ -94,10 +94,9 @@ fn main() -> Result<()> {
     };
     let mac = FileMac { params, units: Arc::new(units), format };
     let dir = std::path::Path::new(dir);
-    let security = Arc::new(Security::new(
-        Identity::load_or_create(&dir.join("identity.json"))?,
-        TrustStore::open(&dir.join("trusted.json")),
-    ));
+    let identity = Identity::load_or_create(&dir.join("identity.json"))?;
+    let trusted = TrustStore::open(&dir.join("trusted.json"), &identity);
+    let security = Arc::new(Security::new(identity, trusted));
     let approvals = Arc::clone(&security.approvals);
     std::thread::spawn(move || {
         let mut shown = 0;

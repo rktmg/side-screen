@@ -357,7 +357,9 @@ fn trust_survives_restarting_the_mac_app() {
     let dir = std::env::temp_dir().join(format!("sidescreen-restart-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let open = || {
-        Security::new(Identity::load_or_create(&dir.join("identity.json")).unwrap(), TrustStore::open(&dir.join("trusted.json")))
+        let identity = Identity::load_or_create(&dir.join("identity.json")).unwrap();
+        let trusted = TrustStore::open(&dir.join("trusted.json"), &identity);
+        Security::new(identity, trusted)
     };
     let me = stranger("p");
     let first = open();

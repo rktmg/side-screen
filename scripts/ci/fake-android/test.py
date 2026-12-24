@@ -77,17 +77,19 @@ def wait(condition, seconds):
 
 
 class Phone:
-    def __init__(self, name, data=None, w=1080, h=2400, density=2.625, font=1.0, cutout=(0, 0, 0, 0), reader=0, api=28):
+    def __init__(self, name, data=None, w=1080, h=2400, density=2.625, font=1.0, cutout=(0, 0, 0, 0), reader=0, api=28, keystore="ok"):
         self.name, self.settings = name, (density, font, *cutout)
         self.log = []
         private = os.path.join(DATA, "phone-" + (data or name))
-        os.makedirs(private, exist_ok=True)
+        for d in ("files", "no_backup"):  # as Android makes them
+            os.makedirs(os.path.join(private, d), exist_ok=True)
         self.p = subprocess.Popen([FAKE, APP, private], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         children.append(self.p)
         # Two pipes: the app's log lines would otherwise mix with the answers.
         for pipe in (self.p.stdout, self.p.stderr):
             threading.Thread(target=self.read, args=(pipe,), daemon=True).start()
         self.do(f"api {api}")
+        self.do(f"keystore {keystore}")
         self.do("settings " + " ".join(map(str, self.settings)) + f" {reader}")
         self.size(w, h)
         self.do("start")
@@ -309,6 +311,90 @@ def refusals():
     result(not os.path.exists(trusted), f"{name}: nobody was remembered")
 
 
+def identity(phone):
+    """The key the app says it has, and how many Macs it trusts."""
+    line = next(l for l in phone.log if "This phone is" in l)
+    return line.split("This phone is ")[1].split(",")[0], int(line.split()[-1])
+
+
+def storage():
+    """The phone's key: kept by the Keystore, and never lost by accident."""
+    name = "storage"
+    start = lambda **more: Phone(name, **more)
+    path = lambda f, d="no_backup": os.path.join(DATA, "phone-" + name, d, f)
+    key = lambda: open(path("identity.json"), "rb").read()
+
+    phone, mac = start(), Mac(name)
+    first, _ = identity(phone)
+    phone.shows("new")
+    phone.tap("new", "mac")
+    phone.render(mac.number())
+    phone.shows("number")
+    phone.tap("number", "matches")
+    mac.answer(True)
+    result(mac.saw("STREAMING"), f"{name}: trusted")
+    phone.end()
+    mac.kill()
+
+    # An app from before kept them where Android 12 could copy them.
+    for f in ("identity.json", "trusted.json"):
+        open(path(f, "files"), "w").write("old")
+    phone = start()
+    result(identity(phone) == (first, 1), f"{name}: the same after a restart")
+    result(not os.listdir(path("", "files")), f"{name}: unprotected files are removed")
+    phone.end()
+
+    saved = key()
+    phone = start(keystore="locked")
+    temporary, trusted = identity(phone)
+    result(temporary != first and trusted == 0, f"{name}: works while the Keystore does not answer, trusting nobody")
+    phone.shows("no-cable")
+    phone.end()
+    result(key() == saved, f"{name}: and leaves the key alone")
+    phone = start()
+    result(identity(phone) == (first, 1), f"{name}: all is back once the Keystore answers")
+    phone.end()
+
+    # All files on another phone, whose Keystore has another key or none.
+    keystore_key = os.path.join(DATA, "phone-" + name + ".keystore")
+    os.rename(keystore_key, keystore_key + "-old")
+    phone = start()
+    second, trusted = identity(phone)
+    result(second != first and trusted == 0, f"{name}: files copied to another phone give it a new key and no trust")
+    phone.end()
+    open(path("identity.json"), "wb").write(saved)
+    phone = start()
+    third, trusted = identity(phone)
+    result(third not in (first, second) and trusted == 0, f"{name}: also if it has a key of its own")
+    phone.end()
+
+    open(path("identity.json"), "w").write("{ damaged")
+    phone = start()
+    fourth, trusted = identity(phone)
+    result(fourth != third and trusted == 0, f"{name}: a damaged file is replaced")
+    phone.end()
+    phone = start()
+    result(identity(phone)[0] == fourth, f"{name}: by one that lasts")
+    phone.end()
+    phone = start(keystore="invalid")
+    fifth, _ = identity(phone)
+    phone.end()
+    result(fifth != fourth and b"private_key" not in key(), f"{name}: an invalidated Keystore key is replaced")
+    phone = start()
+    result(identity(phone)[0] == fifth, f"{name}: for good")
+    phone.end()
+
+    # A phone without a working Keystore: still private, sealed when possible.
+    shutil.rmtree(path("")); os.remove(keystore_key)
+    phone = start(keystore="none")
+    plain, _ = identity(phone)
+    phone.end()
+    result(os.stat(path("identity.json")).st_mode & 0o777 == 0o600, f"{name}: without a Keystore the file is at least private")
+    phone = start()
+    result(identity(phone)[0] == plain and b"private_key" not in key(), f"{name}: and sealed as soon as there is one")
+    phone.end()
+
+
 def changes():
     name = "changes"
     phone = Phone(name, w=1920, h=1080)
@@ -423,11 +509,18 @@ whole_visit("portrait", w=1080, h=2400)
 whole_visit("landscape", w=2400, h=1080)
 whole_visit("small-large-text", w=720, h=1280, density=2.0, font=1.3, cutout=(0, 48, 0, 0))
 refusals()
+storage()
 changes()
 screen_reader()
-for d in os.listdir(DATA):
-    for f in os.listdir(os.path.join(DATA, d)):
-        mode = os.stat(os.path.join(DATA, d, f)).st_mode & 0o777
-        result(mode == 0o600, f"{d}/{f} is private")
+for directory, _, files in os.walk(DATA):
+    for f in files:
+        path = os.path.join(directory, f)
+        name = os.path.relpath(path, DATA)
+        if ".keystore" in name:
+            continue  # not the app's; Android keeps these keys itself
+        result(os.stat(path).st_mode & 0o777 == 0o600, f"{name} is private")
+        if name.startswith("phone-") and os.sep in name:
+            result(os.sep + "no_backup" + os.sep in name, f"{name} is not backed up")
+            result(b"private_key" not in open(path, "rb").read(), f"{name} has no readable key")
 print(f"{failures} failures")
 sys.exit(failures > 0)

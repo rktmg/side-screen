@@ -46,10 +46,9 @@ pub struct Host {
 
 fn start_host() -> Result<Host> {
     let data = settings_dir()?;
-    let security = Arc::new(Security::new(
-        Identity::load_or_create(&data.join("identity.json"))?,
-        TrustStore::open(&data.join("trusted.json")),
-    ));
+    let identity = Identity::load_or_create(&data.join("identity.json"))?;
+    let trusted = TrustStore::open(&data.join("trusted.json"), &identity);
+    let security = Arc::new(Security::new(identity, trusted));
     info!("This Mac is {}, trusted phones: {}", security.identity.public(), security.trusted.list().len());
     let login = std::env::var_os("HOME").zip(std::env::current_exe().ok());
     let host = Host {

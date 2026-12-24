@@ -22,7 +22,7 @@
 mod identity;
 pub mod trust;
 
-pub use identity::{Identity, PublicKey};
+pub use identity::{Identity, Kept, PublicKey, Vault, VaultError};
 pub use trust::{Peer, TrustStore};
 
 use sidescreen_base::random_bytes;

@@ -174,23 +174,27 @@ void AMediaFormat_setBuffer(void *f, const char *n, const void *d, size_t s) { (
 
 /* ── Java ────────────────────────────────────────────────────────────── */
 static float density = 2.625, font_scale = 1; static int cut[4], reader_on, api = 28;
-typedef struct Obj { char cls[48]; char text[256]; int v[4]; struct Obj *child[64], *place; int n; } Obj;
-typedef struct { char name[48], sig[128]; } Id;
+typedef struct Obj { char cls[80]; char text[256]; int v[4]; struct Obj *child[64], *place; int n; uint8_t bytes[512]; } Obj;
+typedef struct { char name[48], sig[160]; } Id;
 typedef union { int i; int64_t j; void *l; } Val;
-static int exception, frame_depth, globals; static Obj *container;
+static __thread const char *exception; static __thread Obj *thrown; static __thread int frame_depth, attached; static int globals; static Obj *container;
 static Obj *make(const char *c) { Obj *o = calloc(1, sizeof *o); snprintf(o->cls, sizeof o->cls, "%s", c); return o; }
-#define JAVA CHECK(pthread_equal(pthread_self(), ui_thread) && frame_depth > 0 && !exception)
+#define HAS_JAVA (pthread_equal(pthread_self(), ui_thread) || attached)
+#define JAVA CHECK(HAS_JAVA && frame_depth > 0 && !exception)
+static void *throw(const char *c) { exception = c; return NULL; }
+static void *occurred(void *e) { (void)e; CHECK(exception); return thrown = make(exception); }
+static uint8_t instance_of(void *e, Obj *o, Obj *c) { (void)e; JAVA; return !strcmp(o->cls, c->cls); }
 static void *find_class(void *e, const char *n) { (void)e; JAVA; return make(n); }
-static void clear(void *e) { (void)e; exception = 0; }
-static uint8_t check(void *e) { (void)e; return exception; }
-static int push(void *e, int n) { (void)e; (void)n; CHECK(pthread_equal(pthread_self(), ui_thread)); frame_depth++; return 0; }
+static void clear(void *e) { (void)e; exception = NULL; }
+static uint8_t check(void *e) { (void)e; return exception != NULL; }
+static int push(void *e, int n) { (void)e; (void)n; CHECK(HAS_JAVA); frame_depth++; return 0; }
 static void *pop(void *e, void *r) { (void)e; CHECK(!exception && frame_depth > 0); frame_depth--; return r; }
 static void *keep(void *e, void *o) { (void)e; JAVA; globals++; return o; }
 static void drop_global(void *e, void *o) { (void)e; (void)o; globals--; }
 static void *class_of(void *e, void *o) { (void)e; JAVA; CHECK(o); return o; }
 static void *method_id(void *e, void *c, const char *n, const char *s) {
     (void)e; (void)c; JAVA;
-    if (!strcmp(n, "getDisplayCutout") && api < 28) { exception = 1; return NULL; }
+    if (!strcmp(n, "getDisplayCutout") && api < 28) return throw("java/lang/NoSuchMethodError");
     static const char *known[] = {
         "getWindow()Landroid/view/Window;", "getDecorView()Landroid/view/View;", "setSystemUiVisibility(I)V",
         "getResources()Landroid/content/res/Resources;", "getDisplayMetrics()Landroid/util/DisplayMetrics;",
@@ -200,14 +204,76 @@ static void *method_id(void *e, void *c, const char *n, const char *s) {
         "<init>(Landroid/content/Context;)V", "<init>(II)V", "<init>(III)V", "setMargins(IIII)V",
         "addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V", "removeViewAt(I)V", "getChildAt(I)Landroid/view/View;",
         "setContentDescription(Ljava/lang/CharSequence;)V", "setLayoutParams(Landroid/view/ViewGroup$LayoutParams;)V",
-        "addView(Landroid/view/View;)V", "announceForAccessibility(Ljava/lang/CharSequence;)V", "sendAccessibilityEvent(I)V"};
-    Id *id = calloc(1, sizeof *id); snprintf(id->name, 48, "%s", n); snprintf(id->sig, 128, "%s", s);
-    char full[200]; snprintf(full, 200, "%s%s", n, s);
+        "addView(Landroid/view/View;)V", "announceForAccessibility(Ljava/lang/CharSequence;)V", "sendAccessibilityEvent(I)V",
+        "getNoBackupFilesDir()Ljava/io/File;", "getAbsolutePath()Ljava/lang/String;",
+        "getInstance(Ljava/lang/String;)Ljava/security/KeyStore;", "load(Ljava/security/KeyStore$LoadStoreParameter;)V",
+        "getKey(Ljava/lang/String;[C)Ljava/security/Key;", "getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+        "init(ILjava/security/Key;)V", "init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+        "getIV()[B", "updateAAD([B)V", "doFinal([B)[B", "<init>(I[B)V", "<init>(Ljava/lang/String;I)V",
+        "setBlockModes([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+        "setEncryptionPaddings([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+        "setKeySize(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;", "build()Landroid/security/keystore/KeyGenParameterSpec;",
+        "getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;",
+        "init(Ljava/security/spec/AlgorithmParameterSpec;)V", "generateKey()Ljavax/crypto/SecretKey;"};
+    Id *id = calloc(1, sizeof *id); snprintf(id->name, 48, "%s", n); snprintf(id->sig, 160, "%s", s);
+    char full[240]; snprintf(full, 240, "%s%s", n, s);
     for (size_t i = 0; i < sizeof known / sizeof *known; i++) if (!strcmp(known[i], full)) return id;
     printf("FAKE ANDROID: no such method %s\n", full); fflush(stdout); abort();
 }
+/* The Keystore: its key is a file outside the app's directory. The cipher is a
+ * toy that only behaves like AES-GCM: another key or a changed byte fails. */
+static char private_dir[200], key_file[320]; static char keystore[16] = "ok";
+static uint64_t mix(uint64_t h, const uint8_t *d, int n) { for (int i = 0; i < n; i++) h = (h ^ d[i]) * 0x100000001b3; return h ^ h >> 29; }
+static void toy(Obj *c, const uint8_t *in, uint8_t *out, int n) {
+    for (int i = 0; i < n; i++) { uint8_t k = i; out[i] = in[i] ^ mix(mix(mix(1, c->bytes, 32), c->bytes + 32, 12), &k, 1) >> 24; }
+}
+static void toy_tag(Obj *c, const uint8_t *plain, int n, uint8_t *tag) {
+    for (uint8_t k = 0; k < 2; k++) { uint64_t t = mix(mix(mix(2 + k, c->bytes, 44), (uint8_t *)c->text, strlen(c->text)), plain, n); memcpy(tag + 8 * k, &t, 8); }
+}
+static Obj *read_key(void) { FILE *f = fopen(key_file, "rb"); if (!f) return NULL; Obj *k = make("Key"); CHECK(fread(k->bytes, 1, 32, f) == 32); fclose(f); return k; }
+static void *crypto(Obj *o, Id *m, const Val *a) {
+    const char *n = m->name;
+    CHECK(!pthread_equal(pthread_self(), ui_thread)); /* secure hardware is slow */
+    if (!strcmp(n, "getNoBackupFilesDir")) return make("File");
+    if (!strcmp(n, "getAbsolutePath")) { Obj *t = make("String"); snprintf(t->text, 256, "%s/no_backup", private_dir); return t; }
+    if (!strcmp(n, "getInstance")) {
+        const char *x = ((Obj *)a[0].l)->text;
+        if (strstr(m->sig, "Cipher;")) { CHECK(!strcmp(x, "AES/GCM/NoPadding")); return make("Cipher"); }
+        if (!strcmp(keystore, "none")) return throw("java/security/KeyStoreException");
+        if (strstr(m->sig, "KeyStore;")) { CHECK(!strcmp(x, "AndroidKeyStore")); return make("KeyStore"); }
+        CHECK(!strcmp(x, "AES") && !strcmp(((Obj *)a[1].l)->text, "AndroidKeyStore")); return make("KeyGenerator");
+    }
+    if (!strcmp(n, "getKey")) {
+        CHECK(o->v[0] == 1 && !strcmp(((Obj *)a[0].l)->text, "sidescreen-identity"));
+        return !strcmp(keystore, "locked") ? throw("java/security/UnrecoverableKeyException") : read_key();
+    }
+    if (!strcmp(n, "setBlockModes")) { CHECK(!strcmp(((Obj *)a[0].l)->text, "GCM")); o->v[1] = 1; return o; }
+    if (!strcmp(n, "setEncryptionPaddings")) { CHECK(!strcmp(((Obj *)a[0].l)->text, "NoPadding")); o->v[2] = 1; return o; }
+    if (!strcmp(n, "setKeySize")) { CHECK(a[0].i == 256); o->v[3] = 1; return o; }
+    if (!strcmp(n, "build")) { CHECK(o->v[0] == 3 && o->v[1] && o->v[2] && o->v[3]); return make("Spec"); }
+    if (!strcmp(n, "generateKey")) {
+        CHECK(!strcmp(o->cls, "KeyGenerator") && o->v[0] == 1 && (access(key_file, F_OK) || !strcmp(keystore, "invalid"))); strcpy(keystore, "ok");
+        uint8_t k[32]; FILE *r = fopen("/dev/urandom", "rb"); CHECK(fread(k, 1, 32, r) == 32); fclose(r);
+        FILE *f = fopen(key_file, "wb"); CHECK(f); fwrite(k, 1, 32, f); fclose(f); return read_key();
+    }
+    if (!strcmp(n, "getIV")) { CHECK(o->v[0] == 1); Obj *b = make("[B"); b->n = 12; memcpy(b->bytes, o->bytes + 32, 12); return b; }
+    if (!strcmp(n, "doFinal")) {
+        Obj *in = a[0].l, *out = make("[B"); CHECK(o->text[0]); /* bound to its purpose */
+        if (o->v[0] == 1) { out->n = in->n + 16; toy(o, in->bytes, out->bytes, in->n); toy_tag(o, in->bytes, in->n, out->bytes + in->n); return out; }
+        uint8_t tag[16]; if (in->n < 16) return throw("javax/crypto/AEADBadTagException");
+        out->n = in->n - 16; toy(o, in->bytes, out->bytes, out->n); toy_tag(o, out->bytes, out->n, tag);
+        return memcmp(tag, in->bytes + out->n, 16) ? throw("javax/crypto/AEADBadTagException") : out;
+    }
+    return NULL;
+}
+static int is_crypto(const Id *m) {
+    static const char *names[] = {"getNoBackupFilesDir", "getAbsolutePath", "getInstance", "getKey", "setBlockModes", "setEncryptionPaddings", "setKeySize", "build", "generateKey", "getIV", "doFinal"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) if (!strcmp(names[i], m->name)) return 1;
+    return 0;
+}
 static void *call_object(void *e, Obj *o, Id *m, const Val *a) {
     (void)e; JAVA;
+    if (is_crypto(m)) return crypto(o, m, a);
     if (!strcmp(m->name, "getChildAt")) { CHECK(a[0].i < o->n); return o->child[a[0].i]; }
     if (!strcmp(m->name, "getSystemService")) CHECK(!strcmp(((Obj *)a[0].l)->text, "accessibility"));
     if (!strcmp(m->name, "getDisplayCutout") && !(cut[0] | cut[1] | cut[2] | cut[3])) return NULL;
@@ -217,6 +283,17 @@ static uint8_t call_bool(void *e, Obj *o, Id *m, const Val *a) { (void)e; (void)
 static int call_int(void *e, Obj *o, Id *m, const Val *a) { (void)e; (void)o; (void)a; JAVA; return cut[strstr(m->name, "Left") ? 0 : strstr(m->name, "Top") ? 1 : strstr(m->name, "Right") ? 2 : 3]; }
 static void call_void(void *e, Obj *o, Id *m, const Val *a) {
     (void)e; JAVA;
+    if (!strcmp(m->name, "load")) { CHECK(!a[0].l); o->v[0] = 1; return; }
+    if (!strcmp(m->name, "updateAAD")) { Obj *b = a[0].l; CHECK(b->n > 0 && b->n < 200); memcpy(o->text, b->bytes, b->n); return; }
+    if (!strcmp(m->name, "init") && !strcmp(o->cls, "KeyGenerator")) { CHECK(!strcmp(((Obj *)a[0].l)->cls, "Spec")); o->v[0] = 1; return; }
+    if (!strcmp(m->name, "init")) {
+        Obj *key = a[1].l; CHECK(!strcmp(o->cls, "Cipher") && !strcmp(key->cls, "Key")); o->v[0] = a[0].i;
+        if (!strcmp(keystore, "invalid")) { throw("android/security/keystore/KeyPermanentlyInvalidatedException"); return; }
+        memcpy(o->bytes, key->bytes, 32);
+        if (a[0].i == 1) { CHECK(!strchr(m->sig + 1, 'A') || !strstr(m->sig, "AlgorithmParameterSpec")); FILE *f = fopen("/dev/urandom", "rb"); CHECK(fread(o->bytes + 32, 1, 12, f) == 12); fclose(f); }
+        else { Obj *iv = a[2].l; CHECK(a[0].i == 2 && iv->v[0] == 128); if (iv->n != 12) { throw("java/security/InvalidAlgorithmParameterException"); return; } memcpy(o->bytes + 32, iv->bytes, 12); }
+        return;
+    }
     if (!strcmp(m->name, "addContentView")) { CHECK(!container); container = a[0].l; }
     else if (!strcmp(m->name, "addView")) { CHECK(o == container); Obj *v = a[0].l; CHECK(v->place); o->child[o->n++] = v; }
     else if (!strcmp(m->name, "removeViewAt")) { CHECK(a[0].i == o->n - 1); o->n--; }
@@ -227,12 +304,27 @@ static void call_void(void *e, Obj *o, Id *m, const Val *a) {
     else if (!strcmp(m->name, "sendAccessibilityEvent")) { if (a[0].i == 0x80) { printf("EXPLORES %s\n", o->text); fflush(stdout); } }
     else CHECK(!strcmp(m->name, "setSystemUiVisibility") && a[0].i == 0x1706);
 }
-static void *new_object(void *e, Obj *c, Id *m, const Val *a) { (void)e; JAVA; CHECK(!strcmp(m->name, "<init>")); Obj *o = make(c->cls); if (strstr(m->sig, "II")) { o->v[0] = a[0].i; o->v[1] = a[1].i; if (!strcmp(m->sig, "(III)V")) CHECK(a[2].i == 0x33); } return o; }
+static void *new_object(void *e, Obj *c, Id *m, const Val *a) { (void)e; JAVA; CHECK(!strcmp(m->name, "<init>")); Obj *o = make(c->cls);
+    if (!strcmp(m->sig, "(I[B)V")) { Obj *b = a[1].l; o->v[0] = a[0].i; o->n = b->n; memcpy(o->bytes, b->bytes, b->n); return o; }
+    if (!strcmp(m->sig, "(Ljava/lang/String;I)V")) { CHECK(!strcmp(((Obj *)a[0].l)->text, "sidescreen-identity")); o->v[0] = a[1].i; return o; }
+    if (strstr(m->sig, "II")) { o->v[0] = a[0].i; o->v[1] = a[1].i; if (!strcmp(m->sig, "(III)V")) CHECK(a[2].i == 0x33); } return o; }
 static void *field_id(void *e, void *c, const char *n, const char *s) { (void)e; (void)c; JAVA; CHECK(!strcmp(s, "F")); return strdup(n); }
 static float get_float(void *e, void *o, const char *f) { (void)e; (void)o; JAVA; return !strcmp(f, "density") ? density : font_scale; }
 static void *new_string(void *e, const uint16_t *s, int n) { (void)e; JAVA; Obj *o = make("String"); int k = 0; for (int i = 0; i < n && k < 250; i++) { if (s[i] < 0x80) o->text[k++] = s[i]; else if (s[i] < 0x800) { o->text[k++] = 0xc0 | s[i] >> 6; o->text[k++] = 0x80 | (s[i] & 63); } else o->text[k++] = '?'; } return o; }
-static void *table[235] = {[6] = find_class, [17] = clear, [19] = push, [20] = pop, [21] = keep, [22] = drop_global, [30] = new_object, [31] = class_of, [33] = method_id, [36] = call_object, [39] = call_bool, [51] = call_int, [63] = call_void, [94] = field_id, [102] = get_float, [163] = new_string, [228] = check};
+static int length(void *e, Obj *s) { (void)e; JAVA; return strlen(s->text); }
+static void read_text(void *e, Obj *s, int at, int n, char *out) { (void)e; JAVA; CHECK(at == 0); memcpy(out, s->text, n); out[n] = 0; }
+static int array_length(void *e, Obj *a) { (void)e; JAVA; CHECK(!strcmp(a->cls, "[B")); return a->n; }
+static void *new_array(void *e, int n, Obj *c, Obj *first) { (void)e; JAVA; CHECK(n == 1 && !strcmp(c->cls, "java/lang/String")); return first; }
+static void *new_bytes(void *e, int n) { (void)e; JAVA; CHECK(n >= 0 && n <= 512); Obj *o = make("[B"); o->n = n; return o; }
+static void get_bytes(void *e, Obj *a, int at, int n, uint8_t *out) { (void)e; JAVA; CHECK(at == 0 && n == a->n); memcpy(out, a->bytes, n); }
+static void set_bytes(void *e, Obj *a, int at, int n, const uint8_t *in) { (void)e; JAVA; CHECK(at == 0 && n == a->n); memcpy(a->bytes, in, n); }
+static void *table[235] = {[15] = occurred, [32] = instance_of, [113] = method_id, [116] = call_object, [164] = length, [168] = length, [171] = array_length,
+    [172] = new_array, [176] = new_bytes, [200] = get_bytes, [208] = set_bytes, [221] = read_text, [6] = find_class, [17] = clear, [19] = push, [20] = pop, [21] = keep, [22] = drop_global, [30] = new_object, [31] = class_of, [33] = method_id, [36] = call_object, [39] = call_bool, [51] = call_int, [63] = call_void, [94] = field_id, [102] = get_float, [163] = new_string, [228] = check};
 static void **env = table;
+static int attach(void *vm, void ***out, void *args) { (void)vm; (void)args; CHECK(!HAS_JAVA); attached = 1; *out = (void **)&env; return 0; }
+static int detach(void *vm) { (void)vm; CHECK(attached && frame_depth == 0 && !exception); attached = 0; return 0; }
+static void *vm_table[8] = {[4] = attach, [5] = detach};
+static void **vm = vm_table;
 
 /* ── Activity ────────────────────────────────────────────────────────── */
 typedef struct { void (*cb[16])(); } Callbacks;
@@ -250,7 +342,8 @@ int main(int argc, char **argv) {
     void *lib = dlopen(argv[1], RTLD_NOW); if (!lib) { puts(dlerror()); return 1; }
     void (*create)(Activity *, void *, size_t) = (void (*)(Activity *, void *, size_t))dlsym(lib, "ANativeActivity_onCreate"); CHECK(create);
     ui_thread = pthread_self(); ALooper_prepare(0);
-    Callbacks cb = {0}; Activity a = {.callbacks = &cb, .env = &env, .clazz = make("Activity"), .in = argv[2], .sdk = 28};
+    Callbacks cb = {0}; Activity a = {.callbacks = &cb, .vm = &vm, .env = &env, .clazz = make("Activity"), .sdk = 28};
+    static char files[320]; CHECK(strlen(argv[2]) < 200); strcpy(private_dir, argv[2]); snprintf(files, 320, "%s/files", argv[2]); snprintf(key_file, 320, "%s.keystore", argv[2]); a.in = files;
     char line[512]; int started = 0, n = 0;
     /* Read bytes one at a time: stdio would hide input from poll(). */
     for (;;) {
@@ -270,6 +363,7 @@ int main(int argc, char **argv) {
             sscanf(line, "%*s %f %f %d %d %d %d %d", &density, &font_scale, &cut[0], &cut[1], &cut[2], &cut[3], &reader_on);
             if (started) cb.cb[14](&a);
         } else if (!strcmp(c, "api")) sscanf(line, "%*s %d", &api);
+        else if (!strcmp(c, "keystore")) sscanf(line, "%*s %15s", keystore);
         else if (!strcmp(c, "start")) { create(&a, NULL, 0); cb.cb[11](&a, &queue); cb.cb[7](&a, &window_object); ((void (*)(void *, int))cb.cb[6])(&a, 1); started = 1; }
         else if (!strcmp(c, "hide")) cb.cb[10](&a, &window_object);
         else if (!strcmp(c, "show")) cb.cb[7](&a, &window_object);

@@ -29,7 +29,7 @@
 //! [`Comparison::confirmation`], which only fits this handshake, these random
 //! values, this number and this side.
 
-use crate::identity::PublicKey;
+use crate::identity::{Identity, PublicKey};
 use sidescreen_base::{warn, Context, Result};
 use sidescreen_crypto::{ct_eq, hkdf_expand, hkdf_extract, sha256};
 use sidescreen_json::{hex_encode, required, required_hex, required_str, required_uint, FromJson, SchemaError, ToJson, Value};
@@ -115,29 +115,37 @@ pub struct Peer {
 }
 
 /// The trusted devices, kept in a private file.
+///
+/// The file belongs to one identity. With another one, for example because the
+/// device's key was replaced or the file came from another device, it counts as
+/// damaged.
 pub struct TrustStore {
-    path: Option<PathBuf>,
+    file: Option<(PathBuf, Identity)>,
     peers: Mutex<Vec<Peer>>,
 }
 
 impl TrustStore {
     /// Trusts nobody and forgets everything; for tests.
     pub fn in_memory() -> Self {
-        Self { path: None, peers: Mutex::default() }
+        Self { file: None, peers: Mutex::default() }
     }
 
     /// Read the list from `path`. If it is damaged, nobody is trusted until
     /// the user approves the devices again.
-    pub fn open(path: &Path) -> Self {
+    pub fn open(path: &Path, identity: &Identity) -> Self {
         let peers = match load_json::<List>(path) {
-            Ok(list) => list.0,
+            Ok(list) if ct_eq(&list.tag, &identity.tag(&List::to_tag(&list.peers))) => list.peers,
+            Ok(_) => {
+                warn!("the list of trusted devices was not written with this device's key, trusting none");
+                Vec::new()
+            }
             Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
                 warn!("the list of trusted devices cannot be read, trusting none: {e}");
                 Vec::new()
             }
         };
-        Self { path: Some(path.into()), peers: Mutex::new(peers) }
+        Self { file: Some((path.into(), identity.clone())), peers: Mutex::new(peers) }
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Peer>> {
@@ -145,10 +153,9 @@ impl TrustStore {
     }
 
     fn save(&self, peers: &[Peer]) -> Result<()> {
-        match &self.path {
-            Some(p) => save_json_private(p, &List(peers.to_vec())).context("saving the trusted devices"),
-            None => Ok(()),
-        }
+        let Some((path, identity)) = &self.file else { return Ok(()) };
+        let list = List { tag: identity.tag(&List::to_tag(peers)).to_vec(), peers: peers.to_vec() };
+        save_json_private(path, &list).context("saving the trusted devices")
     }
 
     pub fn list(&self) -> Vec<Peer> {
@@ -209,18 +216,36 @@ impl TrustStore {
     }
 }
 
-struct List(Vec<Peer>);
+struct List {
+    peers: Vec<Peer>,
+    /// Made by the owner's identity.
+    tag: Vec<u8>,
+}
+
+impl List {
+    /// Everything that matters, unambiguously.
+    fn to_tag(peers: &[Peer]) -> Vec<u8> {
+        let mut out = b"SideScreen v5 trusted devices".to_vec();
+        for p in peers {
+            out.extend(p.key.0);
+            out.extend(p.trusted_since.to_be_bytes());
+            out.extend((p.name.len() as u64).to_be_bytes());
+            out.extend(p.name.as_bytes());
+        }
+        out
+    }
+}
 
 impl ToJson for List {
     fn to_json(&self) -> Value {
-        let peers = self.0.iter().map(|p| {
+        let peers = self.peers.iter().map(|p| {
             Value::object(vec![
                 ("public_key", hex_encode(&p.key.0).into()),
                 ("name", p.name.as_str().into()),
                 ("trusted_since", p.trusted_since.into()),
             ])
         });
-        Value::object(vec![("devices", Value::Array(peers.collect()))])
+        Value::object(vec![("devices", Value::Array(peers.collect())), ("tag", hex_encode(&self.tag).into())])
     }
 }
 
@@ -237,7 +262,7 @@ impl FromJson for List {
                 })
             })
             .collect::<Result<_, _>>()
-            .map(Self)
+            .and_then(|peers| Ok(Self { peers, tag: required_hex(v, "tag")? }))
     }
 }
 
@@ -256,21 +281,21 @@ mod tests {
 
     #[test]
     fn trust_survives_a_restart_and_so_does_revoking() {
-        let path = file("restart");
-        let store = TrustStore::open(&path);
+        let (path, me) = (file("restart"), Identity::generate());
+        let store = TrustStore::open(&path, &me);
         assert!(!store.is_trusted(&A));
         store.trust(A, "Phone \"A\" हाम्रो").unwrap();
         store.trust(B, "B").unwrap();
         store.trust(A, "A again").unwrap(); // not listed twice
 
-        let store = TrustStore::open(&path);
+        let store = TrustStore::open(&path, &me);
         assert_eq!(store.list().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["B", "A again"]);
         store.update_name(&B, "B renamed");
         assert!(store.revoke(&A).unwrap());
         assert!(!store.revoke(&A).unwrap());
         assert!(!store.is_trusted(&A));
 
-        let store = TrustStore::open(&path);
+        let store = TrustStore::open(&path, &me);
         assert!(!store.is_trusted(&A) && store.is_trusted(&B));
         assert_eq!(store.list()[0].name, "B renamed");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -278,21 +303,37 @@ mod tests {
 
     #[test]
     fn a_damaged_list_trusts_nobody() {
-        let path = file("damaged");
-        TrustStore::open(&path).trust(A, "A").unwrap();
+        let (path, me) = (file("damaged"), Identity::generate());
+        TrustStore::open(&path, &me).trust(A, "A").unwrap();
         for bad in ["", "{}", "{\"devices\": [{\"name\": \"x\"}]}", "{\"devices\": 7}"] {
             std::fs::write(&path, bad).unwrap();
-            assert!(TrustStore::open(&path).list().is_empty(), "{bad}");
+            assert!(TrustStore::open(&path, &me).list().is_empty(), "{bad}");
         }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_list_belongs_to_one_identity_and_cannot_be_edited() {
+        let (path, me) = (file("owner"), Identity::generate());
+        TrustStore::open(&path, &me).trust(A, "A").unwrap();
+        assert!(TrustStore::open(&path, &Identity::generate()).list().is_empty(), "another device's list");
+        let good = std::fs::read_to_string(&path).unwrap();
+        for (from, to) in [(hex_encode(&A.0), hex_encode(&B.0)), ("\"A\"".into(), "\"X\"".into())] {
+            assert!(good.contains(&from));
+            std::fs::write(&path, good.replace(&from, &to)).unwrap();
+            assert!(TrustStore::open(&path, &me).list().is_empty(), "{from} to {to}");
+        }
+        std::fs::write(&path, good).unwrap();
+        assert!(TrustStore::open(&path, &me).is_trusted(&A));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
     fn what_cannot_be_saved_is_not_trusted() {
         // A directory where the file should be.
-        let path = file("unwritable");
+        let (path, me) = (file("unwritable"), Identity::generate());
         std::fs::create_dir_all(path.join("x")).unwrap();
-        let store = TrustStore::open(&path);
+        let store = TrustStore::open(&path, &me);
         assert!(store.trust(A, "A").is_err());
         assert!(!store.is_trusted(&A));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();

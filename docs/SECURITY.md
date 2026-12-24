@@ -63,18 +63,34 @@ requests for the screen are refused, and any input from it ends the connection.
   a second.
 - **Removing trust:** in the Mac's window under *Trusted phones*, or on the phone
   with the three dots beside the Mac. On the Mac it ends a running connection.
-- If the list of trusted devices is damaged, nobody is trusted.
 
 ## Where keys are kept
 
 | | |
 |---|---|
 | Mac | `~/Library/Application Support/SideScreen`, readable only by the user (0600) |
-| Phone | the app's private directory; not part of backups |
+| Phone | the app's `no_backup` directory (0600), sealed by the Android Keystore |
 
-Programs that run under the same user account on the Mac can read the Mac's key
-and change the list. The Keychain would prevent the former, but with an ad-hoc
-signature macOS would ask for the password after every update.
+**Phone.** The key file is encrypted with an AES-256-GCM key that the Keystore made
+and never gives out, on most phones from secure hardware. The Keystore cannot do
+the handshake itself, because X25519 came only with Android 13. So the key is in the
+app's memory while it runs.
+
+- Nothing is backed up or transferred to a new phone. `allowBackup="false"` alone
+  would not stop a transfer since Android 12, so the rules in `res/xml` exclude all
+  storage, and the files are where Android never copies from. Copied anyway, they
+  are useless without this phone's Keystore: a new phone gets its own key.
+- If the Keystore does not answer, the app works with a temporary key, trusts nobody
+  and leaves the files alone. If the Keystore's key is gone, a new one is made.
+- On a phone whose Keystore does not work at all, the key is in the private file only,
+  and sealed as soon as that is possible.
+
+**Mac.** Programs that run under the same user account can read the Mac's key and
+change the list. The Keychain would prevent the former, but with an ad-hoc signature
+macOS would ask for the password after every update.
+
+**Both.** The list of trusted devices carries a tag made with a second secret of the
+same file. A list that was edited, or that belongs to another key, trusts nobody.
 
 ## Limits
 
