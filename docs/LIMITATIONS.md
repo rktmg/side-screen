@@ -10,7 +10,14 @@
   build from another run. Set `CODESIGN_IDENTITY` and `ANDROID_KEYSTORE` to use
   your own identities.
 - **HEVC** is used only if the Mac encodes it in hardware, otherwise H.264.
-- An app that keeps guessing codes can delay a new pairing, see SECURITY.md.
+- **USB debugging** must be on, and the Mac needs `adb`. A connection without
+  both (Android Open Accessory) would need a new USB layer.
+- One cable leads to one Mac, so only one Mac can be *Available* at a time. Other
+  trusted Macs are listed as *Disconnected*.
+- The phone looks for a Mac only while the app is open.
+- **Start at login** uses a launch agent, because Apple's newer way needs macOS
+  13. The app must be in an Applications folder.
+- Both apps must have the same protocol version. Otherwise they say so.
 - One phone at a time. Only the first finger moves the pointer.
 - The stream is at most 1920 × 1080 at 60 frames per second.
 - **Screen readers.** The phone app draws its own screen. For TalkBack it places

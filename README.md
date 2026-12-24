@@ -36,15 +36,22 @@ build, so they must be granted again after every update.
 
 ## Use
 
-1. Open SideScreen on the Mac and on the phone.
-2. Type the six-digit code from the Mac on the phone and tap *Connect*.
-3. Choose under *Phone shows* what to stream: this Mac's main display, any other
-   monitor connected to it, or an extra display.
-4. To disconnect, tap the button beside the picture or go back on the phone.
+1. Open SideScreen on the Mac once. It then stays in the menu bar, also when its
+   window is closed, and starts at login. Both can be changed there.
+2. Connect the phone by USB and open SideScreen on it. The Mac appears by its
+   name.
+3. Tap the name.
 
-The phone app works upright and sideways; sideways gives the larger picture. If
-the connection breaks, it tries to reconnect for a minute. A wrong code, or a
-new one after restarting the Mac app, must be typed in.
+The first time, both screens show a number. If it is the same, tap *Same number*
+on the phone and click *Allow* on the Mac. After that a tap is enough.
+
+Choose in the Mac's window under *Phone shows* what to stream: this Mac's main
+display, any other monitor connected to it, or an extra display. To disconnect,
+tap the button beside the picture or go back on the phone.
+
+If the cable comes loose, the phone reconnects by itself for a minute. To stop
+trusting a phone, choose it under *Trusted phones* and click *Remove*. To forget a
+Mac, tap the three dots beside it.
 
 ## Build
 
@@ -63,7 +70,7 @@ macOS runners and Android emulators and checks that the picture arrives.
 | `apps/android-client` | Android app: NativeActivity, OpenGL, MediaCodec |
 | `crates/sidescreen-session` | Pairing and streaming logic for both ends |
 | `crates/sidescreen-protocol` | Message formats |
-| `crates/sidescreen-security` | Pairing code, key exchange, encrypted framing |
+| `crates/sidescreen-security` | Device keys, trust, encrypted framing |
 | `crates/sidescreen-crypto` | The cryptographic primitives |
 | `crates/sidescreen-ui` | The phone's user interface and font renderer |
 | `crates/sidescreen-display` | Display list and the extra display |

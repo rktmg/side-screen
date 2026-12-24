@@ -8,37 +8,74 @@ for sensitive use.
 
 The Mac listens on `127.0.0.1:54321` only. `adb reverse` carries the connection
 over USB. Other programs on the Mac or phone can reach that port, which is why
-the connection is authenticated and encrypted anyway.
+every connection is authenticated and encrypted anyway.
 
-## Pairing (protocol v4)
+## Who is there (protocol v5)
 
-The Mac shows a random six-digit code, new at every launch. It is never sent or
-logged. Both sides run CPace (`draft-irtf-cfrg-cpace`, suite X25519/SHA-512) with
-the code as password, then derive one key per direction with HKDF-SHA256 from
-the shared secret and two random nonces. Each side proves it has the same key
-before anything else is accepted.
+Each device makes a key pair at its first start. Every connection begins with
+the Noise handshake `Noise_XX_25519_ChaChaPoly_SHA256`, exactly as specified in
+revision 34 of the [Noise Protocol Framework](https://noiseprotocol.org/noise.html).
+It proves to each side which public key the other one owns and gives both fresh
+keys, so recordings stay secret even if a device's key is stolen later.
 
-- Recording the cable traffic does not allow guessing the code offline.
-- An attacker gets one guess per connection. After three wrong codes the Mac
-  accepts one guess every 1, 2, 4 … up to 15 seconds. The count is forgotten
-  after two quiet minutes. Parallel connections get no extra guesses.
-- Only a finished wrong guess counts. Broken or abandoned connections reveal
-  nothing and cannot lock the user out. A connected phone is never affected.
+The handshake is written for this project, like all its cryptography. It
+reproduces the two published test vectors for this pattern (from the libraries
+cacophony and snow, including the transport messages), refuses every handshake
+with a changed byte, and agreed with the snow library in 8,000 random handshakes
+in both roles. It has not been audited.
 
-An app on the phone or Mac that never stops guessing can still delay a *new*
-pairing: every connection looks the same to the Mac, so the real user has to
-compete for the next free attempt. The Mac window then says that codes are being
-guessed. Closing that app solves it.
+## Whether to trust it
+
+A handshake proves a key, not that the key belongs to the phone on the desk. Any
+app on the phone can reach the port, call itself by any name, or take the port
+first and pose as the Mac. So the first time both screens show a six-digit
+number, and the user confirms on **both** devices that it is the same:
+
+1. The Mac sends a commitment to a random value, the phone sends its own random
+   value, the Mac reveals the first one, and the phone checks the commitment.
+2. The number is derived from the transcript hash of the handshake and both
+   random values.
+3. Each side remembers the other's public key only after both users' answers.
+
+A program in the middle has a different handshake with each side, so the numbers
+differ, except by chance in one of a million attempts. The commitment keeps it
+from trying many values until they match. This is the method of Bluetooth's
+"numeric comparison". Nothing is ever typed.
+
+Afterwards the public key alone decides. A trusted phone gets the screen after a
+tap; a device that is not trusted gets the Mac's name and nothing else. Its
+requests for the screen are refused, and any input from it ends the connection.
+
+- One question at a time. After a refusal the next has to wait 5, 30, then 120
+  seconds. "Allow" reacts only after the window has been visible for a second.
+- **Removing trust:** in the Mac's window under *Trusted phones*, or on the phone
+  with the three dots beside the Mac. On the Mac it ends a running connection.
+- If the list of trusted devices is damaged, nobody is trusted.
+
+## Where keys are kept
+
+| | |
+|---|---|
+| Mac | `~/Library/Application Support/SideScreen`, readable only by the user (0600) |
+| Phone | the app's private directory; not part of backups |
+
+Programs that run under the same user account on the Mac can read the Mac's key
+and change the list. The Keychain would prevent the former, but with an ad-hoc
+signature macOS would ask for the password after every update.
 
 ## Limits
 
 | | |
 |---|---|
-| Message before the code is proven | 4 KB |
-| Time to pair, in total | 15 s |
-| Connections pairing at once | 8 |
-| Message from a paired phone | 64 KB |
-| Message from a paired Mac | one video chunk (4 MB) |
+| Message before streaming | 4 KB |
+| Time for the handshake, in total | 15 s |
+| Connections from devices that are not trusted | 8, each for 2 minutes |
+| Time to confirm the number | 60 s |
+| Message from a streaming phone | 64 KB |
+| Message from a streaming Mac | one video chunk (4 MB) |
+
+A program that keeps opening connections can delay a *new* phone. Trusted phones
+that are connected do not count.
 
 ## USB only
 
@@ -56,4 +93,5 @@ increase, so replayed or altered messages end the session.
 ## Test vectors
 
 SHA-256 and SHA-512 (FIPS 180-4), HMAC (RFC 4231), HKDF (RFC 5869), ChaCha20,
-Poly1305 and the AEAD (RFC 8439), X25519 (RFC 7748), CPace (draft 14, B.1).
+Poly1305 and the AEAD (RFC 8439), X25519 (RFC 7748), and Noise XX (cacophony,
+snow).
