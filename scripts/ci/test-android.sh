@@ -23,14 +23,28 @@ ffmpeg -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 4 -pix_fmt yuv
     -profile:v main -bf 0 -g 60 -bsf:v h264_mp4toannexb "$OUT/video.h264"
 cargo build -q --release --locked --example replay -p sidescreen-session
 
-emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 >"$OUT/emulator.log" 2>&1 &
-EMULATOR=$!
-for _ in $(seq 200); do
-    [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] && break
-    kill -0 $EMULATOR 2>/dev/null || { echo "emulator died"; tail -30 "$OUT/emulator.log"; exit 1; }
-    sleep 2
+ls -l /dev/kvm || echo "no KVM: the emulator will be very slow"
+booted() { [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; }
+# Booting normally takes two to three minutes. Now and then an emulator hangs;
+# start over then instead of waiting forever.
+READY=0
+for attempt in 1 2 3; do
+    BEGIN=$SECONDS
+    emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -gpu swiftshader_indirect -memory 4096 >"$OUT/emulator-$attempt.log" 2>&1 &
+    EMULATOR=$!
+    while ((SECONDS - BEGIN < 330)); do
+        booted && { READY=1; break; }
+        kill -0 $EMULATOR 2>/dev/null || break
+        sleep 2
+    done
+    ((READY)) && break
+    echo "emulator attempt $attempt did not boot"; tail -5 "$OUT/emulator-$attempt.log"
+    kill -9 $EMULATOR 2>/dev/null || true; pkill -9 -f qemu-system || true
+    timeout 20 adb kill-server || true
+    sleep 5
 done
-echo "booted after ${SECONDS}s"
+((READY)) || { echo "FAIL: no emulator booted, nothing was tested"; exit 1; }
+echo "booted after $((SECONDS - BEGIN))s, attempt $attempt"
 adb shell settings put global window_animation_scale 0
 adb shell settings put secure immersive_mode_confirmations confirmed # no one-time system hint
 adb shell input keyevent 82 || true
