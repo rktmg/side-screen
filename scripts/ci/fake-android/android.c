@@ -327,8 +327,18 @@ static void *vm_table[8] = {[4] = attach, [5] = detach};
 static void **vm = vm_table;
 
 /* ── Activity ────────────────────────────────────────────────────────── */
-typedef struct { void (*cb[16])(); } Callbacks;
-typedef struct { Callbacks *callbacks; void *vm, *env, *clazz; const char *in, *ex; int sdk; void *instance, *assets; const char *obb; } Activity;
+/* ANativeActivityCallbacks, with the types and the order of the NDK. */
+typedef struct Activity Activity;
+typedef void OnActivity(Activity *);
+typedef void OnWindow(Activity *, void *);
+typedef void OnQueue(Activity *, AInputQueue *);
+typedef struct {
+    OnActivity *start, *resume; void *(*save_state)(Activity *, size_t *); OnActivity *pause, *stop, *destroy;
+    void (*focus)(Activity *, int); OnWindow *window_created, *window_resized, *window_redraw, *window_destroyed;
+    OnQueue *queue_created, *queue_destroyed; void (*content_rect)(Activity *, const void *); OnActivity *configuration, *low_memory;
+} Callbacks;
+_Static_assert(sizeof(Callbacks) == 16 * sizeof(void *), "the NDK has 16 callbacks");
+struct Activity { Callbacks *callbacks; void *vm, *env, *clazz; const char *in, *ex; int sdk; void *instance, *assets; const char *obb; };
 void ANativeActivity_finish(void *a) { (void)a; printf("FINISH\n"); fflush(stdout); }
 void ANativeActivity_setWindowFlags(void *a, unsigned add, unsigned rem) { (void)a; (void)rem; printf("KEEP SCREEN ON %d\n", add != 0); fflush(stdout); }
 int __system_property_get(const char *n, char *v) { (void)n; strcpy(v, "Fake phone"); return 10; }
@@ -358,15 +368,15 @@ int main(int argc, char **argv) {
         sscanf(line, "%31s", c);
         if (!strcmp(c, "size")) { /* before start, or turning the phone */
             sscanf(line, "%*s %d %d", &i[0], &i[1]); pthread_mutex_lock(&lock); width = i[0]; height = i[1]; pthread_mutex_unlock(&lock);
-            if (started) { cb.cb[14](&a); cb.cb[8](&a, &window_object); }
+            if (started) { cb.configuration(&a); cb.window_resized(&a, &window_object); }
         } else if (!strcmp(c, "settings")) {
             sscanf(line, "%*s %f %f %d %d %d %d %d", &density, &font_scale, &cut[0], &cut[1], &cut[2], &cut[3], &reader_on);
-            if (started) cb.cb[14](&a);
+            if (started) cb.configuration(&a);
         } else if (!strcmp(c, "api")) sscanf(line, "%*s %d", &api);
         else if (!strcmp(c, "keystore")) sscanf(line, "%*s %15s", keystore);
-        else if (!strcmp(c, "start")) { create(&a, NULL, 0); cb.cb[11](&a, &queue); cb.cb[7](&a, &window_object); ((void (*)(void *, int))cb.cb[6])(&a, 1); started = 1; }
-        else if (!strcmp(c, "hide")) cb.cb[10](&a, &window_object);
-        else if (!strcmp(c, "show")) cb.cb[7](&a, &window_object);
+        else if (!strcmp(c, "start")) { create(&a, NULL, 0); cb.queue_created(&a, &queue); cb.window_created(&a, &window_object); cb.focus(&a, 1); started = 1; }
+        else if (!strcmp(c, "hide")) cb.window_destroyed(&a, &window_object);
+        else if (!strcmp(c, "show")) cb.window_created(&a, &window_object);
         else if (!strcmp(c, "down") || !strcmp(c, "move") || !strcmp(c, "up") || !strcmp(c, "hover")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, c[0] == 'd' ? 0 : c[0] == 'u' ? 1 : c[0] == 'm' ? 2 : 7, 0, x, y}); }
         else if (!strcmp(c, "tap")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, 0, 0, x, y}); send_event((AInputEvent){2, 1, 0, x, y}); }
         else if (!strcmp(c, "key")) { sscanf(line, "%*s %d", &i[0]); send_event((AInputEvent){1, 0, i[0], 0, 0}); send_event((AInputEvent){1, 1, i[0], 0, 0}); }
@@ -377,7 +387,7 @@ int main(int argc, char **argv) {
         else { printf("FAKE ANDROID: unknown command %s\n", line); abort(); }
         printf("OK %s\n", c); fflush(stdout);
     }
-    cb.cb[12](&a, &queue); cb.cb[10](&a, &window_object); cb.cb[5](&a);
+    cb.queue_destroyed(&a, &queue); cb.window_destroyed(&a, &window_object); cb.destroy(&a);
     CHECK(globals == 0 && frame_depth == 0);
     printf("ENDED CLEANLY\n");
     return 0;
