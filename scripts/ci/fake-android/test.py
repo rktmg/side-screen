@@ -469,6 +469,17 @@ def changes():
     phone.end()
 
 
+def first_sizes():
+    """Android 15 made a window of 1x1 at first, Android 9 one without the
+    space of the navigation bar."""
+    for name, w, h in (("tiny", 1, 1), ("bars", 2274, 1080)):
+        phone = Phone(name, w=w, h=h)
+        result(phone.says(f"Window {w}x{h}"), f"{name}: starts with a window of {w}x{h}")
+        phone.size(2400, 1080)
+        phone.shows("no-cable")
+        phone.end()
+
+
 def screen_reader():
     name = "screen reader"
     phone = Phone("reader", reader=1)
@@ -511,6 +522,7 @@ whole_visit("small-large-text", w=720, h=1280, density=2.0, font=1.3, cutout=(0,
 refusals()
 storage()
 changes()
+first_sizes()
 screen_reader()
 for directory, _, files in os.walk(DATA):
     for f in files:

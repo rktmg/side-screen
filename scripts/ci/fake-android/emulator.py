@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Stands in for `adb` and an emulator, with the real app code on the phone of
+android.c, so that test-android.sh itself can be tested on Linux.
+
+    emulator.py serve DIRECTORY PHONE APP API TROUBLE    the emulator
+    adb ...                                              (a link to this file)
+
+TROUBLE is what goes wrong, see test-the-emulator-test.sh. This proves things
+about the test script, not about Android."""
+import io, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+
+SOCKET = os.environ.get("FAKE_EMULATOR", "/tmp/fake-emulator.socket")
+
+
+def ask(arguments):
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(SOCKET)
+        except OSError:
+            return 1, b"no devices\n"
+        s.sendall(json.dumps(arguments).encode() + b"\n")
+        data = b"".join(iter(lambda: s.recv(1 << 16), b""))
+    return data[0], data[1:]
+
+
+class Phone:
+    def __init__(self, directory, phone, app, api, trouble):
+        self.directory, self.command, self.api, self.trouble = directory, [phone, app, os.path.join(directory, "phone")], int(api), trouble
+        self.size, self.p, self.starts, self.log, self.log_start, self.frames = (1080, 2400), None, 0, [], 0, None
+        for d in ("files", "no_backup"):
+            os.makedirs(os.path.join(directory, "phone", d))
+
+    def running(self):
+        return self.p is not None and self.p.poll() is None
+
+    def say(self, line):
+        self.log.append("12-24 00:00:00.000  4000  4001 " + line)
+
+    def read(self, pipe, answers):
+        for line in pipe:
+            line = line.decode(errors="replace").rstrip()
+            m = re.match(r"\[(\w)\w+\] (.*)", line)
+            self.say(f"{m[1]} SideScreen: {m[2]}") if m else answers.append(line)
+
+    def do(self, command):
+        n = len(self.answers)
+        try:
+            self.p.stdin.write((command + "\n").encode())
+            self.p.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            return []  # ended meanwhile
+        end = time.time() + 10
+        while time.time() < end and self.running() and "OK " + command.split()[0] not in self.answers[n:]:
+            time.sleep(0.01)
+        return self.answers[n:]
+
+    def resize(self):
+        self.do("size %d %d" % self.size)
+
+    def start(self):
+        if self.running():
+            return self.do("show")
+        self.starts += 1
+        self.answers = []
+        self.p = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for pipe in (self.p.stdout, self.p.stderr):
+            threading.Thread(target=self.read, args=(pipe, self.answers), daemon=True).start()
+        self.do(f"api {self.api}")
+        cold = self.starts > 1  # the first start is an ordinary one
+        w, h = self.size
+        first = {"tiny window": (1, 1), "stuck window": (1, 1) if cold else (w, h), "bars at first": (w - 126, h) if w > h else (w, h - 126)}
+        self.do("size %d %d" % first.get(self.trouble, self.size))
+        self.do("start")
+        if self.trouble in ("tiny window", "bars at first"):
+            threading.Timer(2.5, self.resize).start()
+
+    def stop(self, how=signal.SIGKILL):
+        if self.running():
+            self.p.send_signal(how)
+            self.p.wait()
+            try:
+                self.p.stdin.close()
+            except BrokenPipeError:
+                pass
+
+    def screenshot(self):
+        import numpy
+        from PIL import Image
+
+        path = os.path.join(self.directory, "now.ppm")
+        self.do("shot " + path)
+        try:
+            shot = numpy.array(Image.open(path).convert("RGB"))
+        except OSError:
+            return None
+        # The stand-in for the decoder makes plain blue pictures. Show there
+        # what a real one would.
+        blue = (shot == (40, 90, 140)).all(axis=2)
+        if blue.mean() > 0.1:
+            if self.frames is None:
+                video = os.path.join("test-output", "video.h264")
+                raw = subprocess.run(["ffmpeg", "-v", "error", "-i", video, "-vf", "scale=960:540", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+                self.frames = numpy.frombuffer(raw, "uint8").reshape(-1, 540, 960, 3)
+            ys, xs = numpy.where(blue)
+            y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+            frame = self.frames[int(time.time() * 30) % len(self.frames)]
+            frame = numpy.array(Image.fromarray(frame).resize((int(x1 - x0), int(y1 - y0))))
+            part = shot[y0:y1, x0:x1]
+            part[blue[y0:y1, x0:x1]] = frame[blue[y0:y1, x0:x1]]
+        out = io.BytesIO()
+        Image.fromarray(shot).save(out, "PNG", compress_level=1)
+        return out.getvalue()
+
+    def adb(self, a):
+        """Returns the output, or None if the command fails."""
+        if a[0] == "shell":
+            a = " ".join(a[1:]).split()
+        if self.trouble == "lost emulator" and self.starts > 1:
+            return None
+        text = " ".join(a)
+        if a[0] in ("kill-server", "install", "reverse", "root", "wait-for-device", "settings", "true"):
+            return ""
+        if a[0] == "getprop":
+            return {"sys.boot_completed": "1", "ro.build.version.release": "9", "ro.build.version.sdk": str(self.api)}[a[1]] + "\r\n"
+        if a[0] == "pull":
+            shutil.copy("/system/fonts/Roboto-Regular.ttf", a[-1])
+            return ""
+        if a[0] == "logcat":
+            if "-c" in a:
+                self.log_start = len(self.log)
+                return ""
+            return "".join(l + "\n" for l in self.log[self.log_start :] if "-s" not in a or " SideScreen: " in l)
+        if text.startswith("emu rotate"):
+            self.size = self.size[::-1]
+            self.resize()
+            return ""
+        if text.startswith("am start"):
+            self.start()
+            return "Starting: Intent\n"
+        if text.startswith("am force-stop"):
+            self.stop()
+            return ""
+        if text.startswith("am broadcast") or text.startswith("for i in"):
+            return ""
+        if a[0] == "input" and a[1] == "tap":
+            self.do(f"tap {a[2]} {a[3]}")
+            return ""
+        if a[0] == "input" and a[1] == "swipe":
+            self.do(f"down {a[2]} {a[3]}"); self.do(f"move {a[4]} {a[5]}"); self.do(f"up {a[4]} {a[5]}")
+            return ""
+        if a[0] == "input" and a[1] == "keyevent":
+            if a[2] != "82" and self.running():
+                self.do("hide" if a[2] == "3" else f"key {a[2]}")
+            return ""
+        if text == "dumpsys window displays":
+            return "  Display: mDisplayId=0\r\n    init=1080x2400 420dpi cur=%dx%d app=1080x2274\r\n" % self.size
+        if text == "dumpsys window":
+            return "  mCurrentFocus=Window{1 u0 com.sidescreen.client/android.app.NativeActivity}\r\n"
+        if text == "exec-out screencap -p":
+            return self.screenshot()
+        if a[0] == "pidof":
+            return f"{self.p.pid}\n" if self.running() else None
+        if text.startswith("kill -SEGV"):
+            self.stop(signal.SIGSEGV)
+            self.say("F libc    : Fatal signal 11 (SIGSEGV), code 0 (SI_USER) in tid 4000 (descreen.client)")
+            return ""
+        sys.exit(f"the stand-in for adb does not know: {text}")
+
+
+def serve(*arguments):
+    phone = Phone(*arguments)
+    with socket.socket(socket.AF_UNIX) as s:
+        s.bind(SOCKET)
+        s.listen()
+        while True:
+            c, _ = s.accept()
+            with c:
+                out = phone.adb(json.loads(c.makefile().readline()))
+                c.sendall(b"\1" if out is None else b"\0" + (out if isinstance(out, bytes) else out.encode()))
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "serve":
+        serve(*sys.argv[2:])
+    code, output = ask(sys.argv[1:])
+    sys.stdout.buffer.write(output)
+    sys.exit(code)
