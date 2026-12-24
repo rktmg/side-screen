@@ -129,26 +129,27 @@ adb logcat -d | grep "ANR in" | tee -a "$RESULTS" || true
 adb shell settings put global hide_error_dialogs 1
 adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null || true
 adb logcat -c
-stdbuf -oL target/release/examples/replay 482915 "$OUT/video.h264" 1920 1080 30 >"$OUT/host.txt" 2>"$OUT/host.log" &
+rm -rf /tmp/test-mac
+stdbuf -oL target/release/examples/replay /tmp/test-mac "$OUT/video.h264" 1920 1080 30 >"$OUT/host.txt" 2>"$OUT/host.log" &
 HOST=$!
 adb reverse tcp:54321 tcp:54321
 
 adb shell am start -W -n com.sidescreen.client/android.app.NativeActivity
 for _ in $(seq 30); do [[ -n "$(window)" ]] && break; sleep 1; done
-type_code() { for d in $(sed 's/./& /g' <<<"$1"); do adb shell input keyevent $((7 + d)); done; }
 tap() { adb shell input tap $(at "$1" "$2"); }
 
 echo "=== portrait and landscape"
-turn landscape; wait_screen 1-start-landscape start
-turn portrait; wait_screen 1-start start
-type_code 111111; sleep 1; shot 2-typed
-adb shell input keyevent 66; wait_screen 3-wrong-code wrong-code
-# On the screen's own keys this time.
-for d in 4 8 2 9 1 5; do tap start $d; done
-tap ready connect
+turn landscape; wait_screen 1-new-mac-landscape new
+turn portrait; wait_screen 1-new-mac new
+tap new mac
+for _ in $(seq 20); do grep -q "^NUMBER" "$OUT/host.txt" && break; sleep 0.5; done
+export RENDER_NUMBER="$(sed -n 's/^NUMBER \([0-9]*\).*/\1/p' "$OUT/host.txt" | tail -1)"
+prepare; wait_screen 2-number number
+grep -q STREAMING "$OUT/host.txt" && fail "a picture before the phone confirmed the number"
+tap number matches
 wait_video 4-streaming
 sleep 5; shot 5-streaming-later
-grep -q PAIRED "$OUT/host.txt" || fail "did not pair"
+grep -q STREAMING "$OUT/host.txt" || fail "no picture was asked for"
 cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video does not move"
 turn landscape; wait_video 5-streaming-landscape
 
@@ -166,20 +167,20 @@ if [[ -n "$(at streaming menu)" ]]; then tap streaming menu; else adb shell inpu
 sleep 2; shot 7-menu
 tap menu disconnect
 for _ in $(seq 20); do adb logcat -d | grep 'Session ended' >/dev/null && break; sleep 1; done
-wait_screen 8-disconnected disconnected
-same_screen 8-disconnected disconnected 0.99
+wait_screen 8-disconnected ended
+same_screen 8-disconnected ended 0.99
 
 echo "=== reconnect"
-type_code 482915; adb shell input keyevent 66
+tap ended mac
 wait_video 9-reconnected
-[[ $(grep -c PAIRED "$OUT/host.txt") == 2 ]] && pass "reconnected after disconnecting" || fail "did not reconnect"
+[[ $(grep -c STREAMING "$OUT/host.txt") == 2 && $(grep -c "^NUMBER" "$OUT/host.txt") == 1 ]] && pass "reconnected after disconnecting" || fail "did not reconnect"
 
 echo "=== the connection breaks"
 host() { stdbuf -oL target/release/examples/replay "$1" "$OUT/video.h264" 1920 1080 30 >>"$OUT/host.txt" 2>>"$OUT/host.log" & HOST=$!; }
 kill -9 $HOST; sleep 1.5; shot 9-reconnecting
 adb logcat -d | grep "Trying to reconnect" >/dev/null && pass "a lost connection is noticed" || fail "a lost connection is not noticed"
-host 482915; wait_video 9-back-again
-[[ $(grep -c PAIRED "$OUT/host.txt") == 3 ]] && pass "reconnected by itself" || fail "did not reconnect by itself"
+host /tmp/test-mac; wait_video 9-back-again
+[[ $(grep -c STREAMING "$OUT/host.txt") == 3 ]] && pass "reconnected by itself" || fail "did not reconnect by itself"
 
 adb logcat -d >"$OUT/logcat.txt"
 echo "=== 15 cold starts on a busy phone"
@@ -200,7 +201,7 @@ for i in $(seq 15); do
         sleep 1
     done
 done
-prepare; wait_screen 10-after-cold-starts start
+prepare; wait_screen 10-after-cold-starts available
 [[ $STARTED == 15 ]] && pass "15 of 15 cold starts" || fail "only $STARTED of 15 cold starts"
 adb logcat -d >"$OUT/logcat-cold-starts.txt"
 grep " SideScreen: " "$OUT/logcat-cold-starts.txt" | tail -5 || true

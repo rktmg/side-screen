@@ -292,6 +292,7 @@ fn a_revoked_phone_is_disconnected_at_once_and_must_ask_again() {
     let other = trusted(&host.security, "other");
     let key = me.identity.public();
     let c = dial_and_start(host.addr, &me);
+    let remote = c.remote.clone();
     let count = AtomicUsize::new(0);
     let failure = std::thread::scope(|s| {
         s.spawn(|| {
@@ -301,6 +302,9 @@ fn a_revoked_phone_is_disconnected_at_once_and_must_ask_again() {
             let before = count.load(Ordering::Acquire);
             eventually("more pictures", || count.load(Ordering::Acquire) > before + 5);
             host.security.revoke(&key, &host.active).unwrap();
+            // Ends the test if revoking did not end the connection.
+            std::thread::sleep(Duration::from_secs(2));
+            remote.disconnect();
         });
         c.run(&mut Sink::new(100, &count), &mut ignore).unwrap_err()
     });
