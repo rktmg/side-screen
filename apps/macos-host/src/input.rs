@@ -31,6 +31,7 @@ extern "C" {
     fn CGEventCreateScrollWheelEvent2(source: CFTypeRef, unit: u32, wheels: u32, w1: i32, w2: i32, w3: i32) -> CFTypeRef;
     fn CGEventCreateKeyboardEvent(source: CFTypeRef, key: u16, down: bool) -> CFTypeRef;
     fn CGEventSetIntegerValueField(event: CFTypeRef, field: u32, value: i64);
+    fn CGEventGetFlags(event: CFTypeRef) -> u64;
     fn CGEventSetFlags(event: CFTypeRef, flags: u64);
     fn CGEventPost(tap: u32, event: CFTypeRef);
     fn CGDisplayBounds(display: u32) -> CGRect;
@@ -51,6 +52,14 @@ fn modifier_flag(vk: u16) -> Option<u64> {
         0x37 | 0x36 => 1 << 20, // Command
         _ => return None,
     })
+}
+
+const MODIFIERS: u64 = 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20;
+
+/// Set exactly the modifiers held on the phone. Other bits stay: macOS marks
+/// arrow and function keys there, and some apps rely on it.
+unsafe fn set_modifiers(event: CFTypeRef, held: u64) {
+    unsafe { CGEventSetFlags(event, CGEventGetFlags(event) & !MODIFIERS | held) };
 }
 
 pub struct Injector {
@@ -103,7 +112,7 @@ impl Injector {
             if kind != 5 {
                 CGEventSetIntegerValueField(e, CLICK_STATE, clicks);
             }
-            CGEventSetFlags(e, flags);
+            set_modifiers(e, flags);
         });
     }
 
@@ -114,7 +123,7 @@ impl Injector {
         }
         let flags = self.flags();
         post(unsafe { CGEventCreateKeyboardEvent(null(), vk, down) }, |e| unsafe {
-            CGEventSetFlags(e, flags);
+            set_modifiers(e, flags);
         });
     }
 }
