@@ -19,6 +19,7 @@
 
 pub mod client;
 pub mod host;
+pub mod reconnect;
 
 use sidescreen_base::{Error, Result};
 use sidescreen_protocol::{read_frame, write_frame, MessageKind};
@@ -39,6 +40,9 @@ const PING_INTERVAL: Duration = Duration::from_secs(2);
 const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(10);
 /// How long a blocking read waits before checking for a stop request.
 const READ_TICK: Duration = Duration::from_millis(500);
+
+/// Answer to a second phone. The phone recognizes it by this text.
+const BUSY: &str = "Another device is already connected to this Mac.";
 
 /// Encrypting half of a paired connection.
 struct Sender {

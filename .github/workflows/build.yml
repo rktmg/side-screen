@@ -17,6 +17,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup show
       - run: bash scripts/check.sh
+      # The Android app's own code against a stand-in for Android.
+      - run: sudo apt-get install -y -qq fontconfig fonts-dejavu-core
+      - run: bash scripts/ci/fake-android/run.sh
 
   macos:
     name: macOS DMG

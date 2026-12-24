@@ -6,19 +6,23 @@
 //! * the render thread ([`app`]) owns the UI, OpenGL and input;
 //! * each connection has a session thread, a sender and a decoder thread.
 
+mod accessibility;
 mod app;
 mod ffi;
 mod gl;
-mod immersive;
+mod jni;
+mod system;
 mod video;
 
 use ffi::*;
 use sidescreen_base::handover::{Handover, Wake};
 use sidescreen_base::{info, warn};
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use system::Environment;
 
 /// Objects that Android gives and takes away.
 #[derive(Clone, Copy, PartialEq)]
@@ -43,43 +47,77 @@ impl Wake for Looper {
 
 // Safety: the pointers in here are only used as `Handover` prescribes: by the
 // render thread, between two hand-overs.
-struct Glue(Handover<Resources, Looper>);
+struct Glue {
+    handover: Handover<Resources, Looper>,
+    environment: Mutex<Environment>,
+    screen_reader: accessibility::Bridge,
+}
 unsafe impl Send for Glue {}
 unsafe impl Sync for Glue {}
 
+impl Glue {
+    pub(crate) fn environment(&self) -> Environment {
+        *self.environment.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 struct Instance {
     glue: Arc<Glue>,
+    /// Used on the UI thread only.
+    views: RefCell<accessibility::Views>,
     thread: Option<JoinHandle<()>>,
 }
 
-unsafe fn glue<'a>(activity: *mut ANativeActivity) -> &'a Glue {
-    unsafe { &(*(*activity).instance.cast::<Instance>()).glue }
+unsafe fn instance<'a>(activity: *mut ANativeActivity) -> &'a Instance {
+    unsafe { &*(*activity).instance.cast::<Instance>() }
+}
+
+/// Re-read the user's settings, then hand over changed resources, if any.
+unsafe fn request(activity: *mut ANativeActivity, change: impl FnOnce(&mut Resources)) {
+    let glue = unsafe { &instance(activity).glue };
+    let environment = unsafe { system::environment(activity) };
+    *glue.environment.lock().unwrap_or_else(PoisonError::into_inner) = environment;
+    glue.handover.request(change);
 }
 
 unsafe extern "C" fn window_created(a: *mut ANativeActivity, w: *mut ANativeWindow) {
-    unsafe { glue(a) }.0.request(|r| r.window = w);
+    unsafe { request(a, |r| r.window = w) };
 }
 unsafe extern "C" fn window_destroyed(a: *mut ANativeActivity, _: *mut ANativeWindow) {
-    unsafe { glue(a) }.0.request(|r| r.window = null_mut());
+    unsafe { instance(a) }.glue.handover.request(|r| r.window = null_mut());
 }
 unsafe extern "C" fn window_changed(a: *mut ANativeActivity, _: *mut ANativeWindow) {
-    unsafe { glue(a) }.0.request(|_| {}); // wake; the renderer re-reads the size
+    unsafe { request(a, |_| {}) }; // wakes the renderer, which re-reads the size
+}
+unsafe extern "C" fn configuration_changed(a: *mut ANativeActivity) {
+    unsafe { request(a, |_| {}) }; // text size, display size or orientation
+}
+unsafe extern "C" fn screen_reader_wake(_: i32, _: i32, activity: *mut c_void) -> i32 {
+    let a = activity.cast();
+    let instance = unsafe { instance(a) };
+    // Safety: the looper calls this on the UI thread, until `destroy`.
+    unsafe { instance.views.borrow_mut().sync(a, &instance.glue.screen_reader) };
+    1
 }
 unsafe extern "C" fn queue_created(a: *mut ANativeActivity, q: *mut AInputQueue) {
-    unsafe { glue(a) }.0.request(|r| r.queue = q);
+    unsafe { instance(a) }.glue.handover.request(|r| r.queue = q);
 }
 unsafe extern "C" fn queue_destroyed(a: *mut ANativeActivity, _: *mut AInputQueue) {
-    unsafe { glue(a) }.0.request(|r| r.queue = null_mut());
+    unsafe { instance(a) }.glue.handover.request(|r| r.queue = null_mut());
 }
 unsafe extern "C" fn focus_changed(a: *mut ANativeActivity, focused: i32) {
     if focused != 0 {
-        unsafe { immersive::hide_system_bars(a) };
+        unsafe {
+            system::hide_system_bars(a);
+            request(a, |_| {}); // a screen reader may have been switched on
+        }
     }
 }
 unsafe extern "C" fn destroy(a: *mut ANativeActivity) {
     info!("Activity destroyed");
     let mut instance = unsafe { Box::from_raw((*a).instance.cast::<Instance>()) };
-    instance.glue.0.quit(NOTHING);
+    unsafe { instance.views.get_mut().stop(a) };
+    instance.glue.handover.quit(NOTHING);
     if let Some(t) = instance.thread.take() {
         let _ = t.join();
     }
@@ -108,17 +146,24 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(activity: *mut ANativeActivity
         c.on_input_queue_created = Some(queue_created);
         c.on_input_queue_destroyed = Some(queue_destroyed);
         c.on_window_focus_changed = Some(focus_changed);
+        c.on_configuration_changed = Some(configuration_changed);
         c.on_destroy = Some(destroy);
     }
 
-    let glue = Arc::new(Glue(Handover::new(NOTHING)));
+    let (screen_reader, mut views) = accessibility::channel();
+    unsafe { views.start(activity, screen_reader_wake) };
+    let glue = Arc::new(Glue {
+        handover: Handover::new(NOTHING),
+        environment: Mutex::new(unsafe { system::environment(activity) }),
+        screen_reader,
+    });
     let (for_thread, ptr) = (Arc::clone(&glue), ActivityPtr(activity));
     let thread = std::thread::Builder::new().name("sidescreen-ui".into()).spawn(move || {
         // Runs even if the app panics, so the UI thread can never hang.
         struct Finished(Arc<Glue>);
         impl Drop for Finished {
             fn drop(&mut self) {
-                self.0 .0.finish();
+                self.0.handover.finish();
             }
         }
         let guard = Finished(for_thread);
@@ -127,7 +172,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(activity: *mut ANativeActivity
     });
     if let Err(e) = &thread {
         warn!("cannot start the UI thread: {e}");
-        glue.0.finish();
+        glue.handover.finish();
     }
-    unsafe { (*activity).instance = Box::into_raw(Box::new(Instance { glue, thread: thread.ok() })).cast() };
+    unsafe { (*activity).instance = Box::into_raw(Box::new(Instance { glue, views: RefCell::new(views), thread: thread.ok() })).cast() };
 }

@@ -50,12 +50,32 @@ adb shell settings put secure immersive_mode_confirmations confirmed # no one-ti
 adb shell input keyevent 82 || true
 sleep 8
 
-SIZE=($(adb shell wm size | tail -1 | grep -oE '[0-9]+'))
-W=$((SIZE[0] > SIZE[1] ? SIZE[0] : SIZE[1])); H=$((SIZE[0] > SIZE[1] ? SIZE[1] : SIZE[0]))
-echo "screen ${W}x$H"
 adb pull -q /system/fonts/Roboto-Regular.ttf "$OUT/font.ttf"
-mkdir -p "$OUT/expected"
-cargo run -q --release --locked --example render -p sidescreen-ui -- "$OUT/font.ttf" "$OUT/expected" $W $H
+cargo build -q --release --locked --example render -p sidescreen-ui
+
+# The size of the app's window, as it last reported it.
+window() { adb logcat -d -s SideScreen | grep -oE "Window (is now )?[0-9]+x[0-9]+" | tail -1 | grep -oE '[0-9]+' | xargs; }
+# Draw what the app should show now, for its window and the phone's settings.
+prepare() {
+    read -r W H <<<"$(window)"
+    local d f i
+    read -r d f i <<<"$(adb logcat -d -s SideScreen | grep "Display density" | tail -1 | sed -E 's/.*density ([0-9.]+) text ([0-9.]+) insets \[([^]]*)\].*/\1 \2 \3/; s/,//g')"
+    echo "window ${W}x$H density $d text $f insets $i"
+    mkdir -p "$OUT/expected"
+    # shellcheck disable=SC2086
+    target/release/examples/render "$OUT/font.ttf" "$OUT/expected" $W $H $d $f $i
+}
+# Where to tap: `at menu disconnect`
+at() { awk -v s="$1" -v b="$2" '$1 == s && $2 == b { print $3, $4 }' "$OUT/expected/positions.txt"; }
+turn() { # portrait or landscape
+    for _ in 1 2 3 4; do
+        read -r W H <<<"$(window)"
+        if [[ $1 == portrait ]]; then ((H > W)) && break; else ((W > H)) && break; fi
+        adb emu rotate >/dev/null; sleep 4
+    done
+    prepare
+    if [[ $1 == portrait ]]; then ((H > W)); else ((W > H)); fi || fail "the app does not turn to $1"
+}
 
 FAILED=0
 RESULTS="$OUT/results.txt"
@@ -110,21 +130,30 @@ adb shell settings put global hide_error_dialogs 1
 adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null || true
 adb logcat -c
 stdbuf -oL target/release/examples/replay 482915 "$OUT/video.h264" 1920 1080 30 >"$OUT/host.txt" 2>"$OUT/host.log" &
+HOST=$!
 adb reverse tcp:54321 tcp:54321
 
 adb shell am start -W -n com.sidescreen.client/android.app.NativeActivity
-wait_screen 1-start start
-
+for _ in $(seq 30); do [[ -n "$(window)" ]] && break; sleep 1; done
 type_code() { for d in $(sed 's/./& /g' <<<"$1"); do adb shell input keyevent $((7 + d)); done; }
+tap() { adb shell input tap $(at "$1" "$2"); }
+
+echo "=== portrait and landscape"
+turn landscape; wait_screen 1-start-landscape start
+turn portrait; wait_screen 1-start start
 type_code 111111; sleep 1; shot 2-typed
 adb shell input keyevent 66; wait_screen 3-wrong-code wrong-code
-type_code 482915; adb shell input keyevent 66
+# On the screen's own keys this time.
+for d in 4 8 2 9 1 5; do tap start $d; done
+tap ready connect
 wait_video 4-streaming
-sleep 1; shot 5-streaming-later
+sleep 5; shot 5-streaming-later
 grep -q PAIRED "$OUT/host.txt" || fail "did not pair"
+cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video does not move"
+turn landscape; wait_video 5-streaming-landscape
 
-adb shell input tap 1200 540
-adb shell input swipe 800 400 1400 700 300
+adb shell input tap $((W / 2)) $((H / 2))
+adb shell input swipe $((W / 3)) $((H / 3)) $((W * 2 / 3)) $((H * 2 / 3)) 300
 adb shell input keyevent 29
 sleep 1
 grep -q "action: Down" "$OUT/host.txt" && pass "touch arrived" || fail "no touch arrived"
@@ -133,21 +162,24 @@ grep -q "Key { key_code: 29, pressed: true }" "$OUT/host.txt" && pass "key arriv
 # Leave the app and come back while streaming.
 adb shell input keyevent 3; sleep 3
 adb shell am start -n com.sidescreen.client/android.app.NativeActivity; sleep 2; wait_video 6-resumed
-adb shell input keyevent 4; sleep 2; shot 7-menu
-cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video does not move"
-# "Disconnect" in the dialog, at (378, 266) on the UI's 960x440 grid.
-read -r X Y <<<"$(awk "BEGIN{s=$W/960; if ($H/440 < s) s=$H/440; print int(($W-960*s)/2+378*s), int(($H-440*s)/2+266*s)}")"
-adb shell input tap $X $Y
+if [[ -n "$(at streaming menu)" ]]; then tap streaming menu; else adb shell input keyevent 4; fi
+sleep 2; shot 7-menu
+tap menu disconnect
 for _ in $(seq 20); do adb logcat -d | grep 'Session ended' >/dev/null && break; sleep 1; done
 wait_screen 8-disconnected disconnected
-same_screen 1-start start 0.99
-same_screen 3-wrong-code wrong-code 0.99
 same_screen 8-disconnected disconnected 0.99
 
 echo "=== reconnect"
 type_code 482915; adb shell input keyevent 66
 wait_video 9-reconnected
 [[ $(grep -c PAIRED "$OUT/host.txt") == 2 ]] && pass "reconnected after disconnecting" || fail "did not reconnect"
+
+echo "=== the connection breaks"
+host() { stdbuf -oL target/release/examples/replay "$1" "$OUT/video.h264" 1920 1080 30 >>"$OUT/host.txt" 2>>"$OUT/host.log" & HOST=$!; }
+kill -9 $HOST; sleep 1.5; shot 9-reconnecting
+adb logcat -d | grep "Trying to reconnect" >/dev/null && pass "a lost connection is noticed" || fail "a lost connection is not noticed"
+host 482915; wait_video 9-back-again
+[[ $(grep -c PAIRED "$OUT/host.txt") == 3 ]] && pass "reconnected by itself" || fail "did not reconnect by itself"
 
 adb logcat -d >"$OUT/logcat.txt"
 echo "=== 15 cold starts on a busy phone"
@@ -168,7 +200,7 @@ for i in $(seq 15); do
         sleep 1
     done
 done
-wait_screen 10-after-cold-starts start
+prepare; wait_screen 10-after-cold-starts start
 [[ $STARTED == 15 ]] && pass "15 of 15 cold starts" || fail "only $STARTED of 15 cold starts"
 adb logcat -d >"$OUT/logcat-cold-starts.txt"
 grep " SideScreen: " "$OUT/logcat-cold-starts.txt" | tail -5 || true

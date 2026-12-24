@@ -5,6 +5,7 @@
 use crate::ffi::{AHardwareBuffer, ANativeWindow, ANativeWindow_getHeight, ANativeWindow_getWidth};
 use crate::video::Picture;
 use sidescreen_base::{bail, warn, Context, Result};
+use sidescreen_ui::Rect;
 use std::ffi::{c_char, c_void};
 use std::ptr::{null, null_mut};
 
@@ -222,21 +223,24 @@ impl Renderer {
         }
     }
 
-    /// Draw the video into `area` (x, y, w, h in pixels) and/or the UI, then
-    /// present. Returns false if the window can no longer be drawn to.
+    /// Draw the video into `area` (x, y, w, h in pixels) and/or the given part
+    /// of the UI picture, then present. Returns false if the window can no longer be drawn to.
     #[must_use]
-    pub fn draw(&self, video: Option<(&Picture, [f32; 4])>, ui: bool) -> bool {
+    pub fn draw(&self, video: Option<(&Picture, [f32; 4])>, ui: Option<Rect>) -> bool {
         unsafe {
             glViewport(0, 0, self.width, self.height);
             glClearColor(0.0, 0.0, 0.0, 1.0);
             glClear(0x4000);
             let image = video.map_or(null_mut(), |(p, area)| self.draw_video(p, area));
-            if ui {
+            if let Some(r) = ui {
                 glEnable(GL_BLEND);
                 glBlendFunc(1, 0x0303); // premultiplied alpha
                 glUseProgram(self.ui_program);
                 glBindTexture(GL_TEXTURE_2D, self.ui_texture);
-                quad([-1.0, 1.0, 1.0, -1.0], [0.0, 0.0, 1.0, 1.0]);
+                quad(self.clip(r.x, r.y, r.w, r.h), {
+                    let (w, h) = (self.width as f32, self.height as f32);
+                    [r.x / w, r.y / h, (r.x + r.w) / w, (r.y + r.h) / h]
+                });
                 glDisable(GL_BLEND);
             }
             let presented = eglSwapBuffers(self.display, self.surface) != 0;
@@ -248,6 +252,12 @@ impl Renderer {
             }
             presented
         }
+    }
+
+    /// Pixels to OpenGL's coordinates: left, top, right, bottom.
+    fn clip(&self, x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+        let (sw, sh) = (self.width as f32, self.height as f32);
+        [x / sw * 2.0 - 1.0, 1.0 - y / sh * 2.0, (x + w) / sw * 2.0 - 1.0, 1.0 - (y + h) / sh * 2.0]
     }
 
     unsafe fn draw_video(&self, picture: &Picture, [x, y, w, h]: [f32; 4]) -> Egl {
@@ -265,9 +275,7 @@ impl Renderer {
             glUseProgram(self.video_program);
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, self.video_texture);
             (self.target_texture)(GL_TEXTURE_EXTERNAL_OES, image);
-            let (sw, sh) = (self.width as f32, self.height as f32);
-            let clip = [x / sw * 2.0 - 1.0, 1.0 - y / sh * 2.0, (x + w) / sw * 2.0 - 1.0, 1.0 - (y + h) / sh * 2.0];
-            quad(clip, uv);
+            quad(self.clip(x, y, w, h), uv);
             image
         }
     }

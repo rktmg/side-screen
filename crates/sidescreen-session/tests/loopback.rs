@@ -4,8 +4,9 @@ use sidescreen_base::Result;
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{InputEvent, PointerAction, VideoConfig};
 use sidescreen_security::PairingCode;
-use sidescreen_session::client::{connect, VideoSink};
+use sidescreen_session::client::{connect, connect_cancellable, Cancel, Connection, Problem, VideoSink};
 use sidescreen_session::host::{serve, ActiveDevice, InputSink, Platform, Restart, VideoOutput, VideoStream};
+use sidescreen_session::reconnect::Pairing;
 use sidescreen_video::{Codec, CodecConfig, EncodedFrame, VideoFormat};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -513,4 +514,121 @@ fn only_one_of_two_racing_phones_streams() {
         let refused = outcomes.iter().filter(|o| matches!(o, Err(e) if e.contains("Another device"))).count();
         assert_eq!((streamed, refused), (1, 1), "{outcomes:?}");
     }
+}
+
+#[test]
+fn failures_say_what_to_do_next() {
+    let host = start_host(100);
+    let problem = |r: Result<_, sidescreen_session::client::Failure>| r.map(|_: Connection| ()).err().unwrap().problem;
+
+    assert_eq!(problem(connect(host.addr, &other_code(&host.code), "p", "t")), Problem::WrongCode);
+    let first = connect(host.addr, &host.code, "a", "t").unwrap();
+    assert_eq!(problem(connect(host.addr, &host.code, "b", "t")), Problem::Busy);
+    drop(first);
+
+    // Nothing listens there any more.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    assert_eq!(problem(connect(free, "123456", "p", "t")), Problem::Unreachable);
+    // An adb tunnel without the Mac app: connects, then closes.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let t = std::thread::spawn(move || drop(l.accept()));
+    assert_eq!(problem(connect(addr, "123456", "p", "t")), Problem::Unreachable);
+    t.join().unwrap();
+}
+
+#[test]
+fn an_attempt_can_be_cancelled_while_the_mac_is_silent() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let cancel = Cancel::default();
+    let other = cancel.clone();
+    let started = Instant::now();
+    let t = std::thread::spawn(move || connect_cancellable(addr, "123456", "p", "t", &other).err().unwrap().problem);
+    let _silent = l.accept().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    cancel.cancel();
+    assert_eq!(t.join().unwrap(), Problem::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // Cancelled before it even started.
+    assert_eq!(connect_cancellable(addr, "123456", "p", "t", &cancel).err().unwrap().problem, Problem::Cancelled);
+}
+
+/// Stands in for the USB cable: forwards connections until it is unplugged.
+struct Cable {
+    addr: SocketAddr,
+    plugged: Arc<AtomicBool>,
+    open: Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl Cable {
+    fn new(mac: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let plugged = Arc::new(AtomicBool::new(true));
+        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (p, o) = (Arc::clone(&plugged), Arc::clone(&open));
+        std::thread::spawn(move || {
+            for phone in listener.incoming().map_while(Result::<_, std::io::Error>::ok) {
+                if !p.load(Ordering::Acquire) { continue; } // closes it at once
+                let mac = std::net::TcpStream::connect(mac).unwrap();
+                for (from, to) in [(&phone, &mac), (&mac, &phone)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+                o.lock().unwrap().extend([phone, mac]);
+            }
+        });
+        Self { addr, plugged, open }
+    }
+
+    fn unplug(&self) {
+        self.plugged.store(false, Ordering::Release);
+        for s in self.open.lock().unwrap().drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+#[test]
+fn a_pulled_cable_is_reported_as_lost_and_the_same_code_reconnects() {
+    let host = start_host(100);
+    let cable = Cable::new(host.addr);
+    let mut pairing = Pairing::new(host.code.clone());
+    let count = AtomicUsize::new(0);
+    let sink = || Sink { configured: 0, frames: 0, last: None, fail_at: None, size: 100, count: &count, delay: Duration::ZERO, produced: None, max_lag: 0 };
+
+    let conn = connect(cable.addr, pairing.code(), "p", "t").unwrap();
+    pairing.paired(Instant::now());
+    let failure = std::thread::scope(|s| {
+        s.spawn(|| {
+            while count.load(Ordering::Acquire) < 20 { std::thread::sleep(Duration::from_millis(2)); }
+            cable.unplug();
+        });
+        conn.run(&mut sink()).unwrap_err()
+    });
+    assert_eq!(failure.problem, Problem::Lost, "{failure}");
+    assert!(pairing.failed(&failure, Instant::now()).is_some());
+
+    // Still unplugged: tried again, and allowed to go on trying.
+    let failure = connect(cable.addr, pairing.code(), "p", "t").err().unwrap();
+    assert_eq!(failure.problem, Problem::Unreachable, "{failure}");
+    assert!(pairing.failed(&failure, Instant::now()).is_some());
+
+    cable.plugged.store(true, Ordering::Release);
+    wait_idle(&host);
+    let conn = connect(cable.addr, pairing.code(), "p", "t").unwrap();
+    let remote = conn.remote.clone();
+    let before = count.load(Ordering::Acquire);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while count.load(Ordering::Acquire) < before + 20 { std::thread::sleep(Duration::from_millis(2)); }
+            remote.disconnect();
+        });
+        conn.run(&mut sink()).unwrap();
+    });
 }

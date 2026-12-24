@@ -13,3 +13,8 @@
 - An app that keeps guessing codes can delay a new pairing, see SECURITY.md.
 - One phone at a time. Only the first finger moves the pointer.
 - The stream is at most 1920 × 1080 at 60 frames per second.
+- **Screen readers.** The phone app draws its own screen. For TalkBack it places
+  invisible, described views over the controls. This was tested only against a
+  stand-in for Android, not yet with TalkBack on a phone.
+- On a phone that the picture fills completely there is no room for a button
+  beside it; go back to open the menu.

@@ -3,20 +3,21 @@
 use crate::ffi::*;
 use crate::gl::{system_font, Renderer};
 use crate::video::{FrameSource, Picture, Player};
+use crate::system::Environment;
 use crate::{Glue, Looper, Resources};
 use sidescreen_base::handover::Wake;
-use sidescreen_base::{info, warn, Error, Result};
+use sidescreen_base::{info, warn, Error};
 use sidescreen_input::fit_viewport;
 use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT};
-use sidescreen_session::client::{connect, Remote};
-use sidescreen_ui::{Action, Button, Canvas, Font, Screen, Touch, Ui};
+use sidescreen_session::client::{connect_cancellable, Cancel, Failure, Problem, Remote};
+use sidescreen_session::reconnect::Pairing;
+use sidescreen_ui::{Action, Back, Button, Canvas, Direction, Font, Rect, Screen, Tone, Touch, Ui};
 use std::ffi::CStr;
 use std::ptr::null_mut;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const HINT_TIME: Duration = Duration::from_secs(4);
 /// Pause before drawing to a window again that has refused a picture.
 const WINDOW_RETRY: Duration = Duration::from_secs(1);
 /// Pictures to draw after a resize. Graphics drivers may already hold a buffer
@@ -25,14 +26,17 @@ const DRAWS_AFTER_RESIZE: u32 = 3;
 
 const KEY_BACK: i32 = 4;
 const KEY_DEL: i32 = 67;
+const KEY_ESCAPE: i32 = 111;
 /// Volume, power, mute, media: always left to the phone.
 const SYSTEM_KEYS: [i32; 11] = [3, 24, 25, 26, 79, 85, 126, 127, 164, 220, 221];
 
 /// From session threads to the render thread.
 enum Event {
-    Paired(Remote),
+    /// With the name of the Mac.
+    Paired(Remote, String),
     Video(Arc<FrameSource>),
-    Ended(Result<()>),
+    /// `Ok` if the Mac ended it.
+    Ended(Result<(), Failure>),
 }
 
 struct App {
@@ -48,15 +52,28 @@ struct App {
     /// Pictures still to be drawn although nothing changes.
     extra_draws: u32,
     canvas: Canvas,
-    tx: Sender<Event>,
+    environment: Environment,
+    /// Events carry the number of the attempt they belong to.
+    tx: Sender<(u64, Event)>,
+    attempt: u64,
+    cancel: Cancel,
+    /// Set from the first attempt until the user, the Mac or an error that
+    /// cannot be waited out ends it.
+    pairing: Option<Pairing>,
+    retry_at: Option<Instant>,
     remote: Option<Remote>,
     source: Option<Arc<FrameSource>>,
     /// Newest picture first. The older one is kept for one more frame because
     /// the GPU may still be reading it.
     pictures: [Option<Picture>; 2],
-    hint_until: Option<Instant>,
-    /// Whether the gesture in progress started on the video.
-    touching_video: bool,
+    /// When the UI wants to change by itself.
+    ui_wakes_at: Option<Instant>,
+    /// Where the finger is that started on the video, relative to it.
+    touching_video: Option<(f32, f32)>,
+    /// Whether the gesture in progress started beside the video.
+    touching_ui: bool,
+    /// The control under a screen reader user's exploring finger.
+    hover: Option<usize>,
 }
 
 pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
@@ -77,7 +94,7 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
     };
     // From here on every hand-over wakes this thread, including one that was
     // requested while the font was still loading.
-    glue.0.attach(Looper(looper));
+    glue.handover.attach(Looper(looper));
 
     let (tx, rx) = mpsc::channel();
     let mut app = App {
@@ -90,16 +107,23 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         retry_window_at: None,
         extra_draws: 0,
         canvas: Canvas::new(0, 0),
+        environment: Environment::default(),
         tx,
+        attempt: 0,
+        cancel: Cancel::default(),
+        pairing: None,
+        retry_at: None,
         remote: None,
         source: None,
         pictures: [None, None],
-        hint_until: None,
-        touching_video: false,
+        ui_wakes_at: None,
+        touching_video: None,
+        touching_ui: false,
+        hover: None,
     };
 
     loop {
-        let deadline = app.hint_until.into_iter().chain(app.retry_window_at).min();
+        let deadline = [app.ui_wakes_at, app.retry_window_at, app.retry_at].into_iter().flatten().min();
         let timeout = match deadline {
             _ if app.extra_draws > 0 && app.renderer.is_some() => 16,
             Some(t) => t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1,
@@ -107,27 +131,28 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         };
         unsafe { ALooper_pollOnce(timeout, null_mut(), null_mut(), null_mut()) };
 
-        let Some(Resources { queue, .. }) = glue.0.sync(|old, new| app.apply(old, new)) else {
+        let Some(Resources { queue, .. }) = glue.handover.sync(|old, new| app.apply(old, new)) else {
             break;
         };
+        app.set_environment(glue.environment());
         if !queue.is_null() {
             app.read_input(queue);
         }
-        while let Ok(event) = rx.try_recv() {
-            app.on_event(event);
+        while let Ok((attempt, event)) = rx.try_recv() {
+            app.on_event(attempt, event);
         }
-        if app.hint_until.is_some_and(|t| Instant::now() >= t) {
-            app.hint_until = None;
-            app.ui.hide_hint();
+        if app.retry_at.is_some_and(|t| Instant::now() >= t) {
+            app.start_attempt();
         }
         if app.retry_window_at.is_some_and(|t| Instant::now() >= t) {
             app.open_window();
         }
+        // A hidden screen need not change.
+        app.ui_wakes_at = if app.renderer.is_some() { app.ui.tick(Instant::now()) } else { None };
         app.render();
+        app.update_screen_reader(glue);
     }
-    if let Some(r) = &app.remote {
-        r.disconnect();
-    }
+    app.stop_session();
 }
 
 impl App {
@@ -170,6 +195,25 @@ impl App {
         }
     }
 
+    fn set_environment(&mut self, new: Environment) {
+        if new != self.environment {
+            let m = new.metrics;
+            info!("Display density {} text {} insets {:?} screen reader {}", m.density, m.font_scale, m.insets, new.screen_reader);
+            self.environment = new;
+            self.ui.set_metrics(m);
+        }
+    }
+
+    fn update_screen_reader(&mut self, glue: &Glue) {
+        let say = self.ui.take_announcement();
+        if self.environment.screen_reader {
+            glue.screen_reader.update(self.ui.nodes(), self.hover, say);
+        } else {
+            self.hover = None;
+            glue.screen_reader.update(Vec::new(), None, None); // free if nothing changed
+        }
+    }
+
     fn resize(&mut self) {
         if let Some(r) = &self.renderer {
             let (w, h) = (r.width.max(1) as usize, r.height.max(1) as usize);
@@ -180,10 +224,6 @@ impl App {
     }
 
     // ── Rendering ─────────────────────────────────────────────────────────
-
-    fn streaming(&self) -> bool {
-        matches!(self.ui.screen, Screen::Streaming { .. })
-    }
 
     /// Where the video goes on screen: (x, y, w, h).
     fn video_area(&self) -> Option<[f32; 4]> {
@@ -199,6 +239,7 @@ impl App {
         if let Some(p) = new_picture {
             let previous = self.pictures[0].replace(p);
             self.pictures[1] = previous;
+            self.ui.show_picture();
         }
 
         if self.renderer.as_mut().is_some_and(Renderer::update_size) {
@@ -207,22 +248,23 @@ impl App {
             }
             self.resize();
         }
-        let streaming = self.streaming();
         let area = self.video_area();
+        let picture_size = self.source.as_ref().map(|s| (s.width, s.height));
+        self.ui.set_video(area.zip(picture_size).map(|([x, y, w, h], size)| (Rect::new(x, y, w, h), size)));
         let Some(renderer) = &self.renderer else { return };
 
-        let show_ui = !streaming || self.ui.has_overlay();
+        let overlay = self.ui.overlay();
         if self.ui.take_dirty() {
             redraw = true;
-            if show_ui {
+            if overlay.is_some() {
                 self.ui.draw(&mut self.canvas, &mut self.font);
                 renderer.upload_ui(&self.canvas.pixels);
             }
         }
         if redraw || self.extra_draws > 0 {
             self.extra_draws = self.extra_draws.saturating_sub(1);
-            let video = self.pictures[0].as_ref().zip(area).filter(|_| streaming);
-            if !renderer.draw(video, show_ui) {
+            let video = self.pictures[0].as_ref().zip(area);
+            if !renderer.draw(video, overlay) {
                 self.renderer = None;
                 self.retry_window_at = Some(Instant::now() + WINDOW_RETRY);
             }
@@ -231,60 +273,117 @@ impl App {
 
     // ── Connection ────────────────────────────────────────────────────────
 
-    fn start_session(&mut self, code: String) {
+    /// Connect with the current pairing's code, for the first time or again.
+    fn start_attempt(&mut self) {
         // Safety: only used for waking, which is allowed from any thread.
         struct Shared(Looper);
         unsafe impl Send for Shared {}
 
+        self.retry_at = None;
+        let Some(pairing) = &self.pairing else { return };
+        let code = pairing.code().to_string();
+        self.attempt += 1;
+        self.cancel = Cancel::default();
+        let (attempt, cancel) = (self.attempt, self.cancel.clone());
         let looper = Shared(Looper(self.looper));
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new().name("sidescreen-session".into()).spawn(move || {
             let Shared(looper) = { looper };
             let send = |event| {
-                let _ = tx.send(event);
+                let _ = tx.send((attempt, event));
                 looper.wake();
             };
             let address = ([127, 0, 0, 1], DEFAULT_PORT).into();
-            let result = connect(address, &code, &device_name(), env!("CARGO_PKG_VERSION")).and_then(|c| {
-                send(Event::Paired(c.remote.clone()));
+            let version = env!("CARGO_PKG_VERSION");
+            let result = connect_cancellable(address, &code, &device_name(), version, &cancel).and_then(|c| {
+                send(Event::Paired(c.remote.clone(), c.host_name.clone()));
                 let mut player = Player::new(looper.0, |source| send(Event::Video(source)));
                 c.run(&mut player)
             });
+            match &result {
+                Ok(()) => info!("Session ended"),
+                Err(e) => warn!("Session: {e}"),
+            }
             send(Event::Ended(result));
         });
         if let Err(e) = spawned {
-            let _ = self.tx.send(Event::Ended(Err(Error::from(e))));
+            let _ = self.tx.send((attempt, Event::Ended(Err(Error::from(e).into()))));
         }
     }
 
-    fn on_event(&mut self, event: Event) {
+    /// End the connection or the attempt to get one, whatever its state.
+    fn stop_session(&mut self) {
+        self.attempt += 1; // whatever it still reports is no longer of interest
+        self.cancel.cancel();
+        if let Some(r) = &self.remote {
+            r.disconnect();
+        }
+        self.pairing = None;
+        self.retry_at = None;
+        self.connection_gone();
+        self.keep_screen_on(false);
+    }
+
+    fn connection_gone(&mut self) {
+        self.remote = None;
+        self.pictures = [None, None];
+        self.source = None;
+        self.touching_video = None;
+        self.touching_ui = false;
+    }
+
+    fn on_event(&mut self, attempt: u64, event: Event) {
+        if attempt != self.attempt {
+            if let Event::Paired(remote, _) = event {
+                remote.disconnect(); // cancelled just too late
+            }
+            return;
+        }
         match event {
-            Event::Paired(remote) => {
+            Event::Paired(remote, host) => {
                 self.remote = Some(remote);
-                self.ui.show_streaming();
-                self.hint_until = Some(Instant::now() + HINT_TIME);
+                if let Some(p) = &mut self.pairing {
+                    p.paired(Instant::now());
+                }
+                self.ui.show_connected(&host);
                 self.keep_screen_on(true);
             }
             Event::Video(source) => self.source = Some(source),
             Event::Ended(result) => {
-                self.remote = None;
-                self.pictures = [None, None];
-                self.source = None;
-                self.hint_until = None;
-                self.touching_video = false;
-                self.keep_screen_on(false);
+                self.connection_gone();
                 match result {
-                    Ok(()) => {
-                        info!("Session ended");
-                        self.ui.show_connect("Disconnected.", false);
-                    }
-                    Err(e) => {
-                        warn!("Session: {e}");
-                        self.ui.show_connect(&e.to_string(), true);
-                    }
+                    Ok(()) => self.give_up("The Mac ended the connection.", Tone::Info),
+                    Err(failure) => self.on_failure(&failure),
                 }
             }
         }
+    }
+
+    fn on_failure(&mut self, failure: &Failure) {
+        let next = self.pairing.as_mut().and_then(|p| p.failed(failure, Instant::now()));
+        if next.is_some() {
+            info!("Trying to reconnect");
+            self.retry_at = next;
+            self.ui.show_reconnecting();
+            return;
+        }
+        let reconnecting = self.pairing.as_ref().is_some_and(Pairing::is_reconnecting);
+        match failure.problem {
+            Problem::WrongCode if reconnecting => {
+                self.give_up("The Mac shows a new code now. Enter it to connect again.", Tone::WrongCode);
+            }
+            Problem::WrongCode => self.give_up(&failure.to_string(), Tone::WrongCode),
+            Problem::Lost | Problem::Unreachable | Problem::Busy if reconnecting => {
+                self.give_up("The connection to the Mac is gone. Check the cable, then enter the code again.", Tone::Error);
+            }
+            _ => self.give_up(&failure.to_string(), Tone::Error),
+        }
+    }
+
+    fn give_up(&mut self, message: &str, tone: Tone) {
+        self.pairing = None;
+        self.keep_screen_on(false);
+        self.ui.show_connect(message, tone);
     }
 
     fn keep_screen_on(&self, on: bool) {
@@ -295,12 +394,18 @@ impl App {
 
     fn run_action(&mut self, action: Option<Action>) {
         match action {
-            Some(Action::Connect { code }) => self.start_session(code),
+            Some(Action::Connect { code }) => {
+                self.pairing = Some(Pairing::new(code));
+                self.start_attempt();
+            }
+            Some(Action::Cancel) => {
+                info!("Cancelled");
+                self.stop_session();
+            }
             Some(Action::Disconnect) => {
                 info!("Disconnecting");
-                if let Some(r) = &self.remote {
-                    r.disconnect();
-                }
+                self.stop_session();
+                self.ui.show_connect("Disconnected.", Tone::Info);
             }
             None => {}
         }
@@ -326,36 +431,78 @@ impl App {
     fn on_key(&mut self, event: *const AInputEvent) -> bool {
         let (action, key) = unsafe { (AKeyEvent_getAction(event), AKeyEvent_getKeyCode(event)) };
         let down = action == 0;
-        if key == KEY_BACK {
+        let to_mac = self.ui.controls_mac();
+        if key == KEY_BACK || (key == KEY_ESCAPE && !to_mac) {
             if self.ui.screen == Screen::Connect {
                 return false; // the system closes the app
             }
             if !down {
-                self.ui.back();
+                self.release_video_touch();
+                if let Back::Handled(action) = self.ui.back() {
+                    self.run_action(action);
+                }
             }
             return true;
         }
         if SYSTEM_KEYS.contains(&key) {
             return false;
         }
-        if self.streaming() {
+        if to_mac {
             if let (Some(r), 0 | 1) = (&self.remote, action) {
                 r.send_input(InputEvent::Key { key_code: key as u32, pressed: down });
             }
             return true;
         }
-        let button = match key {
-            7..=16 => Button::Digit((key - 7) as u8),
-            144..=153 => Button::Digit((key - 144) as u8),
-            KEY_DEL => Button::Backspace,
-            66 | 160 => Button::Connect,
+        if !down {
+            return matches!(key, 7..=16 | 19..=23 | 61 | 62 | 66 | KEY_DEL | 144..=153 | 160);
+        }
+        let action = match key {
+            7..=16 => self.ui.press(Button::Digit((key - 7) as u8)),
+            144..=153 => self.ui.press(Button::Digit((key - 144) as u8)),
+            KEY_DEL => self.ui.press(Button::Backspace),
+            23 | 62 | 66 | 160 => self.ui.enter(), // D-pad centre, space, both Enter keys
+            19..=22 | 61 => {
+                self.ui.move_focus(match key {
+                    19 => Direction::Up,
+                    20 => Direction::Down,
+                    21 => Direction::Left,
+                    22 => Direction::Right,
+                    _ => Direction::Next, // Tab
+                });
+                None
+            }
             _ => return false,
         };
-        if down {
-            let action = self.ui.press(button);
-            self.run_action(action);
-        }
+        self.run_action(action);
         true
+    }
+
+    /// Let go of the Mac's mouse button if a dialog interrupts a touch.
+    fn release_video_touch(&mut self) {
+        if let (Some((x, y)), Some(remote)) = (self.touching_video.take(), &self.remote) {
+            remote.send_input(InputEvent::Pointer { x, y, action: PointerAction::Cancel, pointer_id: 0 });
+        }
+    }
+
+    /// A touch on the app's own controls.
+    fn touch_ui(&mut self, action: i32, (x, y): (f32, f32)) {
+        self.hover = None;
+        let phase = match action {
+            0 => Touch::Down,
+            1 => Touch::Up,
+            2 => Touch::Move,
+            3 => Touch::Cancel,
+            // While a screen reader is on, one finger explores: it "hovers".
+            7 | 9 => {
+                if self.environment.screen_reader {
+                    self.hover = self.ui.nodes().iter().position(|n| n.rect.contains(x, y));
+                }
+                return;
+            }
+            _ => return,
+        };
+        let action = self.ui.touch(phase, x, y);
+        self.run_action(action);
     }
 
     fn on_motion(&mut self, event: *const AInputEvent) -> bool {
@@ -363,28 +510,40 @@ impl App {
         let (action, index) = (raw & 0xff, (raw >> 8 & 0xff) as usize);
         let point = |i| unsafe { (AMotionEvent_getX(event, i), AMotionEvent_getY(event, i)) };
 
-        if self.ui.screen != (Screen::Streaming { menu: false }) {
-            let phase = match action {
-                0 => Touch::Down,
-                1 => Touch::Up,
-                2 => Touch::Move,
-                3 => Touch::Cancel,
-                _ => return true,
-            };
+        if !self.ui.controls_mac() {
+            self.touch_ui(action, point(0));
+            return true;
+        }
+        let Some([vx, vy, vw, vh]) = self.video_area() else {
+            return true;
+        };
+        let on_video = {
             let (x, y) = point(0);
-            let action = self.ui.touch(phase, x, y);
-            self.run_action(action);
+            x >= vx && x < vx + vw && y >= vy && y < vy + vh
+        };
+        // A gesture belongs to the side it started on.
+        if action == 0 {
+            self.touching_ui = !on_video;
+        }
+        let beside = self.touching_ui && matches!(action, 0..=3);
+        if beside || (matches!(action, 7 | 9 | 10) && !on_video) {
+            self.touching_ui &= !matches!(action, 1 | 3);
+            self.touch_ui(action, point(0));
             return true;
         }
 
-        let (Some([vx, vy, vw, vh]), Some(remote)) = (self.video_area(), &self.remote) else {
+        let Some(remote) = &self.remote else {
             return true;
         };
-        let send = |i: usize, action: PointerAction| {
+        let relative = |i| {
             let (x, y) = point(i);
+            (((x - vx) / vw).clamp(0.0, 1.0), ((y - vy) / vh).clamp(0.0, 1.0))
+        };
+        let send = |i: usize, action: PointerAction| {
+            let (x, y) = relative(i);
             remote.send_input(InputEvent::Pointer {
-                x: ((x - vx) / vw).clamp(0.0, 1.0),
-                y: ((y - vy) / vh).clamp(0.0, 1.0),
+                x,
+                y,
                 action,
                 pointer_id: unsafe { AMotionEvent_getPointerId(event, i) } as u32,
             });
@@ -392,24 +551,17 @@ impl App {
         let count = unsafe { AMotionEvent_getPointerCount(event) };
         match action {
             0 => {
-                // Ignore gestures that start on the black bars.
-                let (x, y) = point(0);
-                self.touching_video = x >= vx && x < vx + vw && y >= vy && y < vy + vh;
-                if self.touching_video {
-                    send(0, PointerAction::Down);
-                }
+                self.touching_video = Some(relative(0));
+                send(0, PointerAction::Down);
             }
-            1 if self.touching_video => {
-                send(0, PointerAction::Up);
-                self.touching_video = false;
+            1 if self.touching_video.take().is_some() => send(0, PointerAction::Up),
+            2 if self.touching_video.is_some() => {
+                self.touching_video = Some(relative(0));
+                (0..count).for_each(|i| send(i, PointerAction::Move));
             }
-            2 if self.touching_video => (0..count).for_each(|i| send(i, PointerAction::Move)),
-            3 if self.touching_video => {
-                send(0, PointerAction::Cancel);
-                self.touching_video = false;
-            }
-            5 if self.touching_video && index < count => send(index, PointerAction::Down),
-            6 if self.touching_video && index < count => send(index, PointerAction::Up),
+            3 if self.touching_video.take().is_some() => send(0, PointerAction::Cancel),
+            5 if self.touching_video.is_some() && index < count => send(index, PointerAction::Down),
+            6 if self.touching_video.is_some() && index < count => send(index, PointerAction::Up),
             7 => send(0, PointerAction::Move), // mouse or stylus hovering
             8 => {
                 let axis = |a| unsafe { AMotionEvent_getAxisValue(event, a, 0) };

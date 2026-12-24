@@ -99,5 +99,5 @@ fn main() -> Result<()> {
     )?;
     let remote = connection.remote.clone();
     std::thread::spawn(move || gestures(&remote));
-    connection.run(&mut Ignore)
+    Ok(connection.run(&mut Ignore)?)
 }

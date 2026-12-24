@@ -67,5 +67,5 @@ fn main() -> Result<()> {
         "{} frames ({} keyframes, {} configs), {} bytes, {:.1} fps",
         sink.frames, sink.keyframes, sink.configs, sink.bytes, sink.frames as f64 / secs
     );
-    result
+    Ok(result?)
 }

@@ -123,6 +123,11 @@ impl Font {
         &self.cache[&key]
     }
 
+    /// Can this character be shown?
+    pub fn has(&self, c: char) -> bool {
+        self.glyph_index(c).is_some_and(|g| g != 0)
+    }
+
     pub fn text_width(&mut self, text: &str, size: f32) -> f32 {
         text.chars().map(|c| self.glyph(c, size).advance).sum()
     }

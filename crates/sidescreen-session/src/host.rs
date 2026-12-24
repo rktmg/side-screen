@@ -1,7 +1,7 @@
 //! Mac side: accept a phone, pair, stream video and receive input.
 
 use crate::{
-    clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_PHONE_MESSAGE, MAX_UNPAIRED_MESSAGE,
+    clean_name, split, Receiver, Sender, Until, BUSY, HANDSHAKE_TIMEOUT, MAX_PHONE_MESSAGE, MAX_UNPAIRED_MESSAGE,
     PEER_SILENCE_LIMIT, PING_INTERVAL,
 };
 use sidescreen_base::{bail, info, warn, Context, Error, Result};
@@ -235,8 +235,6 @@ pub fn serve<P: Platform>(
 }
 
 // ── Handshake ─────────────────────────────────────────────────────────────
-
-const BUSY: &str = "Another device is already connected to this Mac.";
 
 fn reject(stream: &mut TcpStream, host_name: String, message: &str) -> Result<()> {
     let ack = HelloAck {

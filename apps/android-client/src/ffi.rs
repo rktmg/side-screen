@@ -52,6 +52,8 @@ pub struct ANativeActivityCallbacks {
     pub on_low_memory: ActivityFn,
 }
 
+pub const ALOOPER_POLL_CALLBACK: i32 = -2;
+pub const ALOOPER_EVENT_INPUT: i32 = 1;
 pub const AWINDOW_FLAG_KEEP_SCREEN_ON: u32 = 0x80;
 
 #[link(name = "android")]
@@ -60,6 +62,9 @@ extern "C" {
     pub fn ANativeActivity_setWindowFlags(activity: *mut ANativeActivity, add: u32, remove: u32);
 
     pub fn ALooper_prepare(opts: i32) -> *mut ALooper;
+    pub fn ALooper_forThread() -> *mut ALooper;
+    pub fn ALooper_addFd(l: *mut ALooper, fd: i32, ident: i32, events: i32, cb: Option<unsafe extern "C" fn(i32, i32, *mut c_void) -> i32>, data: *mut c_void) -> i32;
+    pub fn ALooper_removeFd(l: *mut ALooper, fd: i32) -> i32;
     pub fn ALooper_acquire(looper: *mut ALooper);
     pub fn ALooper_wake(looper: *mut ALooper);
     pub fn ALooper_pollOnce(timeout_ms: i32, fd: *mut i32, events: *mut i32, data: *mut *mut c_void) -> i32;

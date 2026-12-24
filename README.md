@@ -40,7 +40,11 @@ build, so they must be granted again after every update.
 2. Type the six-digit code from the Mac on the phone and tap *Connect*.
 3. Choose under *Phone shows* what to stream: this Mac's main display, any other
    monitor connected to it, or an extra display.
-4. Go back on the phone to disconnect.
+4. To disconnect, tap the button beside the picture or go back on the phone.
+
+The phone app works upright and sideways; sideways gives the larger picture. If
+the connection breaks, it tries to reconnect for a minute. A wrong code, or a
+new one after restarting the Mac app, must be typed in.
 
 ## Build
 
