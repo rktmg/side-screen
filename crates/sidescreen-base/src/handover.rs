@@ -136,7 +136,11 @@ mod tests {
     type Shared = Arc<Handover<u32, Loop>>;
 
     /// The app's render loop, with a start-up phase of the given length.
-    fn worker(h: &Shared, startup: Duration, in_use: mpsc::Sender<u32>) -> std::thread::JoinHandle<()> {
+    fn worker(
+        h: &Shared,
+        startup: Duration,
+        in_use: mpsc::Sender<u32>,
+    ) -> std::thread::JoinHandle<()> {
         let h = Arc::clone(h);
         std::thread::spawn(move || {
             std::thread::sleep(startup);
@@ -184,7 +188,9 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let thread = worker(&h, Duration::from_millis(50), tx);
         h.quit(0);
-        within(Duration::from_secs(5), "early quit", move || thread.join().unwrap());
+        within(Duration::from_secs(5), "early quit", move || {
+            thread.join().unwrap()
+        });
     }
 
     #[test]
@@ -195,7 +201,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             dying.finish(); // e.g. no usable font
         });
-        within(Duration::from_secs(5), "dead worker", move || h.request(|r| *r = 1));
+        within(Duration::from_secs(5), "dead worker", move || {
+            h.request(|r| *r = 1)
+        });
     }
 
     /// The old resource must be out of use when `request` returns.

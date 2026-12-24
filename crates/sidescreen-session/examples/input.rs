@@ -11,8 +11,12 @@ use std::time::Duration;
 
 struct Ignore;
 impl VideoSink for Ignore {
-    fn configure(&mut self, _: &VideoConfig, _: Codec, _: &[u8]) -> Result<()> { Ok(()) }
-    fn decode(&mut self, _: &[u8], _: u64, _: bool) -> Result<()> { Ok(()) }
+    fn configure(&mut self, _: &VideoConfig, _: Codec, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn decode(&mut self, _: &[u8], _: u64, _: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn pause(ms: u64) {
@@ -20,7 +24,12 @@ fn pause(ms: u64) {
 }
 
 fn touch(r: &Remote, action: PointerAction, x: f32, y: f32) {
-    r.send_input(InputEvent::Pointer { x, y, action, pointer_id: 0 });
+    r.send_input(InputEvent::Pointer {
+        x,
+        y,
+        action,
+        pointer_id: 0,
+    });
     pause(40);
 }
 
@@ -49,14 +58,27 @@ fn gestures(r: &Remote) {
     }
     touch(r, Up, 0.7, 0.6);
     pause(300);
-    r.send_input(InputEvent::Scroll { delta_x: 0.0, delta_y: 3.0 });
+    r.send_input(InputEvent::Scroll {
+        delta_x: 0.0,
+        delta_y: 3.0,
+    });
     pause(300);
     // Android key codes: A; Shift+B; Enter; left arrow; Command+C.
-    for (modifier, k) in [(None, 29), (Some(59), 30), (None, 66), (None, 21), (Some(117), 31)] {
-        if let Some(m) = modifier { key(r, m, true); }
+    for (modifier, k) in [
+        (None, 29),
+        (Some(59), 30),
+        (None, 66),
+        (None, 21),
+        (Some(117), 31),
+    ] {
+        if let Some(m) = modifier {
+            key(r, m, true);
+        }
         key(r, k, true);
         key(r, k, false);
-        if let Some(m) = modifier { key(r, m, false); }
+        if let Some(m) = modifier {
+            key(r, m, false);
+        }
     }
     // Leave with the finger down: the Mac must release the button itself.
     pause(900);
@@ -66,8 +88,15 @@ fn gestures(r: &Remote) {
 }
 
 fn main() -> Result<()> {
-    let Some(code) = std::env::args().nth(1) else { sidescreen_base::bail!("usage: input <code>") };
-    let connection = connect(([127, 0, 0, 1], DEFAULT_PORT).into(), &code, "Test phone", "test")?;
+    let Some(code) = std::env::args().nth(1) else {
+        sidescreen_base::bail!("usage: input <code>")
+    };
+    let connection = connect(
+        ([127, 0, 0, 1], DEFAULT_PORT).into(),
+        &code,
+        "Test phone",
+        "test",
+    )?;
     let remote = connection.remote.clone();
     std::thread::spawn(move || gestures(&remote));
     connection.run(&mut Ignore)

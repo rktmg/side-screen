@@ -4,7 +4,8 @@ Use an Android phone as a second screen for a Mac, over a USB cable.
 
 - The phone shows either the Mac's screen or an extra display next to it.
 - Touch and a keyboard connected to the phone control the Mac.
-- USB only: the Mac listens on `127.0.0.1`, reached through `adb reverse`.
+- USB only: the Mac listens on `127.0.0.1`, reached through `adb reverse`. Phones
+  that adb reaches over Wi-Fi are refused.
 - The picture and all input are encrypted.
 - Written in Rust with **no third-party crates**. Only the operating systems'
   own frameworks are used, through hand-written declarations.
@@ -37,7 +38,8 @@ build, so they must be granted again after every update.
 
 1. Open SideScreen on the Mac and on the phone.
 2. Type the six-digit code from the Mac on the phone and tap *Connect*.
-3. Choose under *Phone shows* whether to mirror or to add an extra display.
+3. Choose under *Phone shows* what to stream: this Mac's main display, any other
+   monitor connected to it, or an extra display.
 4. Go back on the phone to disconnect.
 
 ## Build

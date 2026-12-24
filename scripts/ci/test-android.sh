@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run the APK in an emulator against a test host that streams a video file.
+# Note: with pipefail, `... | grep -q` can fail although grep matched, because
+# the writer is cut off. Pipes therefore use `grep >/dev/null`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 APK="$1"; API="$2"
@@ -42,12 +44,15 @@ mkdir -p "$OUT/expected"
 cargo run -q --release --locked --example render -p sidescreen-ui -- "$OUT/font.ttf" "$OUT/expected" $W $H
 
 FAILED=0
+RESULTS="$OUT/results.txt"
+echo "Android $(adb shell getprop ro.build.version.release | tr -d '\r') (API $(adb shell getprop ro.build.version.sdk | tr -d '\r')), emulator" | tee "$RESULTS"
 shot() { adb exec-out screencap -p >"$OUT/$1.png"; }
-fail() { echo "FAIL: $*"; FAILED=1; }
+fail() { echo "FAIL: $*" | tee -a "$RESULTS"; FAILED=1; }
+pass() { echo "PASS: $*" | tee -a "$RESULTS"; }
 # The screenshot must match what the UI code draws on this computer.
 same_screen() { # screenshot, expected, minimum similarity
     local s; s=$(ffmpeg -hide_banner -i "$OUT/$1.png" -i "$OUT/expected/$2.ppm" -lavfi "[0]format=rgb24[a];[1]format=rgb24[b];[a][b]ssim" -f null - 2>&1 | grep -oE 'All:[0-9.]+' | cut -d: -f2)
-    echo "similarity $1 / $2: ${s:-none}"
+    echo "similarity $1 / $2: ${s:-none}" | tee -a "$RESULTS"
     [[ "${s:-0}" > $3 ]] || fail "$1 does not look like $2"
 }
 # The video area must match one of the frames that were sent.
@@ -62,7 +67,7 @@ wait_video() { # name
     local s
     for _ in $(seq 10); do
         shot "$1"; s=$(best_match "$1")
-        [[ "$s" > 0.95 ]] && { echo "best match of $1 with a sent frame: $s"; return; }
+        [[ "$s" > 0.95 ]] && { echo "best match of $1 with a sent frame: $s" | tee -a "$RESULTS"; return; }
         sleep 1
     done
     fail "$1 does not show the video ($s)"
@@ -96,8 +101,8 @@ adb shell input tap 1200 540
 adb shell input swipe 800 400 1400 700 300
 adb shell input keyevent 29
 sleep 1
-grep -q "action: Down" "$OUT/host.txt" || fail "no touch arrived"
-grep -q "Key { key_code: 29, pressed: true }" "$OUT/host.txt" || fail "no key arrived"
+grep -q "action: Down" "$OUT/host.txt" && pass "touch arrived" || fail "no touch arrived"
+grep -q "Key { key_code: 29, pressed: true }" "$OUT/host.txt" && pass "key arrived" || fail "no key arrived"
 
 # Leave the app and come back while streaming.
 adb shell input keyevent 3; sleep 3
@@ -107,15 +112,39 @@ cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video do
 # "Disconnect" in the dialog, at (378, 266) on the UI's 960x440 grid.
 read -r X Y <<<"$(awk "BEGIN{s=$W/960; if ($H/440 < s) s=$H/440; print int(($W-960*s)/2+378*s), int(($H-440*s)/2+266*s)}")"
 adb shell input tap $X $Y
-for _ in $(seq 20); do adb logcat -d | grep -q 'Session ended' && break; sleep 1; done
+for _ in $(seq 20); do adb logcat -d | grep 'Session ended' >/dev/null && break; sleep 1; done
 wait_screen 8-disconnected disconnected
 same_screen 1-start start 0.99
 same_screen 3-wrong-code wrong-code 0.99
 same_screen 8-disconnected disconnected 0.99
-adb shell pidof com.sidescreen.client || fail "the app is not running"
+
+echo "=== reconnect"
+type_code 482915; adb shell input keyevent 66
+wait_video 9-reconnected
+[[ $(grep -c PAIRED "$OUT/host.txt") == 2 ]] && pass "reconnected after disconnecting" || fail "did not reconnect"
+
 adb logcat -d >"$OUT/logcat.txt"
-grep -E " SideScreen: |Fatal signal|FATAL|DEBUG   :" "$OUT/logcat.txt" | tail -60
-grep -qE "Fatal signal|DEBUG +: " "$OUT/logcat.txt" && fail "crash in logcat"
+echo "=== 15 cold starts on a busy phone"
+# The app used to hang on a dark screen if its window arrived while its render
+# thread was still starting. Busy loops make that more likely.
+adb shell 'for i in 1 2 3 4 5 6; do (end=$(($(date +%s) + 240)); while [ $(date +%s) -lt $end ]; do :; done) & done' >/dev/null 2>&1 &
+STARTED=0
+for i in $(seq 15); do
+    adb shell am force-stop com.sidescreen.client
+    adb logcat -c
+    adb shell am start -n com.sidescreen.client/android.app.NativeActivity >/dev/null
+    for _ in $(seq 30); do
+        adb logcat -d -s SideScreen | grep "Window [0-9]" >/dev/null && { STARTED=$((STARTED + 1)); break; }
+        sleep 1
+    done
+done
+wait_screen 10-after-cold-starts start
+[[ $STARTED == 15 ]] && pass "15 of 15 cold starts" || fail "only $STARTED of 15 cold starts"
+adb logcat -d >"$OUT/logcat-cold-starts.txt"
+adb shell pidof com.sidescreen.client || fail "the app is not running"
+grep -hE " SideScreen: |Fatal signal|FATAL|DEBUG   :|ANR in" "$OUT/logcat.txt" | tail -60
+grep -hE "Fatal signal|DEBUG +: |ANR in com.sidescreen" "$OUT/logcat.txt" "$OUT/logcat-cold-starts.txt" && fail "crash or hang in logcat"
 cat "$OUT/host.log"
 sort "$OUT/host.txt" | cut -c1-60 | uniq -c | sort -rn | head -20
+echo "=== results"; cat "$RESULTS"
 exit $FAILED

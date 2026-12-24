@@ -47,7 +47,7 @@ jobs:
           name: SideScreen-macos
           path: dmg
       - run: bash scripts/ci/test-macos.sh dmg/*.dmg
-        timeout-minutes: 10
+        timeout-minutes: 15
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -89,7 +89,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [29, 35]
+        api: [28, 29, 35]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -97,9 +97,28 @@ jobs:
           name: SideScreen-android
           path: apk
       - run: bash scripts/ci/test-android.sh apk/SideScreen.apk ${{ matrix.api }}
-        timeout-minutes: 25
+        timeout-minutes: 35
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: test-android-${{ matrix.api }}
           path: test-output
+
+  evidence:
+    name: Collect screenshots and logs
+    if: always()
+    needs: [macos-test, macos-verify, android-test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-*
+          path: evidence
+      - run: |
+          rm -rf evidence/*/expected evidence/*/font.ttf evidence/*/video.h264
+          { echo "## Results"; for f in evidence/*/results.txt; do echo "### $(basename "$(dirname "$f")")"; echo '```'; cat "$f"; echo '```'; done; } >> "$GITHUB_STEP_SUMMARY"
+          find evidence -type f | sort
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence
+          path: evidence

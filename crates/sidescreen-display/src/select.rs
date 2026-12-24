@@ -40,7 +40,10 @@ impl DisplayDescriptor {
 /// Entries for the "Phone shows" menu. Titles are unique, because AppKit's
 /// pop-up button silently drops an item that has the title of another one.
 /// `name` gives the system's name for a display.
-pub fn menu(displays: &[DisplayDescriptor], name: impl Fn(u32) -> Option<String>) -> Vec<(String, Source)> {
+pub fn menu(
+    displays: &[DisplayDescriptor],
+    name: impl Fn(u32) -> Option<String>,
+) -> Vec<(String, Source)> {
     let mut entries: Vec<(String, Source)> = Vec::new();
     let physical = || displays.iter().filter(|d| !d.is_virtual);
     let several = physical().count() > 1;
@@ -53,7 +56,11 @@ pub fn menu(displays: &[DisplayDescriptor], name: impl Fn(u32) -> Option<String>
         }
         entries.push((unique, source));
     };
-    let title = |d: &DisplayDescriptor| d.numeric_id().and_then(&name).unwrap_or_else(|| d.name.clone());
+    let title = |d: &DisplayDescriptor| {
+        d.numeric_id()
+            .and_then(&name)
+            .unwrap_or_else(|| d.name.clone())
+    };
 
     match physical().find(|d| d.is_main) {
         Some(main) if several => add(format!("{} (main)", title(main)), Source::Main),
@@ -91,7 +98,10 @@ fn key(d: &DisplayDescriptor) -> (String, u32, u32) {
 
 impl ChangeDetector {
     pub fn new(shown: &DisplayDescriptor) -> Self {
-        Self { shown: key(shown), candidate: None }
+        Self {
+            shown: key(shown),
+            candidate: None,
+        }
     }
 
     /// Call regularly with the display that should be shown now. Returns true
@@ -111,8 +121,14 @@ mod tests {
 
     fn display(id: u32, w: u32, h: u32, is_main: bool, is_virtual: bool) -> DisplayDescriptor {
         DisplayDescriptor {
-            id: id.to_string(), name: format!("Display {id}"), width: w, height: h,
-            scale_milli: 1000, is_virtual, refresh_hz: 60, is_main,
+            id: id.to_string(),
+            name: format!("Display {id}"),
+            width: w,
+            height: h,
+            scale_milli: 1000,
+            is_virtual,
+            refresh_hz: 60,
+            is_main,
         }
     }
     fn desk() -> Vec<DisplayDescriptor> {
@@ -150,12 +166,15 @@ mod tests {
     #[test]
     fn menu_lists_all_physical_displays() {
         let entries = menu(&desk(), |id| (id == 2).then(|| "DELL U2720Q".into()));
-        assert_eq!(entries, [
-            ("Display 1 (main)".to_string(), Source::Main),
-            ("DELL U2720Q".to_string(), Source::Physical(2)),
-            ("Display 3".to_string(), Source::Physical(3)),
-            ("An extra display".to_string(), Source::Extra),
-        ]);
+        assert_eq!(
+            entries,
+            [
+                ("Display 1 (main)".to_string(), Source::Main),
+                ("DELL U2720Q".to_string(), Source::Physical(2)),
+                ("Display 3".to_string(), Source::Physical(3)),
+                ("An extra display".to_string(), Source::Extra),
+            ]
+        );
     }
 
     #[test]
@@ -169,7 +188,10 @@ mod tests {
     fn identical_monitors_get_different_titles() {
         let entries = menu(&desk(), |_| Some("DELL".into()));
         let titles: Vec<_> = entries.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(titles, ["DELL (main)", "DELL", "DELL (2)", "An extra display"]);
+        assert_eq!(
+            titles,
+            ["DELL (main)", "DELL", "DELL (2)", "An extra display"]
+        );
     }
 
     #[test]
@@ -185,8 +207,14 @@ mod tests {
     fn resolution_change_is_reported_once_settled() {
         let mut c = ChangeDetector::new(&display(1, 1440, 900, true, false));
         assert!(!c.observe(Some(&display(1, 1440, 900, true, false))));
-        assert!(!c.observe(Some(&display(1, 1024, 768, true, false))), "still settling");
-        assert!(!c.observe(Some(&display(1, 1280, 800, true, false))), "changed again");
+        assert!(
+            !c.observe(Some(&display(1, 1024, 768, true, false))),
+            "still settling"
+        );
+        assert!(
+            !c.observe(Some(&display(1, 1280, 800, true, false))),
+            "changed again"
+        );
         assert!(c.observe(Some(&display(1, 1280, 800, true, false))));
     }
 

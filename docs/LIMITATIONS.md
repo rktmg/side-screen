@@ -10,5 +10,6 @@
   build from another run. Set `CODESIGN_IDENTITY` and `ANDROID_KEYSTORE` to use
   your own identities.
 - **HEVC** is used only if the Mac encodes it in hardware, otherwise H.264.
+- An app that keeps guessing codes can delay a new pairing, see SECURITY.md.
 - One phone at a time. Only the first finger moves the pointer.
 - The stream is at most 1920 × 1080 at 60 frames per second.
