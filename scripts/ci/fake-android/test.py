@@ -6,11 +6,13 @@ android.c) and the real test Mac, and checks every connection state.
 
 The pictures it saves are what the app draws, but they are not screenshots of
 a phone or an emulator."""
-import os, re, shutil, signal, subprocess, sys, threading, time
+import atexit, os, re, shutil, signal, socket, subprocess, sys, threading, time
 
 FAKE, APP, REPLAY, RENDER, FONT, OUT = sys.argv[1:]
 DATA = os.path.join(OUT, "data")
 failures = 0
+children = []  # ended with this test, however it ends
+atexit.register(lambda: [p.kill() for p in children if p.poll() is None])
 
 
 def result(ok, what):
@@ -37,6 +39,7 @@ class Mac:
         self.log = open(os.path.join(OUT, "mac.txt"), "ab")
         command = ["stdbuf", "-oL", REPLAY, os.path.join(DATA, "mac-" + name), video, "1920", "1080", "30", "--ask"]
         self.p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+        children.append(self.p)
         self.lines = []
         threading.Thread(target=self.read, daemon=True).start()
         time.sleep(0.3)
@@ -79,15 +82,18 @@ class Phone:
         self.log = []
         private = os.path.join(DATA, "phone-" + (data or name))
         os.makedirs(private, exist_ok=True)
-        self.p = subprocess.Popen([FAKE, APP, private], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        threading.Thread(target=self.read, daemon=True).start()
+        self.p = subprocess.Popen([FAKE, APP, private], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        children.append(self.p)
+        # Two pipes: the app's log lines would otherwise mix with the answers.
+        for pipe in (self.p.stdout, self.p.stderr):
+            threading.Thread(target=self.read, args=(pipe,), daemon=True).start()
         self.do(f"api {api}")
         self.do("settings " + " ".join(map(str, self.settings)) + f" {reader}")
         self.size(w, h)
         self.do("start")
 
-    def read(self):
-        for line in self.p.stdout:
+    def read(self, pipe):
+        for line in pipe:
             self.log.append(line.decode(errors="replace").rstrip())
 
     def do(self, command):
@@ -407,6 +413,9 @@ def screen_reader():
     phone.end()
 
 
+with socket.socket() as s:
+    if s.connect_ex(("127.0.0.1", 54321)) == 0:
+        sys.exit("FAIL  another program uses port 54321, for example SideScreen or an earlier test")
 shutil.rmtree(DATA, ignore_errors=True)
 open(os.path.join(OUT, "mac.txt"), "w").close()
 whole_visit("portrait", w=1080, h=2400)
