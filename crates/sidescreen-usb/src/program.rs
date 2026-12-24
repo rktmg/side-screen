@@ -261,7 +261,7 @@ mod tests {
         fs::set_permissions(f.0.join("bin"), fs::Permissions::from_mode(0o775)).unwrap();
         let gid = fs::metadata(f.0.join("bin")).unwrap().gid();
         let admins: &'static [u32] = Box::leak(Box::new([gid]));
-        let find = |admins| find_in(&[adb.clone()], &Rules { admins, ..f.rules() }, &TestSystem::default());
+        let find = |admins| find_in(std::slice::from_ref(&adb), &Rules { admins, ..f.rules() }, &TestSystem::default());
         assert!(find(admins).is_ok());
         assert!(find(&[]).is_err());
     }

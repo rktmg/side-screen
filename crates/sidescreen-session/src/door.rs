@@ -186,6 +186,9 @@ impl Pass {
     pub fn greeted(&self, announced: Option<(PublicKey, [u8; 32])>) -> Option<Turn<'_>> {
         {
             let mut s = self.door.lock();
+            if !s.inside.iter().any(|e| e.id == self.id) {
+                return None;
+            }
             let known = announced.filter(|(_, pass)| !s.used.contains(pass));
             let stage = match known {
                 Some((key, pass)) => {
@@ -327,6 +330,23 @@ mod tests {
         assert!(!t.has(&greeted[0]) && t.has(&greeted[1]));
         drop((silent, greeted, next));
         assert_eq!(t.door.lock().leaving, 0);
+    }
+
+    /// A connection that is closed already must not cost another one its place.
+    #[test]
+    fn who_was_pushed_out_pushes_nobody() {
+        let mut t = Test::new();
+        let gone = t.enter();
+        let _new: Vec<_> = (0..MAX_NEW).map(|_| t.enter()).collect();
+        assert!(!t.has(&gone));
+        let mut greeted = Vec::new();
+        for _ in 0..MAX_GREETED {
+            let p = t.enter();
+            assert!(p.greeted(None).is_some());
+            greeted.push(p);
+        }
+        assert!(gone.greeted(None).is_none());
+        assert!(greeted.iter().all(|p| t.has(p)));
     }
 
     #[test]

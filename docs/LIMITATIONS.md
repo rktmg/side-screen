@@ -15,6 +15,9 @@
 - One cable leads to one Mac, so only one Mac can be *Available* at a time. Other
   trusted Macs are listed as *Disconnected*.
 - The phone looks for a Mac only while the app is open.
+- SideScreen starts only an `adb` signed by Google. With another one, for example
+  built by yourself or from MacPorts, run `adb start-server` before. A server that
+  runs already is used.
 - **Start at login** uses a launch agent, because Apple's newer way needs macOS
   13. The app must be in an Applications folder.
 - Both apps must have the same protocol version. Otherwise they say so.
