@@ -21,6 +21,7 @@ mod surface;
 mod ui;
 
 use sidescreen_base::{info, warn, Context, Result};
+use sidescreen_core::instance::Instance;
 use sidescreen_core::login_item::{LoginItem, BACKGROUND_FLAG};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_display::{DisplayBackend, NativeDisplayBackend, Source};
@@ -34,6 +35,7 @@ use std::sync::{Arc, Mutex};
 
 /// What the window and the menu need to know about the running server.
 pub struct Host {
+    pub instance: Instance,
     pub name: platform::ComputerName,
     pub security: Arc<Security>,
     pub login: Option<LoginItem>,
@@ -45,14 +47,20 @@ pub struct Host {
     pub server_error: Arc<Mutex<Option<String>>>,
 }
 
-fn start_host() -> Result<Host> {
+/// `None`: SideScreen runs already.
+fn start_host() -> Result<Option<Host>> {
     let data = settings_dir()?;
+    let Some(instance) = Instance::first(&data).context("the app's folder")? else {
+        info!("SideScreen runs already; it shows its window");
+        return Ok(None);
+    };
     let identity = Identity::load_or_create(&data.join("identity.json"))?;
     let trusted = TrustStore::open(&data.join("trusted.json"), &identity);
     let security = Arc::new(Security::new(identity, trusted));
     info!("This Mac is {}, trusted phones: {}", security.identity.public(), security.trusted.list().len());
     let login = std::env::var_os("HOME").zip(std::env::current_exe().ok());
     let host = Host {
+        instance,
         name: platform::ComputerName::default(),
         security: Arc::clone(&security),
         login: login.map(|(home, program)| LoginItem::new(home.as_ref(), &data, &program)),
@@ -87,7 +95,7 @@ fn start_host() -> Result<Host> {
             }
         }
     })?;
-    Ok(host)
+    Ok(Some(host))
 }
 
 fn main() -> Result<()> {
@@ -98,7 +106,7 @@ fn main() -> Result<()> {
 
     if has("--headless") {
         info!("Screen Recording: {}, Accessibility: {}", permissions::can_capture(), permissions::can_control());
-        let host = start_host()?;
+        let host = start_host()?.context("SideScreen runs already")?;
         if has("--extend") {
             host.selection.switch(Source::Extra)?;
         } else if let Some(i) = args.iter().position(|a| a == "--display") {
@@ -116,6 +124,8 @@ fn main() -> Result<()> {
             }
         }
     }
-    ui::run(start_host()?, !has(BACKGROUND_FLAG));
+    if let Some(host) = start_host()? {
+        ui::run(host, !has(BACKGROUND_FLAG));
+    }
     Ok(())
 }

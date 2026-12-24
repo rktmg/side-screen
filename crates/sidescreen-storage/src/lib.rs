@@ -82,6 +82,11 @@ pub fn save_json_private<T: ToJson>(path: &Path, value: &T) -> Result<(), Storag
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)?;
+        // The folder remembers which file has the name. Not every file system
+        // can save that at once; the content is safe in any case.
+        if let Some(folder) = path.parent().and_then(|p| fs::File::open(p).ok()) {
+            let _ = folder.sync_all();
+        }
         Ok(())
     };
     write().inspect_err(|_| {

@@ -30,13 +30,14 @@
 //! values, this number and this side.
 
 use crate::identity::{Identity, PublicKey};
-use sidescreen_base::{warn, Context, Result};
+use sidescreen_base::{info, warn, Context, Result};
 use sidescreen_crypto::{ct_eq, hkdf_expand, hkdf_extract, sha256};
 use sidescreen_json::{hex_encode, required, required_hex, required_str, required_uint, FromJson, SchemaError, ToJson, Value};
 use sidescreen_storage::{load_json, save_json_private, StorageError};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Nonce = [u8; 32];
 
@@ -119,52 +120,132 @@ pub struct Peer {
 /// The file belongs to one identity. With another one, for example because the
 /// device's key was replaced or the file came from another device, it counts as
 /// damaged.
+///
+/// Losing trust always wins over keeping it. If the file changes while the app
+/// runs, devices that are gone from it are no longer trusted, but none is added.
+/// If a revocation cannot be saved, the file is destroyed rather than left with
+/// the old list in it.
 pub struct TrustStore {
-    file: Option<(PathBuf, Identity)>,
-    peers: Mutex<Vec<Peer>>,
+    file: Option<File>,
+    state: Mutex<State>,
+}
+
+struct File {
+    path: PathBuf,
+    identity: Identity,
+}
+
+#[derive(Default)]
+struct State {
+    peers: Vec<Peer>,
+    /// The file as this app last read or wrote it.
+    seen: Option<Stamp>,
+    /// When the file does not have the current list: the time of the last
+    /// attempt to write it.
+    unsaved: Option<Instant>,
+}
+
+/// Changes whenever the file is replaced or written.
+type Stamp = (u64, u64, i64, i64, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.size()))
+}
+
+/// Pause between attempts to save what could not be saved.
+const SAVE_AGAIN: Duration = Duration::from_secs(5);
+
+impl File {
+    /// `None`: there is no list that can be used.
+    fn read(&self) -> Option<Vec<Peer>> {
+        match load_json::<List>(&self.path) {
+            Ok(list) if ct_eq(&list.tag, &self.identity.tag(&List::to_tag(&list.peers))) => return Some(list.peers),
+            Ok(_) => warn!("the list of trusted devices was not written with this device's key, trusting none"),
+            Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("the list of trusted devices cannot be read, trusting none: {e}"),
+        }
+        None
+    }
+
+    fn write(&self, peers: &[Peer]) -> Result<()> {
+        let list = List { tag: self.identity.tag(&List::to_tag(peers)).to_vec(), peers: peers.to_vec() };
+        save_json_private(&self.path, &list).context("saving the trusted devices")
+    }
+
+    /// Make sure that nobody is trusted because of this file. Needs no space.
+    fn destroy(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // The folder may be read-only, but not the file.
+            Err(_) => std::fs::OpenOptions::new().write(true).truncate(true).open(&self.path)?.sync_all(),
+            Ok(()) => Ok(()),
+        }
+    }
 }
 
 impl TrustStore {
-    /// Trusts nobody and forgets everything; for tests.
+    /// Trusts nobody and forgets everything; for tests, and for a device whose
+    /// storage cannot be used.
     pub fn in_memory() -> Self {
-        Self { file: None, peers: Mutex::default() }
+        Self { file: None, state: Mutex::default() }
     }
 
     /// Read the list from `path`. If it is damaged, nobody is trusted until
     /// the user approves the devices again.
     pub fn open(path: &Path, identity: &Identity) -> Self {
-        let peers = match load_json::<List>(path) {
-            Ok(list) if ct_eq(&list.tag, &identity.tag(&List::to_tag(&list.peers))) => list.peers,
-            Ok(_) => {
-                warn!("the list of trusted devices was not written with this device's key, trusting none");
-                Vec::new()
-            }
-            Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                warn!("the list of trusted devices cannot be read, trusting none: {e}");
-                Vec::new()
-            }
-        };
-        Self { file: Some((path.into(), identity.clone())), peers: Mutex::new(peers) }
+        let file = File { path: path.into(), identity: identity.clone() };
+        // Before reading, so that a change in between is noticed later.
+        let seen = stamp(path);
+        let state = State { peers: file.read().unwrap_or_default(), seen, unsaved: None };
+        Self { file: Some(file), state: Mutex::new(state) }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<Peer>> {
-        self.peers.lock().unwrap_or_else(|e| e.into_inner())
+    /// The current state, after a look at the file. If nothing changed, that
+    /// only reads its date.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(file) = &self.file else { return s };
+        if let Some(last) = s.unsaved {
+            if last.elapsed() >= SAVE_AGAIN {
+                self.save_later(&mut s);
+            }
+            return s;
+        }
+        let now = stamp(&file.path);
+        if now != s.seen {
+            s.seen = now;
+            let left = file.read().unwrap_or_default();
+            s.peers.retain(|p| left.iter().any(|l| l.key == p.key));
+            warn!("another program changed the trusted devices; {} are left", s.peers.len());
+        }
+        s
     }
 
-    fn save(&self, peers: &[Peer]) -> Result<()> {
-        let Some((path, identity)) = &self.file else { return Ok(()) };
-        let list = List { tag: identity.tag(&List::to_tag(peers)).to_vec(), peers: peers.to_vec() };
-        save_json_private(path, &list).context("saving the trusted devices")
+    fn write(&self, s: &mut State, peers: &[Peer]) -> Result<()> {
+        let Some(file) = &self.file else { return Ok(()) };
+        file.write(peers)?;
+        s.seen = stamp(&file.path);
+        s.unsaved = None;
+        Ok(())
+    }
+
+    /// Try again to save what is already in force.
+    fn save_later(&self, s: &mut State) {
+        let peers = s.peers.clone();
+        match self.write(s, &peers) {
+            Ok(()) => info!("the trusted devices are saved now"),
+            Err(_) => s.unsaved = Some(Instant::now()),
+        }
     }
 
     pub fn list(&self) -> Vec<Peer> {
-        self.lock().clone()
+        self.lock().peers.clone()
     }
 
     /// The trusted devices with names that can be told apart.
     pub fn labels(&self) -> Vec<(PublicKey, String)> {
-        let peers = self.lock();
+        let peers = &self.lock().peers;
         let is_unique = |name: &str| peers.iter().filter(|p| p.name == name).count() == 1;
         peers
             .iter()
@@ -173,44 +254,64 @@ impl TrustStore {
     }
 
     pub fn is_trusted(&self, key: &PublicKey) -> bool {
-        self.lock().iter().any(|p| p.key == *key)
+        self.lock().peers.iter().any(|p| p.key == *key)
+    }
+
+    /// The list could not be saved yet. What it says is in force until the app
+    /// ends; then it depends on [`revoke`](Self::revoke)'s result.
+    pub fn is_unsaved(&self) -> bool {
+        self.lock().unsaved.is_some()
     }
 
     /// Trust a device from now on. Only call this after the user has compared
     /// the numbers. If it cannot be saved, the device is not trusted.
     pub fn trust(&self, key: PublicKey, name: &str) -> Result<()> {
-        let mut peers = self.lock();
-        let mut new = peers.clone();
+        let mut s = self.lock();
+        let mut new = s.peers.clone();
         new.retain(|p| p.key != key);
         if new.len() >= MAX_PEERS {
             new.remove(0); // the one trusted longest ago
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         new.push(Peer { key, name: name.into(), trusted_since: now });
-        self.save(&new)?;
-        *peers = new;
+        self.write(&mut s, &new)?;
+        s.peers = new;
         Ok(())
     }
 
-    /// Stop trusting a device. Takes effect at once, even if saving fails.
-    /// Returns false if it was not trusted.
+    /// Stop trusting a device, at once and for good. Returns false if it was not
+    /// trusted.
+    ///
+    /// If the new list cannot be saved, the old one is destroyed: after a restart
+    /// all devices must be confirmed again, unless saving works by then. An error
+    /// means that not even that was possible. The device is blocked while the app
+    /// runs, and saving is tried again and again, but a restart before it works
+    /// would bring the device back. The user must be told.
     pub fn revoke(&self, key: &PublicKey) -> Result<bool> {
-        let mut peers = self.lock();
-        let before = peers.len();
-        peers.retain(|p| p.key != *key);
-        if peers.len() == before {
+        let mut s = self.lock();
+        let before = s.peers.len();
+        s.peers.retain(|p| p.key != *key);
+        if s.peers.len() == before {
             return Ok(false);
         }
-        self.save(&peers)?;
+        let peers = s.peers.clone();
+        if let Err(e) = self.write(&mut s, &peers) {
+            warn!("{e}");
+            s.unsaved = Some(Instant::now());
+            if let Some(Err(e)) = self.file.as_ref().map(File::destroy) {
+                return Err(e).context("the device is blocked, but this could not be saved; it would be trusted again after a restart");
+            }
+        }
         Ok(true)
     }
 
     /// Devices can be renamed; show the current name.
     pub fn update_name(&self, key: &PublicKey, name: &str) {
-        let mut peers = self.lock();
-        let Some(p) = peers.iter_mut().find(|p| p.key == *key && p.name != name) else { return };
+        let mut s = self.lock();
+        let Some(p) = s.peers.iter_mut().find(|p| p.key == *key && p.name != name) else { return };
         p.name = name.into();
-        if let Err(e) = self.save(&peers) {
+        let peers = s.peers.clone();
+        if let Err(e) = self.write(&mut s, &peers) {
             warn!("{e}");
         }
     }
@@ -336,6 +437,123 @@ mod tests {
         let store = TrustStore::open(&path, &me);
         assert!(store.trust(A, "A").is_err());
         assert!(!store.is_trusted(&A));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A full disk, for example. A name this long leaves no room for the
+    /// temporary file, so that replacing the list fails, but nothing else.
+    fn file_that_cannot_be_replaced(name: &str, me: &Identity) -> PathBuf {
+        let path = file(name);
+        let store = TrustStore::open(&path, me);
+        store.trust(A, "A").unwrap();
+        store.trust(B, "B").unwrap();
+        let long = path.with_file_name(format!("{}.json", "t".repeat(249)));
+        std::fs::rename(&path, &long).unwrap();
+        long
+    }
+
+    #[test]
+    fn a_revoked_device_does_not_return_after_a_restart_even_if_saving_fails() {
+        let me = Identity::generate();
+        let path = file_that_cannot_be_replaced("revoke-full", &me);
+        let store = TrustStore::open(&path, &me);
+        assert!(store.is_trusted(&A) && store.is_trusted(&B));
+        let result = store.revoke(&A);
+        assert!(!store.is_trusted(&A));
+        assert!(store.is_trusted(&B), "the others go on as long as the app runs");
+        assert!(!TrustStore::open(&path, &me).is_trusted(&A), "back after a restart, {result:?}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_saved_once_that_works() {
+        let me = Identity::generate();
+        let path = file_that_cannot_be_replaced("revoke-later", &me);
+        let mut store = TrustStore::open(&path, &me);
+        assert!(store.revoke(&A).unwrap());
+        assert!(store.is_unsaved() && !path.exists());
+        assert!(store.trust(PublicKey([3; 32]), "C").is_err(), "no new trust that cannot be saved");
+        // Space again.
+        let better = path.with_file_name("trusted.json");
+        store.file.as_mut().unwrap().path = better.clone();
+        assert!(!better.exists(), "not on every occasion");
+        store.state.lock().unwrap().unsaved = Some(Instant::now() - SAVE_AGAIN);
+        assert!(!store.is_unsaved());
+        let after = TrustStore::open(&better, &me);
+        assert!(after.is_trusted(&B) && !after.is_trusted(&A));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// The worst case: nothing at all can be written. It must not be silent.
+    #[test]
+    fn a_revocation_that_could_come_back_is_an_error() {
+        let (path, me) = (file("revoke-gone"), Identity::generate());
+        let store = TrustStore::open(&path, &me);
+        store.trust(A, "A").unwrap();
+        // The disk is unplugged: the folder is gone, and a file is in its place.
+        let (folder, away) = (path.parent().unwrap().to_path_buf(), path.parent().unwrap().with_extension("away"));
+        let _ = std::fs::remove_dir_all(&away);
+        std::fs::rename(&folder, &away).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        // The list is gone, so that nobody is trusted any more…
+        assert!(!store.is_trusted(&A));
+        // …and it is not taken from memory when the disk returns.
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(&away, &folder).unwrap();
+        assert!(!store.is_trusted(&A));
+
+        let store = TrustStore::open(&path, &me);
+        let mut s = store.lock();
+        std::fs::rename(&folder, &away).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        s.unsaved = Some(Instant::now()); // it fails between the look and the change
+        drop(s);
+        let e = store.revoke(&A).unwrap_err().to_string();
+        assert!(e.contains("trusted again after a restart"), "{e}");
+        assert!(!store.is_trusted(&A) && store.is_unsaved());
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(&away, &folder).unwrap();
+        store.state.lock().unwrap().unsaved = Some(Instant::now() - SAVE_AGAIN);
+        assert!(!store.is_trusted(&A) && !store.is_unsaved());
+        assert!(!TrustStore::open(&path, &me).is_trusted(&A), "saved after all");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Two copies of the app must not undo each other's changes. (That there is
+    /// only one is ensured elsewhere.)
+    #[test]
+    fn two_stores_never_bring_a_revoked_device_back() {
+        let (path, me) = (file("two"), Identity::generate());
+        let one = TrustStore::open(&path, &me);
+        one.trust(A, "A").unwrap();
+        one.trust(B, "B").unwrap();
+        let two = TrustStore::open(&path, &me);
+        two.revoke(&A).unwrap();
+        one.trust(PublicKey([3; 32]), "C").unwrap();
+        for store in [&one, &two, &TrustStore::open(&path, &me)] {
+            assert!(!store.is_trusted(&A));
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Whatever else changes the file: taking trust away counts at once, adding
+    /// some never does.
+    #[test]
+    fn removing_from_the_file_takes_effect_while_the_app_runs() {
+        let (path, me) = (file("outside"), Identity::generate());
+        let running = TrustStore::open(&path, &me);
+        running.trust(A, "A").unwrap();
+        running.trust(B, "B").unwrap();
+        TrustStore::open(&path, &me).revoke(&A).unwrap();
+        assert!(!running.is_trusted(&A) && running.is_trusted(&B));
+        // It does not write A back.
+        running.update_name(&B, "renamed");
+        assert!(!TrustStore::open(&path, &me).is_trusted(&A));
+        let c = PublicKey([3; 32]);
+        TrustStore::open(&path, &me).trust(c, "C").unwrap();
+        assert!(!running.is_trusted(&c));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!running.is_trusted(&B) && running.list().is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

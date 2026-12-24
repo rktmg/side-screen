@@ -173,6 +173,15 @@ osascript -e "$MENU click (first button of window 1 whose subrole is \"AXCloseBu
 sleep 2
 if kill -0 $PID && [[ "$(count_windows)" == 0 ]]; then pass "closing the window does not end the app"; else fail "after closing: $(count_windows) windows"; fi
 
+echo "=== a second copy"
+"$APP" >"$OUT/second-copy.log" 2>&1 &
+SECOND_COPY=$!
+sleep 3
+if kill -0 $SECOND_COPY 2>/dev/null; then fail "two copies run"; kill $SECOND_COPY; else pass "a second copy ends"; fi
+if [[ "$(count_windows)" == 1 ]]; then pass "and the first one shows its window"; else fail "the first copy shows $(count_windows) windows"; fi
+cat "$OUT/second-copy.log"
+osascript -e "$MENU click (first button of window 1 whose subrole is \"AXCloseButton\")" >/dev/null || true
+
 echo "=== a new phone"
 SIDESCREEN_PHONE_DIR=/tmp/new-phone target/release/examples/newcomer >"$OUT/newcomer.txt" 2>&1 &
 PHONE=$!

@@ -161,6 +161,9 @@ extern "C" fn on_tick(_: Id, _: Sel, _: Id) {
             // Without a window hours can pass until the next event, and only
             // then would AppKit release what this creates.
             let pool = msg![class(c"NSAutoreleasePool"), "new"; Id];
+            if w.host.instance.is_window_wanted() {
+                w.open(); // the user has started the app again
+            }
             w.refresh();
             msg![pool, "drain"; ()];
         }
@@ -362,6 +365,8 @@ impl Window {
             (e, "Quit the other copy and open SideScreen again.")
         } else if let Some((text, _)) = problem.filter(|(_, t)| t.elapsed() < Duration::from_secs(10)) {
             (text, "")
+        } else if h.security.trusted.is_unsaved() {
+            ("The trusted phones cannot be saved".into(), "Is the disk full? Until this works, phones may have to be confirmed again, or a removed one may return, after a restart.")
         } else if let Some(name) = h.active.name() {
             (format!("Showing the screen on {name}"), "")
         } else {

@@ -26,6 +26,8 @@ pub const MAX_STRANGERS: usize = 8;
 /// A device that is not trusted is disconnected after this time. The phone app
 /// connects again; a program that does nothing does not keep its place.
 const STRANGER_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often to look whether a streaming phone is still trusted.
+const TRUST_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How often to look whether a waiting phone should hear something new.
 const LOBBY_TICK: Duration = Duration::from_millis(300);
 
@@ -160,6 +162,24 @@ impl Security {
         info!("{key} is no longer trusted");
         result.map(|_| ())
     }
+
+    /// Reserve the screen for a trusted phone. `None`: it is not trusted, or
+    /// another phone has the screen.
+    ///
+    /// The user may click "Remove" at this very moment. [`revoke`](Self::revoke)
+    /// first takes the trust away and then ends the connection that has the
+    /// screen. So here it is the other way round: whichever comes first, one of
+    /// the two notices.
+    fn admit(&self, active: &Arc<ActiveDevice>, phone: ActivePhone) -> Option<Slot> {
+        let key = phone.key;
+        if !self.trusted.is_trusted(&key) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::at_the_worst_moment();
+        let slot = active.try_acquire(phone)?;
+        self.trusted.is_trusted(&key).then_some(slot)
+    }
 }
 
 struct Shared<P> {
@@ -213,10 +233,9 @@ impl ActiveDevice {
         }
     }
 
-    fn try_acquire(self: &Arc<Self>, name: &str, key: PublicKey, stream: &TcpStream, events: &mpsc::Sender<Event>) -> Option<Slot> {
-        let stream = stream.try_clone().ok()?;
+    fn try_acquire(self: &Arc<Self>, phone: ActivePhone) -> Option<Slot> {
         self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
-        *self.lock() = Some(ActivePhone { name: name.into(), key, stream, events: events.clone() });
+        *self.lock() = Some(phone);
         Some(Slot(Arc::clone(self)))
     }
 }
@@ -489,12 +508,8 @@ fn lobby<P: Platform>(
                 _ => bail!("a confirmation out of turn"),
             },
             Ok(Event::Start(answer)) => {
-                // Asked again here: trust may have been taken back.
-                let slot = if security.trusted.is_trusted(&key) {
-                    shared.active.try_acquire(name, key, &sender.stream, tx)
-                } else {
-                    None
-                };
+                let phone = ActivePhone { name: name.into(), key, stream: sender.stream.try_clone()?, events: tx.clone() };
+                let slot = security.admit(&shared.active, phone);
                 if slot.is_some() {
                     let _ = answer.send(Some(shared.platform.input()));
                     return Ok(slot);
@@ -538,7 +553,7 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, ticket: StrangerT
     let result = match lobby(&mut sender, &rx, &tx, (&name, key, &transcript), ticket, shared) {
         Ok(Some(slot)) => {
             info!("{name} ({key}) gets the screen");
-            let result = stream_to_phone(&mut sender, (&tx, &rx), shared);
+            let result = stream_to_phone(&mut sender, (&tx, &rx), &key, shared);
             // Only now may another phone begin.
             finish(&mut sender, rx, reader);
             drop(slot);
@@ -562,6 +577,7 @@ fn finish(sender: &mut Sender, rx: mpsc::Receiver<Event>, reader: std::thread::J
 fn stream_to_phone<P: Platform>(
     sender: &mut Sender,
     (tx, rx): (&mpsc::Sender<Event>, &mpsc::Receiver<Event>),
+    key: &PublicKey,
     shared: &Shared<P>,
 ) -> Result<()> {
     shared.diagnostics.reconnected();
@@ -578,7 +594,8 @@ fn stream_to_phone<P: Platform>(
                 break Err(e);
             }
         };
-        let outcome = stream_loop(sender, video.as_ref(), rx, &mut progress, &shared.diagnostics);
+        let is_trusted = || shared.security.trusted.is_trusted(key);
+        let outcome = stream_loop(sender, video.as_ref(), rx, &mut progress, &shared.diagnostics, &is_trusted);
         drop(video);
         match outcome {
             Ok(Outcome::Ended) => break Ok(()),
@@ -690,6 +707,7 @@ fn stream_loop(
     rx: &mpsc::Receiver<Event>,
     progress: &mut Progress,
     diagnostics: &Diagnostics,
+    is_trusted: &dyn Fn() -> bool,
 ) -> Result<Outcome> {
     let format = video.format();
     let config = VideoConfig {
@@ -707,8 +725,17 @@ fn stream_loop(
     let mut codec_config: Option<CodecConfig> = None;
     let mut config_sent = false;
     let mut next_ping = Instant::now() + PING_INTERVAL;
+    let mut next_look = Instant::now();
 
     loop {
+        // Before the first picture, and again and again: "Remove" ends the
+        // connection at once, but trust can also be taken away in the file.
+        if Instant::now() >= next_look {
+            if !is_trusted() {
+                bail!("The Mac no longer trusts this phone.");
+            }
+            next_look = Instant::now() + TRUST_CHECK_INTERVAL;
+        }
         let wait = next_ping.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -780,4 +807,41 @@ fn send_frame(
         bytes += sender.send(MessageKind::VideoFrame, &chunk)?;
     }
     Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+    /// Lets a test act between two steps that normally follow each other at once.
+    pub fn at_the_worst_moment() {
+        if let Some(f) = HOOK.with(|h| h.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    fn phone(key: PublicKey) -> (ActivePhone, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (ActivePhone { name: "p".into(), key, stream, events: mpsc::channel().0 }, l.accept().unwrap().0)
+    }
+
+    /// The user clicks "Remove" while the phone is being let in.
+    #[test]
+    fn a_phone_that_is_revoked_while_it_starts_does_not_get_the_screen() {
+        let key = Identity::generate().public();
+        let security = Arc::new(Security::new(Identity::generate(), TrustStore::in_memory()));
+        let active = Arc::new(ActiveDevice::default());
+        security.trusted.trust(key, "p").unwrap();
+        drop(security.admit(&active, phone(key).0).expect("trusted"));
+
+        let (s, a) = (Arc::clone(&security), Arc::clone(&active));
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move || s.revoke(&key, &a).unwrap())));
+        assert!(security.admit(&active, phone(key).0).is_none());
+        assert!(!active.is_busy(), "the place is free for the next phone");
+    }
 }

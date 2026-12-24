@@ -322,6 +322,32 @@ fn a_revoked_phone_is_disconnected_at_once_and_must_ask_again() {
     assert_eq!(host.active.name(), None);
 }
 
+/// Trust can also be taken away in the file, for example by deleting it.
+#[test]
+fn a_running_picture_ends_when_the_list_of_trusted_phones_is_deleted() {
+    let dir = std::env::temp_dir().join(format!("sidescreen-deleted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let identity = Identity::generate();
+    let trusted_phones = TrustStore::open(&dir.join("trusted.json"), &identity);
+    let host = start_host_with(Security::new(identity, trusted_phones));
+    let me = trusted(&host.security, "p");
+    let c = dial_and_start(host.addr, &me);
+    let remote = c.remote.clone();
+    let count = AtomicUsize::new(0);
+    let failure = std::thread::scope(|s| {
+        s.spawn(|| {
+            eventually("pictures", || count.load(Ordering::Acquire) > 5);
+            std::fs::remove_file(dir.join("trusted.json")).unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+            remote.disconnect(); // ends the test if nothing happened
+        });
+        c.run(&mut Sink::new(100, &count), &mut ignore)
+    });
+    assert!(failure.unwrap_err().to_string().contains("no longer trusts"));
+    assert!(!dial(host.addr, &me).unwrap().host.trusted);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Quitting the Mac app is an ending, not a broken cable.
 #[test]
 fn the_mac_can_end_the_connection_properly() {

@@ -62,7 +62,19 @@ requests for the screen are refused, and any input from it ends the connection.
 - One question at a time. "Allow" reacts only after the window has been visible for
   a second.
 - **Removing trust:** in the Mac's window under *Trusted phones*, or on the phone
-  with the three dots beside the Mac. On the Mac it ends a running connection.
+  with the three dots beside the Mac. On the Mac it ends a running connection. Trust is
+  checked when a phone asks for the screen, once more when it has got it, and then
+  every second.
+- **It stays removed.** The list is replaced as a whole. If that fails, for example on
+  a full disk, the old list is destroyed instead, so that after a restart everybody
+  has to be confirmed again rather than a removed device being trusted again. Saving is
+  tried again every few seconds. Only if the old list can be neither replaced, nor
+  deleted, nor emptied, could a restart bring the device back; the app says so.
+- **The file counts.** A device that disappears from the list while the app runs is no
+  longer trusted. One that appears there is ignored until the app starts again.
+- **One copy of the Mac app** runs per user. A second one shows the first one's window
+  and ends, so there are never two different lists.
+- Restoring an old backup of the Mac's folder also restores the list of that time.
 
 ## Where keys are kept
 
