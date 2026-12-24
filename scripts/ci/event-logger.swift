@@ -24,8 +24,13 @@ final class Logger: NSView {
     }
     override func keyDown(with e: NSEvent) { key("KEYDOWN", e) }
     override func keyUp(with e: NSEvent) { key("KEYUP", e) }
-    // Command combinations arrive here instead of keyDown.
-    override func performKeyEquivalent(with e: NSEvent) -> Bool { key("SHORTCUT", e); return true }
+    // Command combinations arrive here instead of keyDown. AppKit also asks
+    // here about arrow keys, which then continue to keyDown.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard e.modifierFlags.contains(.command) else { return false }
+        key("SHORTCUT", e)
+        return true
+    }
 }
 
 final class Window: NSWindow {

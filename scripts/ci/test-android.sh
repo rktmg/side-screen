@@ -143,6 +143,8 @@ wait_screen 10-after-cold-starts start
 adb logcat -d >"$OUT/logcat-cold-starts.txt"
 adb shell pidof com.sidescreen.client || fail "the app is not running"
 grep -hE " SideScreen: |Fatal signal|FATAL|DEBUG   :|ANR in" "$OUT/logcat.txt" | tail -60
+SWAPS=$(grep -c "eglSwapBuffers" "$OUT/logcat.txt" || true)
+((SWAPS <= 40)) && pass "no drawing to a missing window ($SWAPS refused pictures)" || fail "$SWAPS pictures drawn to a missing window"
 grep -hE "Fatal signal|DEBUG +: |ANR in com.sidescreen" "$OUT/logcat.txt" "$OUT/logcat-cold-starts.txt" && fail "crash or hang in logcat"
 cat "$OUT/host.log"
 sort "$OUT/host.txt" | cut -c1-60 | uniq -c | sort -rn | head -20

@@ -220,8 +220,9 @@ impl Renderer {
     }
 
     /// Draw the video into `area` (x, y, w, h in pixels) and/or the UI, then
-    /// present.
-    pub fn draw(&self, video: Option<(&Picture, [f32; 4])>, ui: bool) {
+    /// present. Returns false if the window can no longer be drawn to.
+    #[must_use]
+    pub fn draw(&self, video: Option<(&Picture, [f32; 4])>, ui: bool) -> bool {
         unsafe {
             glViewport(0, 0, self.width, self.height);
             glClearColor(0.0, 0.0, 0.0, 1.0);
@@ -235,12 +236,14 @@ impl Renderer {
                 quad([-1.0, 1.0, 1.0, -1.0], [0.0, 0.0, 1.0, 1.0]);
                 glDisable(GL_BLEND);
             }
-            if eglSwapBuffers(self.display, self.surface) == 0 {
+            let presented = eglSwapBuffers(self.display, self.surface) != 0;
+            if !presented {
                 warn!("eglSwapBuffers: {:#x}", eglGetError());
             }
             if !image.is_null() {
                 (self.destroy_image)(self.display, image);
             }
+            presented
         }
     }
 

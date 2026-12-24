@@ -178,10 +178,10 @@ struct PairingTicket(Arc<AtomicUsize>);
 
 impl PairingTicket {
     fn try_new(count: &Arc<AtomicUsize>) -> Option<Self> {
-        count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_PAIRING_CONNECTIONS).then_some(n + 1))
-            .ok()
-            .map(|_| Self(Arc::clone(count)))
+        // Counted first, so that dropping the ticket is always the undo.
+        let earlier = count.fetch_add(1, Ordering::AcqRel);
+        let ticket = Self(Arc::clone(count));
+        (earlier < MAX_PAIRING_CONNECTIONS).then_some(ticket)
     }
 }
 

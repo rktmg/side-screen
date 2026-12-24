@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HINT_TIME: Duration = Duration::from_secs(4);
+/// Pause before drawing to a window again that has refused a picture.
+const WINDOW_RETRY: Duration = Duration::from_secs(1);
 
 const KEY_BACK: i32 = 4;
 const KEY_DEL: i32 = 67;
@@ -35,7 +37,11 @@ struct App {
     looper: *mut ALooper,
     ui: Ui,
     font: Font,
+    window: *mut ANativeWindow,
     renderer: Option<Renderer>,
+    /// Set after the window stopped accepting pictures. Some Android versions
+    /// take it away before they say so.
+    retry_window_at: Option<Instant>,
     canvas: Canvas,
     tx: Sender<Event>,
     remote: Option<Remote>,
@@ -74,7 +80,9 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         looper,
         ui: Ui::new(),
         font,
+        window: null_mut(),
         renderer: None,
+        retry_window_at: None,
         canvas: Canvas::new(0, 0),
         tx,
         remote: None,
@@ -85,7 +93,7 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
     };
 
     loop {
-        let timeout = match app.hint_until {
+        let timeout = match app.hint_until.into_iter().chain(app.retry_window_at).min() {
             Some(t) => t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1,
             None => -1,
         };
@@ -103,6 +111,9 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         if app.hint_until.is_some_and(|t| Instant::now() >= t) {
             app.hint_until = None;
             app.ui.hide_hint();
+        }
+        if app.retry_window_at.is_some_and(|t| Instant::now() >= t) {
+            app.open_window();
         }
         app.render();
     }
@@ -125,16 +136,28 @@ impl App {
             }
         }
         if old.window != new.window {
-            self.renderer = None;
-            if !new.window.is_null() {
-                match unsafe { Renderer::new(new.window) } {
-                    Ok(r) => {
-                        info!("Window {}x{}", r.width, r.height);
-                        self.renderer = Some(r);
-                        self.resize();
-                    }
-                    Err(e) => warn!("graphics: {e}"),
-                }
+            self.window = new.window;
+            self.open_window();
+        }
+    }
+
+    /// (Re)create the renderer for the current window, if there is one.
+    fn open_window(&mut self) {
+        self.renderer = None;
+        self.retry_window_at = None;
+        if self.window.is_null() {
+            return;
+        }
+        // Safety: `window` stays valid until `apply` replaces it.
+        match unsafe { Renderer::new(self.window) } {
+            Ok(r) => {
+                info!("Window {}x{}", r.width, r.height);
+                self.renderer = Some(r);
+                self.resize();
+            }
+            Err(e) => {
+                warn!("graphics: {e}");
+                self.retry_window_at = Some(Instant::now() + WINDOW_RETRY);
             }
         }
     }
@@ -186,7 +209,10 @@ impl App {
         }
         if redraw {
             let video = self.pictures[0].as_ref().zip(area).filter(|_| streaming);
-            renderer.draw(video, show_ui);
+            if !renderer.draw(video, show_ui) {
+                self.renderer = None;
+                self.retry_window_at = Some(Instant::now() + WINDOW_RETRY);
+            }
         }
     }
 
