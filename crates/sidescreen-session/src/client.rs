@@ -2,8 +2,9 @@
 
 use crate::{
     clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_MAC_MESSAGE, MAX_SMALL_MESSAGE,
-    PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
+    PEER_SILENCE_LIMIT, PING_INTERVAL, PING_LIMIT, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
 };
+use crate::limits::BEFORE_STREAMING;
 use sidescreen_base::{info, warn, Context, Error, Result};
 use sidescreen_protocol::{
     json_payload, parse_codec_config, parse_json, read_frame_limited, write_frame, DeviceInfo, Hello, HelloAck,
@@ -498,6 +499,7 @@ fn read_loop(
         decoder_ready: false,
     };
     let mut trust = Trust::Idle;
+    let mut rate = BEFORE_STREAMING;
     let mut streaming = false;
     let mut last = Instant::now();
     loop {
@@ -520,6 +522,13 @@ fn read_loop(
             continue;
         };
         last = Instant::now();
+        let is_video = matches!(kind, MessageKind::VideoConfig | MessageKind::CodecConfig | MessageKind::VideoFrame);
+        if !(is_video && started) && !rate.allow(last) {
+            return Err(breach("too many messages"));
+        }
+        if kind == MessageKind::Ping && payload.len() > PING_LIMIT {
+            return Err(breach("a large ping"));
+        }
         match kind {
             MessageKind::HostInfo => events(Event::Host(host_info(&payload)?)),
             MessageKind::TrustCommit | MessageKind::TrustReveal | MessageKind::TrustAnswer => {

@@ -17,6 +17,8 @@
 //!   while without asking for trust.
 //! * **Trusted phones**: only the connections of the same phone are limited.
 
+use crate::limits::{QuietLog, Rate};
+use sidescreen_base::warn;
 use sidescreen_security::PublicKey;
 use std::collections::VecDeque;
 use std::net::{Shutdown, TcpStream};
@@ -73,13 +75,19 @@ struct State {
     used: VecDeque<[u8; 32]>,
 }
 
-#[derive(Default)]
 pub struct Door {
     state: Mutex<State>,
     somebody_left: Condvar,
     /// Unknown devices keep at most one processor busy with handshakes.
     turn: Mutex<()>,
+    /// Messages of all strangers together.
+    strangers: Mutex<Rate>,
+    log: Mutex<QuietLog>,
 }
+
+/// So many messages all strangers together may send. The genuine app sends one
+/// in two seconds, and there are [`MAX_STRANGERS`].
+const STRANGERS_RATE: Rate = Rate::new(100, 25);
 
 /// Permission to calculate a handshake.
 pub struct Turn<'a>(#[allow(dead_code)] Option<MutexGuard<'a, ()>>);
@@ -117,7 +125,28 @@ impl State {
     }
 }
 
+impl Default for Door {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            somebody_left: Condvar::new(),
+            turn: Mutex::default(),
+            strangers: Mutex::new(STRANGERS_RATE),
+            log: Mutex::default(),
+        }
+    }
+}
+
 impl Door {
+    /// Write a message that any program can cause.
+    pub fn warn(&self, text: &str) {
+        match self.log.lock().unwrap_or_else(|e| e.into_inner()).allow(Instant::now()) {
+            Some(0) => warn!("{text}"),
+            Some(n) => warn!("{text} ({n} more messages like this were left out)"),
+            None => {}
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -181,6 +210,21 @@ impl Pass {
         let turn = self.door.turn.lock().unwrap_or_else(|e| e.into_inner());
         // It may have been its turn to leave meanwhile.
         self.is_inside().then_some(Turn(Some(turn)))
+    }
+
+    /// Call this for every message before the picture. A stranger is slowed down
+    /// if all strangers together send too much.
+    pub fn on_message(&self) {
+        let is_stranger = self.door.lock().inside.iter().any(|e| e.id == self.id && matches!(e.stage, Stage::Stranger | Stage::Asking));
+        if is_stranger {
+            let wait = self.door.strangers.lock().unwrap_or_else(|e| e.into_inner()).take(Instant::now());
+            std::thread::sleep(wait.min(Duration::from_secs(1)));
+        }
+    }
+
+    /// Whether it has proven to be a trusted phone.
+    pub fn is_trusted(&self) -> bool {
+        self.door.lock().inside.iter().any(|e| e.id == self.id && matches!(e.stage, Stage::Trusted(_) | Stage::Streaming(_)))
     }
 
     fn is_inside(&self) -> bool {
@@ -360,6 +404,19 @@ mod tests {
         assert!(t.has(&mine[0]), "the one with the screen stays");
         assert!(!t.has(&mine[1]) && t.has(mine.last().unwrap()) && t.has(&other));
         assert_eq!(t.door.inside().len(), MAX_PER_PHONE + 1);
+    }
+
+    /// Eight strangers that each stay just below their own limit still do not get
+    /// more than all of them together may have.
+    #[test]
+    fn strangers_share_one_limit_that_trusted_phones_do_not_have() {
+        let mut t = Test::new();
+        let (a, b, phone) = (t.enter(), t.enter(), t.enter());
+        assert!(a.identified(&PublicKey([8; 32]), false) && b.identified(&PublicKey([9; 32]), false) && phone.identified(&A, true));
+        let time = |p: &Pass, n: u32| { let begin = Instant::now(); (0..n).for_each(|_| p.on_message()); begin.elapsed() };
+        assert!(time(&a, 60) + time(&b, 40) < Duration::from_millis(100), "a burst");
+        assert!(time(&a, 5) + time(&b, 5) > Duration::from_millis(250));
+        assert!(time(&phone, 1000) < Duration::from_millis(200));
     }
 
     /// Pushing out faster than threads can end must not pile them up.

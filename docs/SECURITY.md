@@ -108,7 +108,12 @@ same file. A list that was edited, or that belongs to another key, trusts nobody
 
 | | |
 |---|---|
-| Message before streaming | 4 KB |
+| Handshake message | 4 KB, and the greeting must have exactly the expected parts |
+| Message to the Mac before streaming | 1 KB, and each kind only with its own size |
+| Messages of one device before streaming | 30 at once, then 10 per second; more end the connection |
+| Messages of all strangers together | 100 at once, then 25 per second; more have to wait |
+| Messages waiting to be dealt with | 32 per connection; more are not read |
+| Log lines caused by unknown devices | 10 at once, then one per second |
 | Time for the handshake, in total | 15 s |
 | Connections that have said nothing valid | 64 |
 | Unknown devices whose handshake is not complete | 32 |
@@ -118,6 +123,11 @@ same file. A list that was edited, or that belongs to another key, trusts nobody
 | Time for each step before that | 10 s |
 | Message from a streaming phone | 64 KB |
 | Message from a streaming Mac | one video chunk (4 MB) |
+
+**Nothing piles up.** What a device sends is dealt with before more is read, so a
+sender that does not read the answers fills only its own system's buffers. The phone
+applies the same limits to a Mac. The number of threads follows from the table; 32 more
+may be ending.
 
 **Trusted phones are not kept out.** Any program can open connections, so the newest
 one is never turned away. Instead the oldest of the same kind is closed. The groups in

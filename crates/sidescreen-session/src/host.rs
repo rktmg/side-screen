@@ -2,10 +2,11 @@
 
 use crate::approval::{Approvals, Attempt};
 use crate::door::{Door, Pass};
+use crate::limits::{is_size_right, queue, Incoming, Queue, BEFORE_STREAMING};
 pub use crate::door::{MAX_NEW, MAX_PER_PHONE, MAX_STRANGERS};
 use crate::{
-    clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_PHONE_MESSAGE, MAX_SMALL_MESSAGE,
-    PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
+    clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_LOBBY_MESSAGE, MAX_PHONE_MESSAGE, MAX_SMALL_MESSAGE,
+    PEER_SILENCE_LIMIT, PING_INTERVAL, PING_LIMIT, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
 };
 use sidescreen_base::{bail, info, warn, Context, Error, Result};
 use sidescreen_diagnostics::Diagnostics;
@@ -14,7 +15,7 @@ use sidescreen_protocol::{
     DeviceInfo, Hello, HelloAck, HostInfo, InputEvent, MessageKind, ProtocolErrorMessage, TrustAnswer, VideoConfig,
     VideoFrameHeader, PROTOCOL_VERSION,
 };
-use sidescreen_security::trust::{commitment, Comparison, Nonce, Side};
+use sidescreen_security::trust::{commitment, Comparison, Nonce, Side, PASSES};
 use sidescreen_security::{generate_nonce, handshake, Identity, PublicKey, Secured, TrustStore};
 use sidescreen_video::{CodecConfig, EncodedFrame, VideoFormat};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -62,7 +63,7 @@ pub trait Platform: Send + Sync + 'static {
 /// Where the platform's encoder delivers its output. Cheap to clone.
 #[derive(Clone)]
 pub struct VideoOutput {
-    tx: mpsc::Sender<Event>,
+    tx: Queue<Event>,
     in_flight: Arc<AtomicUsize>,
 }
 
@@ -99,7 +100,7 @@ impl VideoOutput {
 
 /// Restarts the video of the running session, if there is one.
 #[derive(Clone, Default)]
-pub struct Restart(Arc<Mutex<Option<mpsc::Sender<Event>>>>);
+pub struct Restart(Arc<Mutex<Option<Queue<Event>>>>);
 
 impl Restart {
     pub fn request(&self) {
@@ -110,7 +111,7 @@ impl Restart {
         }
     }
 
-    fn set(&self, tx: Option<mpsc::Sender<Event>>) {
+    fn set(&self, tx: Option<Queue<Event>>) {
         if let Ok(mut slot) = self.0.lock() {
             *slot = tx;
         }
@@ -201,7 +202,7 @@ struct ActivePhone {
     name: String,
     key: PublicKey,
     stream: TcpStream,
-    events: mpsc::Sender<Event>,
+    events: Queue<Event>,
 }
 
 impl ActiveDevice {
@@ -275,19 +276,21 @@ pub fn serve<P: Platform>(
                 continue;
             }
         };
-        let pass = match door.enter(&stream) {
+        let pass = match door.enter(&stream).map(Arc::new) {
             Ok(p) => p,
             Err(e) => {
                 warn!("accept: {e}");
                 continue;
             }
         };
-        let shared = Arc::clone(&shared);
+        let (shared, door) = (Arc::clone(&shared), Arc::clone(&door));
         let spawned = std::thread::Builder::new()
             .name("sidescreen-session".into())
             .spawn(move || match session(stream, &shared, &pass) {
-                Ok(()) => info!("Connection ended"),
-                Err(e) => warn!("Connection ended: {e}"),
+                Ok(()) if pass.is_trusted() => info!("Connection ended"),
+                Ok(()) => {}
+                Err(e) if pass.is_trusted() => warn!("Connection ended: {e}"),
+                Err(e) => door.warn(&format!("Connection of an unknown device ended: {e}")),
             });
         if let Err(e) = spawned {
             warn!("cannot start session thread: {e}");
@@ -325,6 +328,9 @@ fn greet<P: Platform>(mut stream: TcpStream, shared: &Shared<P>, pass: &Pass) ->
         write_frame(&mut stream, MessageKind::HelloAck, &ack(false, message, Vec::new())?)?;
         bail!("protocol version {} instead of {PROTOCOL_VERSION}", hello.protocol_version);
     }
+    if hello.handshake.len() != 32 || hello.passes.len() > PASSES * 32 {
+        bail!("malformed Hello");
+    }
     let passes: Vec<[u8; 32]> = hello.passes.chunks_exact(32).filter_map(|p| p.try_into().ok()).collect();
     let announced = shared.security.trusted.announced(&hello.handshake, &passes);
     let mut handshake = handshake(&shared.security.identity, false);
@@ -341,7 +347,8 @@ fn greet<P: Platform>(mut stream: TcpStream, shared: &Shared<P>, pass: &Pass) ->
     }
     let info: DeviceInfo = parse_json(&handshake.read(&payload)?)?;
     let Secured { keys, peer, transcript } = Secured::new(handshake, false)?;
-    let (sender, receiver) = split(stream, keys)?;
+    let (sender, mut receiver) = split(stream, keys)?;
+    receiver.allow(MAX_LOBBY_MESSAGE);
     Ok(Guest { sender, receiver, key: peer, transcript, name: clean_name(&info.name) })
 }
 
@@ -349,8 +356,9 @@ fn greet<P: Platform>(mut stream: TcpStream, shared: &Shared<P>, pass: &Pass) ->
 
 /// Read from a phone until the connection ends. Until the Mac says so, only
 /// the few messages of the lobby have any effect; input has none.
-fn read_messages(mut receiver: Receiver, tx: &mpsc::Sender<Event>) -> Result<()> {
+fn read_messages(mut receiver: Receiver, tx: &Queue<Event>, pass: &Pass) -> Result<()> {
     let mut last = Instant::now();
+    let mut rate = BEFORE_STREAMING;
     loop {
         let Some((kind, payload)) = receiver.recv()? else {
             if last.elapsed() > PEER_SILENCE_LIMIT {
@@ -359,6 +367,13 @@ fn read_messages(mut receiver: Receiver, tx: &mpsc::Sender<Event>) -> Result<()>
             continue;
         };
         last = Instant::now();
+        if !is_size_right(kind, payload.len()) {
+            bail!("{kind:?} with {} bytes before streaming", payload.len());
+        }
+        if !rate.allow(last) {
+            bail!("too many messages");
+        }
+        pass.on_message();
         let event = match kind {
             MessageKind::Ping => Event::Pong(payload),
             MessageKind::TrustRequest => Event::TrustRequest,
@@ -366,7 +381,7 @@ fn read_messages(mut receiver: Receiver, tx: &mpsc::Sender<Event>) -> Result<()>
             MessageKind::TrustAnswer => Event::PhoneAnswer(parse_json(&payload)?),
             MessageKind::StartStream => {
                 let (answer, wait) = mpsc::channel();
-                if tx.send(Event::Start(answer)).is_err() {
+                if tx.send_from_peer(Event::Start(answer)).is_err() {
                     return Ok(());
                 }
                 match wait.recv() {
@@ -382,7 +397,7 @@ fn read_messages(mut receiver: Receiver, tx: &mpsc::Sender<Event>) -> Result<()>
             MessageKind::Pong => continue,
             other => bail!("{other:?} before streaming"),
         };
-        if tx.send(event).is_err() {
+        if tx.send_from_peer(event).is_err() {
             return Ok(());
         }
     }
@@ -403,8 +418,8 @@ enum Trust {
 /// left instead.
 fn lobby<P: Platform>(
     sender: &mut Sender,
-    rx: &mpsc::Receiver<Event>,
-    tx: &mpsc::Sender<Event>,
+    rx: &Incoming<Event>,
+    tx: &Queue<Event>,
     phone: (&str, PublicKey, &[u8; 32]),
     pass: &Pass,
     shared: &Shared<P>,
@@ -533,16 +548,16 @@ fn lobby<P: Platform>(
 
 // ── Session ───────────────────────────────────────────────────────────────
 
-fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, pass: &Pass) -> Result<()> {
+fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, pass: &Arc<Pass>) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     let Guest { mut sender, receiver, key, transcript, name } = greet(stream, shared, pass)?;
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = queue();
     let reader = {
-        let tx = tx.clone();
+        let (tx, pass) = (tx.clone(), Arc::clone(pass));
         std::thread::Builder::new().name("sidescreen-input".into()).spawn(move || {
-            let end = read_messages(receiver, &tx);
+            let end = read_messages(receiver, &tx, &pass);
             let _ = tx.send(Event::PeerGone(end));
         })?
     };
@@ -563,7 +578,7 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, pass: &Pass) -> R
 }
 
 /// Say goodbye and wait until the reading thread has released the input.
-fn finish(sender: &mut Sender, rx: mpsc::Receiver<Event>, reader: std::thread::JoinHandle<()>) {
+fn finish(sender: &mut Sender, rx: Incoming<Event>, reader: std::thread::JoinHandle<()>) {
     let _ = sender.send(MessageKind::Goodbye, &[]);
     let _ = sender.stream.shutdown(Shutdown::Both);
     drop(rx); // also ends a reader that waits for permission to stream
@@ -572,7 +587,7 @@ fn finish(sender: &mut Sender, rx: mpsc::Receiver<Event>, reader: std::thread::J
 
 fn stream_to_phone<P: Platform>(
     sender: &mut Sender,
-    (tx, rx): (&mpsc::Sender<Event>, &mpsc::Receiver<Event>),
+    (tx, rx): (&Queue<Event>, &Incoming<Event>),
     key: &PublicKey,
     shared: &Shared<P>,
 ) -> Result<()> {
@@ -641,8 +656,8 @@ impl Progress {
 
 /// Forget frames of a pipeline that has been stopped. Returns the ending if
 /// the phone left meanwhile.
-fn discard_old_video(rx: &mpsc::Receiver<Event>, progress: &mut Progress) -> Option<Result<()>> {
-    while let Ok(event) = rx.try_recv() {
+fn discard_old_video(rx: &Incoming<Event>, progress: &mut Progress) -> Option<Result<()>> {
+    while let Some(event) = rx.try_recv() {
         match event {
             Event::Frame(_) => progress.dropped(),
             Event::Ack(n) => progress.on_ack(n),
@@ -658,7 +673,7 @@ enum Outcome {
     Restart,
 }
 
-fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &mpsc::Sender<Event>) -> Result<()> {
+fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &Queue<Event>) -> Result<()> {
     let mut last = Instant::now();
     loop {
         let Some((kind, payload)) = receiver.recv()? else {
@@ -676,7 +691,7 @@ fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &mpsc::S
                 }
                 continue;
             }
-            MessageKind::Ping => Event::Pong(payload),
+            MessageKind::Ping if payload.len() <= PING_LIMIT => Event::Pong(payload),
             MessageKind::StreamReset => Event::ResetRequested,
             MessageKind::FrameAck => match payload.as_slice().try_into() {
                 Ok(n) => Event::Ack(u64::from_be_bytes(n)),
@@ -691,7 +706,7 @@ fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &mpsc::S
                 continue;
             }
         };
-        if tx.send(event).is_err() {
+        if tx.send_from_peer(event).is_err() {
             return Ok(());
         }
     }
@@ -700,7 +715,7 @@ fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &mpsc::S
 fn stream_loop(
     sender: &mut Sender,
     video: &dyn VideoStream,
-    rx: &mpsc::Receiver<Event>,
+    rx: &Incoming<Event>,
     progress: &mut Progress,
     diagnostics: &Diagnostics,
     is_trusted: &dyn Fn() -> bool,
@@ -823,7 +838,7 @@ mod tests {
     fn phone(key: PublicKey) -> (ActivePhone, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        (ActivePhone { name: "p".into(), key, stream, events: mpsc::channel().0 }, l.accept().unwrap().0)
+        (ActivePhone { name: "p".into(), key, stream, events: queue().0 }, l.accept().unwrap().0)
     }
 
     /// The user clicks "Remove" while the phone is being let in.

@@ -33,6 +33,7 @@ pub mod client;
 pub mod discovery;
 mod door;
 pub mod host;
+mod limits;
 
 use sidescreen_base::Result;
 use sidescreen_protocol::{read_frame, write_frame, MessageKind};
@@ -45,6 +46,12 @@ use std::time::{Duration, Instant};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Largest message accepted before streaming begins.
 const MAX_SMALL_MESSAGE: usize = 4 * 1024;
+/// Largest message a phone may send before that, once the handshake is complete.
+const MAX_LOBBY_MESSAGE: usize = 1024;
+/// Largest answer about trust. A genuine one has some 130 bytes.
+const SMALL_ANSWER: usize = 512;
+/// A ping comes back with what it carried.
+const PING_LIMIT: usize = 64;
 /// Largest message a streaming phone may send. It only sends input and requests.
 const MAX_PHONE_MESSAGE: usize = 64 * 1024;
 /// Largest message a streaming Mac may send: one video chunk plus headers.
