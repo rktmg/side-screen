@@ -291,6 +291,7 @@ def refusals():
     # Asking again at once is not possible.
     phone.tap("new", "mac")
     time.sleep(5.5)
+    result(sum(l.startswith("NUMBER") for l in mac.lines) == 1, f"{name}: a tap too early asks nothing")
 
     # The phone says no: the question disappears from the Mac.
     phone.tap("new", "mac")

@@ -35,19 +35,32 @@ number, and the user confirms on **both** devices that it is the same:
    value, the Mac reveals the first one, and the phone checks the commitment.
 2. The number is derived from the transcript hash of the handshake and both
    random values.
-3. Each side remembers the other's public key only after both users' answers.
+3. A user's "yes" travels as a value derived from the same handshake and random
+   values, the number itself, and the side it comes from. It fits nothing else.
+4. Each side remembers the other's public key only after both users' answers.
 
 A program in the middle has a different handshake with each side, so the numbers
-differ, except by chance in one of a million attempts. The commitment keeps it
-from trying many values until they match. This is the method of Bluetooth's
-"numeric comparison". Nothing is ever typed.
+differ, except by chance in one of a million *attempts*. That is only worth
+something if attempts are few:
+
+- **One per connection.** The phone accepts a commitment only after its user has
+  tapped the Mac, and only one. The Mac accepts one request. Every message has one
+  place in the exchange; out of turn, twice, or unasked it ends the connection.
+- **One per tap.** A new connection never asks by itself.
+- **Pauses.** After an attempt that did not lead to trust the next has to wait 5,
+  30, then 120 seconds, whether it was refused, withdrawn, timed out or broken off.
+  Both devices count for themselves, the Mac for all phones together. Only trust,
+  or ten minutes without a failure, starts the count anew; so does restarting the
+  app.
+
+This is the method of Bluetooth's "numeric comparison". Nothing is ever typed.
 
 Afterwards the public key alone decides. A trusted phone gets the screen after a
 tap; a device that is not trusted gets the Mac's name and nothing else. Its
 requests for the screen are refused, and any input from it ends the connection.
 
-- One question at a time. After a refusal the next has to wait 5, 30, then 120
-  seconds. "Allow" reacts only after the window has been visible for a second.
+- One question at a time. "Allow" reacts only after the window has been visible for
+  a second.
 - **Removing trust:** in the Mac's window under *Trusted phones*, or on the phone
   with the three dots beside the Mac. On the Mac it ends a running connection.
 - If the list of trusted devices is damaged, nobody is trusted.
@@ -71,6 +84,7 @@ signature macOS would ask for the password after every update.
 | Time for the handshake, in total | 15 s |
 | Connections from devices that are not trusted | 8, each for 2 minutes |
 | Time to confirm the number | 60 s |
+| Time for each step before that | 10 s |
 | Message from a streaming phone | 64 KB |
 | Message from a streaming Mac | one video chunk (4 MB) |
 
