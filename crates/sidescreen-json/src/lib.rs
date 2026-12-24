@@ -147,6 +147,13 @@ impl From<u32> for Value {
     }
 }
 
+impl From<u64> for Value {
+    /// Exact up to 2^53, like every JSON number.
+    fn from(x: u64) -> Self {
+        Self::from(x as f64)
+    }
+}
+
 impl From<f64> for Value {
     fn from(v: f64) -> Self {
         Value::Number(v)
