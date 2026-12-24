@@ -330,8 +330,11 @@ fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<P
         }
     }
     receiver.paired(MAX_PHONE_MESSAGE)?;
+    // Take the place first: once the phone hears that it is paired, no other
+    // phone may be accepted.
+    let slot = shared.active.try_acquire();
     sender.send(MessageKind::PairingConfirm, HOST_CONFIRM)?;
-    let Some(slot) = shared.active.try_acquire() else {
+    let Some(slot) = slot else {
         // Another phone finished pairing in the meantime.
         send_error(&mut sender, "BUSY", BUSY)?;
         bail!("busy");

@@ -490,3 +490,27 @@ fn display_size_changes_reach_the_phone_without_reconnecting() {
     conn.run(&mut sink).unwrap();
     assert_eq!(sink.0, SIZES);
 }
+
+/// However two phones race, exactly one may stream; the other is told why.
+#[test]
+fn only_one_of_two_racing_phones_streams() {
+    for _ in 0..20 {
+        let host = start_host(100);
+        let outcomes: Vec<std::result::Result<usize, String>> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..2).map(|_| s.spawn(|| {
+                let conn = connect(host.addr, &host.code, "p", "t").map_err(|e| e.to_string())?;
+                let remote = conn.remote.clone();
+                let count = AtomicUsize::new(0);
+                let mut sink = Sink { configured: 0, frames: 0, last: None, fail_at: None, size: 100, count: &count,
+                    delay: Duration::ZERO, produced: None, max_lag: 0 };
+                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(150)); remote.disconnect(); });
+                conn.run(&mut sink).map_err(|e| e.to_string())?;
+                Ok(sink.frames)
+            })).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let streamed = outcomes.iter().filter(|o| matches!(o, Ok(n) if *n > 0)).count();
+        let refused = outcomes.iter().filter(|o| matches!(o, Err(e) if e.contains("Another device"))).count();
+        assert_eq!((streamed, refused), (1, 1), "{outcomes:?}");
+    }
+}
