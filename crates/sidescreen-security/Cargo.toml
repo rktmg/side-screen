@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 sidescreen-base = { path = "../sidescreen-base" }
 sidescreen-crypto = { path = "../sidescreen-crypto" }
+sidescreen-json = { path = "../sidescreen-json" }
+sidescreen-storage = { path = "../sidescreen-storage" }

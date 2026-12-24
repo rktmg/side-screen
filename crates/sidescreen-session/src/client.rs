@@ -1,24 +1,25 @@
-//! Phone side: connect, pair, feed the decoder and send input.
+//! Phone side: greet the Mac, get to know it, feed the decoder and send input.
 
 use crate::{
-    clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_MAC_MESSAGE, MAX_UNPAIRED_MESSAGE,
-    PEER_SILENCE_LIMIT, PING_INTERVAL,
+    clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_MAC_MESSAGE, MAX_SMALL_MESSAGE,
+    PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_TIMEOUT,
 };
 use sidescreen_base::{info, warn, Context, Error, Result};
 use sidescreen_protocol::{
-    json_payload, parse_codec_config, parse_json, read_frame_limited, write_frame, Hello, HelloAck,
-    InputEvent, MessageKind, ProtocolErrorMessage, StreamResetMessage, VideoChunkAssembler,
+    json_payload, parse_codec_config, parse_json, read_frame_limited, write_frame, DeviceInfo, Hello, HelloAck,
+    InputEvent, MessageKind, ProtocolErrorMessage, StreamResetMessage, TrustAnswer, VideoChunkAssembler,
     VideoChunkHeader, VideoConfig, VideoFrameHeader, VideoStreamReceiver, PROTOCOL_VERSION,
 };
-use sidescreen_security::{
-    generate_nonce, pake_start, ChannelError, SessionKeys, CLIENT_CONFIRM, HOST_CONFIRM,
-};
+use sidescreen_security::trust::{commitment_matches, comparison_number, Nonce};
+use sidescreen_security::{generate_nonce, handshake, Identity, PublicKey, Secured};
 use sidescreen_video::Codec;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub use sidescreen_protocol::HostInfo;
 
 /// Receives the video stream on the phone.
 pub trait VideoSink {
@@ -30,18 +31,14 @@ pub trait VideoSink {
 /// Why there is no connection (any more), for deciding what to do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
-    /// Nothing answers: no cable, no USB debugging, or the Mac app is closed.
-    Unreachable,
-    WrongCode,
-    /// The Mac pauses after wrong codes.
-    TooManyTries,
-    /// The Mac streams to another phone, or has not noticed yet that an
-    /// earlier connection broke.
-    Busy,
-    /// A paired connection broke.
+    /// There is no way to a Mac: no cable, or no USB debugging.
+    NoCable,
+    /// The cable works, but SideScreen does not run on the Mac.
+    NoAnswer,
+    /// A connection that worked broke.
     Lost,
     Cancelled,
-    /// Anything else; trying again would give the same result.
+    /// Anything else, with a message that the user should see.
     Other,
 }
 
@@ -104,6 +101,7 @@ impl Cancel {
 }
 
 enum Outgoing {
+    Control(MessageKind, Vec<u8>),
     Input(InputEvent),
     Pong(Vec<u8>),
     FrameAck(u64),
@@ -111,13 +109,61 @@ enum Outgoing {
     Stop,
 }
 
-/// Sends input to the Mac and ends the session. Cheap to clone.
+/// What happens on a connection, in the order it happens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The Mac's name or state changed.
+    Host(HostInfo),
+    /// Show this number; the user compares it with the Mac's screen and
+    /// answers with [`Remote::answer`].
+    Number(String),
+    /// Both users confirmed the number. Remember the Mac now.
+    Trusted,
+    /// There will be no trust this time. The connection stays.
+    TrustFailed(String),
+    /// The Mac accepted the request to show its screen.
+    Streaming,
+}
+
+/// Controls a connection from another thread. Cheap to clone.
 #[derive(Clone)]
 pub struct Remote {
     tx: SyncSender<Outgoing>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// The user on the phone confirmed the number.
+    confirmed: AtomicBool,
+    /// Video is wanted. Before that, none is accepted.
+    started: AtomicBool,
 }
 
 impl Remote {
+    fn control(&self, kind: MessageKind, payload: Vec<u8>) {
+        let _ = self.tx.try_send(Outgoing::Control(kind, payload));
+    }
+
+    /// Ask the Mac for mutual trust. A number follows, or a refusal.
+    pub fn request_trust(&self) {
+        self.shared.confirmed.store(false, Ordering::Release);
+        self.control(MessageKind::TrustRequest, Vec::new());
+    }
+
+    /// The user's answer to [`Event::Number`].
+    pub fn answer(&self, accepted: bool) {
+        self.shared.confirmed.store(accepted, Ordering::Release);
+        let answer = TrustAnswer { accepted, message: String::new() };
+        self.control(MessageKind::TrustAnswer, json_payload(&answer).unwrap_or_default());
+    }
+
+    /// Ask for the Mac's screen. Only do this if the Mac is trusted.
+    pub fn start(&self) {
+        self.shared.started.store(true, Ordering::Release);
+        self.control(MessageKind::StartStream, Vec::new());
+    }
+
     /// Never blocks. Moves may be dropped when the queue is full; presses and
     /// releases wait in the queue's reserve because moves stop first.
     pub fn send_input(&self, event: InputEvent) {
@@ -131,29 +177,28 @@ impl Remote {
     }
 }
 
-/// A paired connection that is not streaming yet.
+/// This phone, as it introduces itself.
+pub struct Me {
+    pub identity: Identity,
+    pub name: String,
+    pub app_version: String,
+}
+
+/// A secure connection to a Mac. Nothing is trusted or streamed yet.
 pub struct Connection {
-    pub host_name: String,
+    /// Proven by the handshake.
+    pub key: PublicKey,
+    pub host: HostInfo,
     pub remote: Remote,
+    transcript: [u8; 32],
     sender: Sender,
     receiver: Receiver,
     outgoing: mpsc::Receiver<Outgoing>,
 }
 
-/// Connect to the Mac and pair with the six-digit code.
-pub fn connect(addr: SocketAddr, code: &str, device_name: &str, app_version: &str) -> Result<Connection, Failure> {
-    connect_cancellable(addr, code, device_name, app_version, &Cancel::default())
-}
-
-/// Like [`connect`], but `cancel` can end it at any time.
-pub fn connect_cancellable(
-    addr: SocketAddr,
-    code: &str,
-    device_name: &str,
-    app_version: &str,
-    cancel: &Cancel,
-) -> Result<Connection, Failure> {
-    let result = pair(addr, code, device_name, app_version, cancel);
+/// Find out which Mac is at the other end of the cable.
+pub fn connect(addr: SocketAddr, me: &Me, cancel: &Cancel) -> Result<Connection, Failure> {
+    let result = greet(addr, me, cancel);
     cancel.watch(None);
     // Also covers a cancellation in the very last moment.
     if cancel.is_requested() {
@@ -162,19 +207,10 @@ pub fn connect_cancellable(
     result
 }
 
-fn pair(
-    addr: SocketAddr,
-    code: &str,
-    device_name: &str,
-    app_version: &str,
-    cancel: &Cancel,
-) -> Result<Connection, Failure> {
+fn greet(addr: SocketAddr, me: &Me, cancel: &Cancel) -> Result<Connection, Failure> {
     let fail = |problem, message: &str| Err(Failure::new(problem, message));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else {
-        return fail(
-            Problem::Unreachable,
-            "Can't reach the Mac. Check the cable, allow USB debugging on this phone, and open SideScreen on the Mac.",
-        );
+        return fail(Problem::NoCable, "No Mac is connected.");
     };
     cancel.watch(Some(stream.try_clone()?));
     if cancel.is_requested() {
@@ -183,75 +219,74 @@ fn pair(
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let other = |e: &dyn std::fmt::Display| Failure::new(Problem::Other, format!("The connection is not secure: {e}"));
 
-    let client_nonce = generate_nonce();
-    let (pake, pake_message) = pake_start(code);
+    let mut handshake = handshake(&me.identity, true);
     let hello = Hello {
         protocol_version: PROTOCOL_VERSION,
-        app_version: app_version.into(),
-        device_name: clean_name(device_name),
-        client_nonce,
-        pake_message,
+        app_version: me.app_version.clone(),
+        handshake: handshake.write(&[]).map_err(|e| other(&e))?,
     };
-    const NO_ANSWER: &str = "The Mac did not answer. Open SideScreen on the Mac and try again.";
+    const NO_ANSWER: &str = "SideScreen is not open on the Mac.";
     let hello = json_payload(&hello).map_err(Error::from)?;
     if write_frame(&mut stream, MessageKind::Hello, &hello).is_err() {
-        return fail(Problem::Unreachable, NO_ANSWER);
+        return fail(Problem::NoAnswer, NO_ANSWER);
     }
 
     // With an adb tunnel the connection opens even if nothing listens on the
     // Mac; it is then closed before any answer.
-    let answer = read_frame_limited(&mut Until { stream: &stream, at: deadline }, MAX_UNPAIRED_MESSAGE);
+    let answer = read_frame_limited(&mut Until { stream: &stream, at: deadline }, MAX_SMALL_MESSAGE);
     let Ok((kind, payload)) = answer else {
-        return fail(Problem::Unreachable, NO_ANSWER);
+        return fail(Problem::NoAnswer, NO_ANSWER);
     };
     if kind != MessageKind::HelloAck {
         return fail(Problem::Other, &format!("Unexpected answer from the Mac ({kind:?})"));
     }
     let ack: HelloAck = parse_json(&payload).map_err(Error::from)?;
     if !ack.accepted {
-        // The protocol carries only the text, which this crate itself writes.
-        let problem = match ack.message.as_str() {
-            crate::BUSY => Problem::Busy,
-            m if m.starts_with("Too many wrong codes") => Problem::TooManyTries,
-            _ => Problem::Other,
-        };
-        return fail(problem, &ack.message);
+        return fail(Problem::Other, &clean_message(&ack.message));
     }
+    handshake.read(&ack.handshake).map_err(|e| other(&e))?;
+    let info = DeviceInfo { name: clean_name(&me.name), app_version: me.app_version.clone() };
+    let last = handshake.write(&json_payload(&info).map_err(Error::from)?).map_err(|e| other(&e))?;
+    if write_frame(&mut stream, MessageKind::Handshake, &last).is_err() {
+        return fail(Problem::NoAnswer, NO_ANSWER);
+    }
+    let Secured { keys, peer, transcript } = Secured::new(handshake, true).map_err(|e| other(&e))?;
+    let (sender, mut receiver) = split(stream, keys)?;
 
-    let secret = pake.finish(&ack.pake_message).map_err(Error::from)?;
-    let keys = SessionKeys::for_client(&secret, &client_nonce, &ack.host_nonce);
-    let (mut sender, mut receiver) = split(stream, keys, deadline)?;
-    sender.send(MessageKind::PairingConfirm, CLIENT_CONFIRM)?;
-
-    loop {
+    let host = loop {
         match receiver.recv() {
-            Ok(Some((MessageKind::PairingConfirm, p))) if p == HOST_CONFIRM => break,
-            Ok(Some((kind, _))) => return fail(Problem::Other, &format!("Unexpected message while pairing: {kind:?}")),
+            Ok(Some((MessageKind::HostInfo, p))) => break host_info(&p)?,
+            Ok(Some((kind, _))) => return fail(Problem::Other, &format!("Unexpected message from the Mac: {kind:?}")),
             Ok(None) if Instant::now() < deadline => {}
-            Ok(None) => return fail(Problem::Unreachable, "The Mac took too long to answer. Try again."),
-            Err(ChannelError::Rejected | ChannelError::Cipher(_)) => {
-                return fail(Problem::WrongCode, "Wrong code. Enter the 6 digits shown on the Mac.")
-            }
-            Err(ChannelError::RateLimited) => {
-                return fail(Problem::TooManyTries, "Too many wrong codes. Wait a few seconds and try again.")
-            }
-            // The connection broke, for example because the cable was pulled.
-            Err(e) => return fail(Problem::Unreachable, &format!("Pairing failed: {e}")),
+            Ok(None) => return fail(Problem::NoAnswer, "The Mac does not answer."),
+            Err(e) => return fail(Problem::NoAnswer, &format!("The Mac does not answer: {e}")),
         }
-    }
-    receiver.paired(MAX_MAC_MESSAGE)?;
-    let host_name = clean_name(&ack.host_name);
-    info!("Paired with {host_name}");
+    };
+    info!("Found {} ({peer}), trusted there: {}", host.name, host.trusted);
 
     let (tx, outgoing) = mpsc::sync_channel(512);
-    Ok(Connection { host_name, remote: Remote { tx }, sender, receiver, outgoing })
+    let remote = Remote { tx, shared: Arc::default() };
+    Ok(Connection { key: peer, host, remote, transcript, sender, receiver, outgoing })
+}
+
+fn host_info(payload: &[u8]) -> Result<HostInfo, Failure> {
+    let mut host: HostInfo = parse_json(payload).map_err(Error::from)?;
+    host.name = clean_name(&host.name);
+    Ok(host)
+}
+
+/// Texts from the Mac are shown to the user: keep them short and printable.
+fn clean_message(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
 impl Connection {
-    /// Stream until either side ends the session. `Ok` is a normal ending.
-    pub fn run(self, sink: &mut dyn VideoSink) -> Result<(), Failure> {
-        let Connection { remote, mut sender, mut receiver, outgoing, .. } = self;
+    /// Stay connected until either side ends it. `Ok` is a normal ending.
+    /// `events` and `sink` are called on this thread.
+    pub fn run(self, sink: &mut dyn VideoSink, events: &mut dyn FnMut(Event)) -> Result<(), Failure> {
+        let Connection { remote, transcript, mut sender, mut receiver, outgoing, .. } = self;
 
         let user_stopped = AtomicBool::new(false);
         let user_stopped = &user_stopped;
@@ -268,7 +303,7 @@ impl Connection {
                     let _ = sender.stream.shutdown(Shutdown::Both);
                 })?;
 
-            let result = read_loop(&mut receiver, sink, &remote, user_stopped);
+            let result = read_loop(&mut receiver, &transcript, sink, events, &remote, user_stopped);
             // A read error after the user pressed "disconnect" is expected.
             let user_stopped = user_stopped.load(Ordering::Acquire);
             remote.disconnect();
@@ -289,6 +324,7 @@ fn write_loop(sender: &mut Sender, outgoing: &mpsc::Receiver<Outgoing>) -> bool 
                 let _ = sender.send(MessageKind::Goodbye, &[]);
                 return true;
             }
+            Ok(Outgoing::Control(kind, payload)) => sender.send(kind, &payload),
             Ok(Outgoing::FrameAck(n)) => sender.send(MessageKind::FrameAck, &n.to_be_bytes()),
             Ok(Outgoing::Pong(p)) => sender.send(MessageKind::Pong, &p),
             Ok(Outgoing::Input(ev)) => json_payload(&ev)
@@ -305,6 +341,71 @@ fn write_loop(sender: &mut Sender, outgoing: &mpsc::Receiver<Outgoing>) -> bool 
     }
 }
 
+/// The phone's side of getting to know a Mac, see `sidescreen_security::trust`.
+enum Trust {
+    Idle,
+    Committed { commitment: [u8; 32], my_nonce: Nonce },
+    /// The number is on both screens.
+    Shown { mac_confirmed: bool, until: Instant },
+}
+
+impl Trust {
+    /// Handle one of the Mac's messages about trust.
+    fn on_message(
+        &mut self,
+        kind: MessageKind,
+        payload: &[u8],
+        transcript: &[u8; 32],
+        remote: &Remote,
+        events: &mut dyn FnMut(Event),
+    ) -> Result<(), Failure> {
+        let malformed = || Failure::new(Problem::Other, "The Mac sent an unusable answer.");
+        match (kind, &mut *self) {
+            (MessageKind::TrustCommit, _) => {
+                let commitment = payload.try_into().map_err(|_| malformed())?;
+                let my_nonce = generate_nonce();
+                remote.control(MessageKind::TrustNonce, my_nonce.to_vec());
+                *self = Self::Committed { commitment, my_nonce };
+            }
+            (MessageKind::TrustReveal, Self::Committed { commitment, my_nonce }) => {
+                let mac_nonce: Nonce = payload.try_into().map_err(|_| malformed())?;
+                if !commitment_matches(commitment, transcript, &mac_nonce) {
+                    return Err(Failure::new(Problem::Other, "The connection is not secure. Unplug the cable and try again."));
+                }
+                events(Event::Number(comparison_number(transcript, &mac_nonce, my_nonce)));
+                *self = Self::Shown { mac_confirmed: false, until: Instant::now() + TRUST_TIMEOUT };
+            }
+            (MessageKind::TrustAnswer, state) => {
+                let answer: TrustAnswer = parse_json(payload).map_err(Error::from)?;
+                match state {
+                    Self::Shown { mac_confirmed, .. } if answer.accepted => *mac_confirmed = true,
+                    _ if answer.accepted => warn!("the Mac confirmed a number that was not shown"),
+                    _ => {
+                        *self = Self::Idle;
+                        remote.shared.confirmed.store(false, Ordering::Release);
+                        events(Event::TrustFailed(clean_message(&answer.message)));
+                    }
+                }
+            }
+            _ => warn!("unexpected {kind:?} from the Mac"),
+        }
+        Ok(())
+    }
+
+    /// Finish once both users have confirmed, or give up after a while.
+    fn check(&mut self, remote: &Remote, events: &mut dyn FnMut(Event)) {
+        let Self::Shown { mac_confirmed, until } = *self else { return };
+        if mac_confirmed && remote.shared.confirmed.load(Ordering::Acquire) {
+            *self = Self::Idle;
+            events(Event::Trusted);
+        } else if Instant::now() > until {
+            *self = Self::Idle;
+            remote.answer(false);
+            events(Event::TrustFailed("Nobody confirmed the number in time.".into()));
+        }
+    }
+}
+
 struct VideoState {
     config: Option<VideoConfig>,
     receiver: VideoStreamReceiver,
@@ -312,18 +413,32 @@ struct VideoState {
     decoder_ready: bool,
 }
 
-fn read_loop(receiver: &mut Receiver, sink: &mut dyn VideoSink, remote: &Remote, stopped: &AtomicBool) -> Result<(), Failure> {
+fn read_loop(
+    receiver: &mut Receiver,
+    transcript: &[u8; 32],
+    sink: &mut dyn VideoSink,
+    events: &mut dyn FnMut(Event),
+    remote: &Remote,
+    stopped: &AtomicBool,
+) -> Result<(), Failure> {
     let mut video = VideoState {
         config: None,
         receiver: VideoStreamReceiver::new(),
         assembler: VideoChunkAssembler::default(),
         decoder_ready: false,
     };
+    let mut trust = Trust::Idle;
+    let mut streaming = false;
     let mut last = Instant::now();
     loop {
         // Data that was already received can still be read after a shutdown.
         if stopped.load(Ordering::Acquire) {
             return Ok(());
+        }
+        trust.check(remote, events);
+        let started = remote.shared.started.load(Ordering::Acquire);
+        if started {
+            receiver.allow(MAX_MAC_MESSAGE);
         }
         let message = receiver.recv().map_err(|e| Failure::new(Problem::Lost, format!("Connection lost: {e}")))?;
         let Some((kind, payload)) = message else {
@@ -334,9 +449,21 @@ fn read_loop(receiver: &mut Receiver, sink: &mut dyn VideoSink, remote: &Remote,
         };
         last = Instant::now();
         match kind {
+            MessageKind::HostInfo => events(Event::Host(host_info(&payload)?)),
+            MessageKind::TrustCommit | MessageKind::TrustReveal | MessageKind::TrustAnswer => {
+                trust.on_message(kind, &payload, transcript, remote, events)?;
+            }
+            MessageKind::VideoConfig | MessageKind::CodecConfig | MessageKind::VideoFrame | MessageKind::StreamStarted
+                if !remote.shared.started.load(Ordering::Acquire) =>
+            {
+                warn!("the Mac sent video that was not asked for");
+            }
             MessageKind::VideoConfig => {
                 let config: VideoConfig = parse_json(&payload).map_err(Error::from)?;
                 info!("Video {}x{} {}", config.width, config.height, config.codec);
+                if !std::mem::replace(&mut streaming, true) {
+                    events(Event::Streaming);
+                }
                 video.receiver.on_config(config.clone());
                 video.config = Some(config);
                 video.decoder_ready = false;
@@ -373,8 +500,7 @@ fn read_loop(receiver: &mut Receiver, sink: &mut dyn VideoSink, remote: &Remote,
             MessageKind::StreamStopped | MessageKind::Goodbye => return Ok(()),
             MessageKind::Error => {
                 let e: ProtocolErrorMessage = parse_json(&payload).map_err(Error::from)?;
-                let problem = if e.message == crate::BUSY { Problem::Busy } else { Problem::Other };
-                return Err(Failure::new(problem, e.message));
+                return Err(Failure::new(Problem::Other, clean_message(&e.message)));
             }
             other => warn!("unexpected {other:?} from the Mac"),
         }

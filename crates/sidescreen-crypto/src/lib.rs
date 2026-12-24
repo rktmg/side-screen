@@ -1,7 +1,8 @@
 //! Zero-dependency cryptographic primitives for SideScreen.
 //!
 //! Implemented from their specifications and checked against the official
-//! test vectors (FIPS 180-4, RFC 2104, RFC 5869, RFC 7748, RFC 8439).
+//! test vectors (FIPS 180-4, RFC 2104, RFC 5869, RFC 7748, RFC 8439, and those
+//! published for the Noise handshake).
 //!
 //! **Not independently audited.** Constant-time behaviour is designed in
 //! (no secret-dependent branches or table lookups) but has not been measured
@@ -11,12 +12,8 @@
 
 // ── SHA-256 (FIPS 180-4) ──────────────────────────────────────────────────
 
-mod cpace;
 mod noise;
-mod sha512;
-pub use cpace::CPace;
 pub use noise::{Finished, Handshake, NoiseError};
-pub use sha512::sha512;
 
 const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -607,30 +604,6 @@ fn fe_invert(z: &Fe) -> Fe {
     exp[0] = 0xeb;
     exp[31] = 0x7f;
     fe_pow(z, &exp)
-}
-
-/// Elligator 2 map onto Curve25519 (RFC 9380, Z = 2); returns the
-/// u-coordinate. Runs in constant time because the input depends on a secret.
-pub fn elligator2(r: &[u8; 32]) -> [u8; 32] {
-    const ONE: Fe = [1, 0, 0, 0, 0];
-    const J: Fe = [486_662, 0, 0, 0, 0];
-    let r = fe_from_bytes(r);
-    let t = fe_mul_small(&fe_mul(&r, &r), 2);
-    let minus_j = fe_sub(&[0; 5], &J);
-    let x1 = fe_mul(&minus_j, &fe_invert(&fe_add(&ONE, &t)));
-    // g(x) = x^3 + J x^2 + x = x (x (x + J) + 1)
-    let gx = fe_mul(&x1, &fe_add(&fe_mul(&x1, &fe_add(&x1, &J)), &ONE));
-    // Euler's criterion: g^((p-1)/2) is p - 1 exactly for non-squares.
-    // (p - 1) / 2 = 2^254 - 10, little-endian 0xF6, 0xFF x 30, 0x3F.
-    let mut exp = [0xffu8; 32];
-    exp[0] = 0xf6;
-    exp[31] = 0x3f;
-    let chi = fe_to_bytes(&fe_pow(&gx, &exp));
-    let non_square = u64::from((chi[1] & 1) & (chi[2] & 1)); // p - 1 = EC FF FF ... 7F
-    let mut x = x1;
-    let mut x2 = fe_sub(&minus_j, &x1);
-    fe_cswap(non_square, &mut x, &mut x2);
-    fe_to_bytes(&x)
 }
 
 fn x25519_ladder(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {

@@ -1,12 +1,15 @@
 //! Test Mac: streams an H.264 file in a loop and prints received input.
 //!
-//! `replay <code> <file.h264> <width> <height> <fps>`
+//! `replay <data directory> <file.h264> <width> <height> <fps> [--ask]`
+//!
+//! Prints the number it would show for a new phone and confirms it by itself,
+//! or with `--ask` when `yes` or `no` arrives on standard input.
 
 use sidescreen_base::Result;
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{InputEvent, DEFAULT_PORT};
-use sidescreen_security::PairingCode;
-use sidescreen_session::host::{bind, serve, ActiveDevice, InputSink, Platform, Restart, VideoOutput, VideoStream};
+use sidescreen_security::{Identity, TrustStore};
+use sidescreen_session::host::{bind, serve, ActiveDevice, InputSink, Platform, Restart, Security, VideoOutput, VideoStream};
 use sidescreen_video::{split_annexb, Codec, CodecConfig, EncodedFrame, VideoFormat};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -41,7 +44,7 @@ impl Platform for FileMac {
     fn host_name(&self) -> String { "Test Mac".into() }
     fn input(&self) -> Box<dyn InputSink> { Box::new(Print) }
     fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
-        println!("PAIRED");
+        println!("STREAMING");
         let stop = Arc::new(AtomicBool::new(false));
         let (units, format, stopped) = (Arc::clone(&self.units), self.format, Arc::clone(&stop));
         out.codec_config(CodecConfig { codec: Codec::H264, data: self.params.clone() });
@@ -80,16 +83,38 @@ fn parse(data: &[u8]) -> (Vec<u8>, Vec<Unit>) {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [code, path, width, height, fps] = &args[..] else {
-        sidescreen_base::bail!("usage: replay <code> <file.h264> <width> <height> <fps>");
+    let [dir, path, width, height, fps, options @ ..] = &args[..] else {
+        sidescreen_base::bail!("usage: replay <data directory> <file.h264> <width> <height> <fps> [--ask]");
     };
-    std::env::set_var("SIDESCREEN_PAIRING_CODE", code);
+    let ask = options.iter().any(|o| o == "--ask");
     let (params, units) = parse(&std::fs::read(path)?);
     println!("{} pictures", units.len());
     let format = VideoFormat {
         width: width.parse()?, height: height.parse()?, fps: fps.parse()?, bitrate_bps: 0, codec: Codec::H264,
     };
     let mac = FileMac { params, units: Arc::new(units), format };
-    serve(bind(DEFAULT_PORT)?, mac, PairingCode::from_env_or_generate(),
-        Arc::new(Diagnostics::default()), Arc::new(ActiveDevice::default()), Restart::default())
+    let dir = std::path::Path::new(dir);
+    let security = Arc::new(Security::new(
+        Identity::load_or_create(&dir.join("identity.json"))?,
+        TrustStore::open(&dir.join("trusted.json")),
+    ));
+    let approvals = Arc::clone(&security.approvals);
+    std::thread::spawn(move || {
+        let mut shown = 0;
+        loop {
+            if let Some(q) = approvals.question().filter(|q| q.id != shown) {
+                shown = q.id;
+                println!("NUMBER {} {}", q.number, q.device);
+                let mut answer = String::from("yes");
+                if ask {
+                    answer.clear();
+                    let _ = std::io::stdin().read_line(&mut answer);
+                }
+                approvals.answer(q.id, answer.trim() == "yes");
+                println!("ANSWERED {}", answer.trim());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    serve(bind(DEFAULT_PORT)?, mac, security, Arc::new(Diagnostics::default()), Arc::new(ActiveDevice::default()), Restart::default())
 }

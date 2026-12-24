@@ -1,13 +1,23 @@
-//! Platform-neutral session logic (protocol v4) for both ends of the cable.
+//! Platform-neutral session logic (protocol v5) for both ends of the cable.
 //!
 //! ```text
-//! client -> Hello{pake_message}          (plaintext)
-//! host   -> HelloAck{pake_message}       (plaintext)
-//!           both derive keys from the pairing code
-//! client -> sealed PairingConfirm        wrong code: host answers REJECT_SENTINEL
-//! host   -> sealed PairingConfirm
-//! host   -> sealed VideoConfig, StreamStarted, CodecConfig, VideoFrame...
-//! client -> sealed InputEvent / Ping / StreamReset / Goodbye
+//! phone -> Mac   Hello{e}                            (plaintext)
+//! Mac   -> phone HelloAck{e, ee, s, es}              Noise XX, see
+//! phone -> Mac   Handshake{s, se, DeviceInfo}        sidescreen-security
+//!                                                    everything below is sealed
+//! Mac   -> phone HostInfo{name, trusted, busy}       the phone lists the Mac
+//!
+//! only the first time, when the user asks for it:
+//! phone -> Mac   TrustRequest
+//! Mac   -> phone TrustCommit
+//! phone -> Mac   TrustNonce
+//! Mac   -> phone TrustReveal                         both show the number
+//! both ways      TrustAnswer                         both users confirmed it
+//!
+//! when the user taps the Mac's name:
+//! phone -> Mac   StartStream
+//! Mac   -> phone VideoConfig, StreamStarted, CodecConfig, VideoFrame...
+//! phone -> Mac   InputEvent / Ping / StreamReset / Goodbye
 //! ```
 //!
 //! Each side uses one reading and one writing thread per connection. Capture,
@@ -17,34 +27,34 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approval;
 pub mod client;
+pub mod discovery;
 pub mod host;
-pub mod reconnect;
 
-use sidescreen_base::{Error, Result};
+use sidescreen_base::Result;
 use sidescreen_protocol::{read_frame, write_frame, MessageKind};
 use sidescreen_security::{seal, ChannelError, SealedReader, SessionCipher, SessionKeys};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-/// Total time for pairing, no matter how slowly data trickles in.
+/// Total time for the handshake, no matter how slowly data trickles in.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Largest message accepted from a peer that has not proven the code yet.
-const MAX_UNPAIRED_MESSAGE: usize = 4 * 1024;
-/// Largest message a paired phone may send. It only sends input and requests.
+/// Largest message accepted before streaming begins.
+const MAX_SMALL_MESSAGE: usize = 4 * 1024;
+/// Largest message a streaming phone may send. It only sends input and requests.
 const MAX_PHONE_MESSAGE: usize = 64 * 1024;
-/// Largest message a paired Mac may send: one video chunk plus headers.
+/// Largest message a streaming Mac may send: one video chunk plus headers.
 const MAX_MAC_MESSAGE: usize = sidescreen_protocol::MAX_VIDEO_CHUNK + 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(2);
 const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(10);
 /// How long a blocking read waits before checking for a stop request.
 const READ_TICK: Duration = Duration::from_millis(500);
+/// How long the user may take to compare the numbers.
+const TRUST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Answer to a second phone. The phone recognizes it by this text.
-const BUSY: &str = "Another device is already connected to this Mac.";
-
-/// Encrypting half of a paired connection.
+/// Encrypting half of a connection.
 struct Sender {
     stream: TcpStream,
     cipher: SessionCipher,
@@ -61,23 +71,17 @@ impl Sender {
     }
 }
 
-/// Decrypting half of a paired connection.
+/// Decrypting half of a connection.
 struct Receiver {
     stream: TcpStream,
     cipher: SessionCipher,
     reader: SealedReader,
-    /// Set while pairing: nothing is read after this moment.
-    deadline: Option<Instant>,
 }
 
 impl Receiver {
     /// `Ok(None)` means nothing complete arrived within the read timeout.
     fn recv(&mut self) -> Result<Option<(MessageKind, Vec<u8>)>, ChannelError> {
-        let plain = match self.deadline {
-            Some(at) => self.reader.poll(&mut Until { stream: &self.stream, at }, &mut self.cipher)?,
-            None => self.reader.poll(&mut self.stream, &mut self.cipher)?,
-        };
-        let Some(plain) = plain else {
+        let Some(plain) = self.reader.poll(&mut self.stream, &mut self.cipher)? else {
             return Ok(None);
         };
         read_frame(&mut plain.as_slice())
@@ -87,12 +91,9 @@ impl Receiver {
 }
 
 impl Receiver {
-    /// Pairing succeeded: lift the pairing limits.
-    fn paired(&mut self, max_message: usize) -> Result<()> {
-        self.deadline = None;
+    /// Streaming begins: allow messages up to this size.
+    fn allow(&mut self, max_message: usize) {
         self.reader.set_limit(max_message + FRAME_HEADER);
-        self.stream.set_read_timeout(Some(READ_TICK))?;
-        Ok(())
     }
 }
 
@@ -117,20 +118,22 @@ impl Read for Until<'_> {
     }
 }
 
-/// Split a stream into its two halves for key confirmation.
-fn split(stream: TcpStream, keys: SessionKeys, deadline: Instant) -> Result<(Sender, Receiver), Error> {
+/// Split a stream into its two halves once the handshake is complete.
+fn split(stream: TcpStream, keys: SessionKeys) -> Result<(Sender, Receiver)> {
+    stream.set_read_timeout(Some(READ_TICK))?;
     let writer = stream.try_clone()?;
-    let mut reader = SealedReader::new();
-    reader.set_limit(MAX_UNPAIRED_MESSAGE);
-    Ok((
-        Sender { stream: writer, cipher: keys.send },
-        Receiver { stream, cipher: keys.recv, reader, deadline: Some(deadline) },
-    ))
+    let mut receiver = Receiver { stream, cipher: keys.recv, reader: SealedReader::new() };
+    receiver.allow(MAX_SMALL_MESSAGE);
+    Ok((Sender { stream: writer, cipher: keys.send }, receiver))
 }
 
-/// Names come from the other side: keep them short and printable.
+/// Names come from the other side: keep them short, printable, and free of
+/// characters that reverse the text around them.
 fn clean_name(name: &str) -> String {
-    let clean: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    let harmless = |c: &char| {
+        !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    let clean: String = name.chars().filter(harmless).take(64).collect();
     let clean = clean.trim();
     if clean.is_empty() { "Unknown device".into() } else { clean.into() }
 }

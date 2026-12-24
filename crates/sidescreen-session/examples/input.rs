@@ -1,11 +1,13 @@
-//! Test phone: pair with a running host and perform a fixed set of gestures.
+//! Test phone: connect to a running host that trusts it (see the example
+//! `trust`) and perform a fixed set of gestures.
 //! `scripts/ci/event-logger.swift` records what arrives in a real window.
 //!
-//! `input <code>`
+//! `input`
 
 use sidescreen_base::Result;
 use sidescreen_protocol::{InputEvent, PointerAction, VideoConfig, DEFAULT_PORT};
-use sidescreen_session::client::{connect, Remote, VideoSink};
+use sidescreen_security::Identity;
+use sidescreen_session::client::{connect, Cancel, Me, Remote, VideoSink};
 use sidescreen_video::Codec;
 use std::time::Duration;
 
@@ -87,17 +89,18 @@ fn gestures(r: &Remote) {
     r.disconnect();
 }
 
+/// The test phone's key and name are kept in `$SIDESCREEN_PHONE_DIR`, so that
+/// the Mac recognizes it the next time.
+fn me() -> Result<Me> {
+    let dir = std::env::var("SIDESCREEN_PHONE_DIR").unwrap_or_else(|_| "/tmp/sidescreen-test-phone".into());
+    let identity = Identity::load_or_create(&std::path::Path::new(&dir).join("identity.json"))?;
+    Ok(Me { identity, name: "Test phone".into(), app_version: "test".into() })
+}
+
 fn main() -> Result<()> {
-    let Some(code) = std::env::args().nth(1) else {
-        sidescreen_base::bail!("usage: input <code>")
-    };
-    let connection = connect(
-        ([127, 0, 0, 1], DEFAULT_PORT).into(),
-        &code,
-        "Test phone",
-        "test",
-    )?;
+    let connection = connect(([127, 0, 0, 1], DEFAULT_PORT).into(), &me()?, &Cancel::default())?;
     let remote = connection.remote.clone();
+    remote.start();
     std::thread::spawn(move || gestures(&remote));
-    Ok(connection.run(&mut Ignore)?)
+    Ok(connection.run(&mut Ignore, &mut |_| {})?)
 }

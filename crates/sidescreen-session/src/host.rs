@@ -1,30 +1,33 @@
-//! Mac side: accept a phone, pair, stream video and receive input.
+//! Mac side: greet phones, get to know them, stream video and receive input.
 
+use crate::approval::{Approvals, Asked};
 use crate::{
-    clean_name, split, Receiver, Sender, Until, BUSY, HANDSHAKE_TIMEOUT, MAX_PHONE_MESSAGE, MAX_UNPAIRED_MESSAGE,
-    PEER_SILENCE_LIMIT, PING_INTERVAL,
+    clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_PHONE_MESSAGE, MAX_SMALL_MESSAGE,
+    PEER_SILENCE_LIMIT, PING_INTERVAL, TRUST_TIMEOUT,
 };
 use sidescreen_base::{bail, info, warn, Context, Error, Result};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{
     codec_config_payload, json_payload, parse_json, read_frame_limited, split_video_payload, write_frame,
-    Hello, HelloAck, InputEvent, MessageKind, ProtocolErrorMessage, VideoConfig, VideoFrameHeader,
-    PROTOCOL_VERSION,
+    DeviceInfo, Hello, HelloAck, HostInfo, InputEvent, MessageKind, ProtocolErrorMessage, TrustAnswer, VideoConfig,
+    VideoFrameHeader, PROTOCOL_VERSION,
 };
-use sidescreen_security::{
-    generate_nonce, validate_nonce, ChannelError, PairingCode, SessionKeys, CLIENT_CONFIRM,
-    HOST_CONFIRM, RATE_LIMIT_SENTINEL, REJECT_SENTINEL,
-};
+use sidescreen_security::trust::{commitment, comparison_number, Nonce};
+use sidescreen_security::{generate_nonce, handshake, Identity, PublicKey, Secured, TrustStore};
 use sidescreen_video::{CodecConfig, EncodedFrame, VideoFormat};
-use std::io::Write;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Connections that may be pairing at the same time. More are closed at once,
-/// so unpaired programs cannot use up threads or memory.
-pub const MAX_PAIRING_CONNECTIONS: usize = 8;
+/// Connections from devices that are not trusted, at the same time. More are
+/// closed at once, so other programs cannot use up threads or memory.
+pub const MAX_STRANGERS: usize = 8;
+/// A device that is not trusted is disconnected after this time. The phone app
+/// connects again; a program that does nothing does not keep its place.
+const STRANGER_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often to look whether a waiting phone should hear something new.
+const LOBBY_TICK: Duration = Duration::from_millis(300);
 
 /// Encoded frames that may be on their way (not yet confirmed by the phone)
 /// before capture skips frames. This bounds the delay on a slow phone: without
@@ -95,7 +98,7 @@ impl VideoOutput {
 
 /// Restarts the video of the running session, if there is one.
 #[derive(Clone, Default)]
-pub struct Restart(Arc<std::sync::Mutex<Option<mpsc::Sender<Event>>>>);
+pub struct Restart(Arc<Mutex<Option<mpsc::Sender<Event>>>>);
 
 impl Restart {
     pub fn request(&self) {
@@ -114,25 +117,56 @@ impl Restart {
 }
 
 enum Event {
+    // While the phone waits
+    TrustRequest,
+    TrustNonce(Vec<u8>),
+    PhoneAnswer(bool),
+    MacAnswer(bool),
+    /// The phone wants the screen. The reading side waits for the answer: the
+    /// receiver of its input, or `None` to go on waiting.
+    Start(mpsc::Sender<Option<Box<dyn InputSink>>>),
+    // While streaming
     Restart,
     CodecConfig(CodecConfig),
     Frame(EncodedFrame),
     VideoFailed(String),
-    Pong(Vec<u8>),
     /// The phone received everything up to this sequence number.
     Ack(u64),
     ResetRequested,
+    // Always
+    Pong(Vec<u8>),
     /// The reading side ended: `Ok` after a Goodbye.
     PeerGone(Result<()>),
 }
 
 // ── Server ────────────────────────────────────────────────────────────────
 
+/// This Mac's identity and whom it trusts.
+pub struct Security {
+    pub identity: Identity,
+    pub trusted: TrustStore,
+    pub approvals: Arc<Approvals>,
+}
+
+impl Security {
+    pub fn new(identity: Identity, trusted: TrustStore) -> Self {
+        Self { identity, trusted, approvals: Arc::default() }
+    }
+
+    /// Stop trusting a phone and end its connection, if it has one.
+    pub fn revoke(&self, key: &PublicKey, active: &ActiveDevice) -> Result<()> {
+        let result = self.trusted.revoke(key);
+        active.disconnect(key);
+        info!("{key} is no longer trusted");
+        result.map(|_| ())
+    }
+}
+
 struct Shared<P> {
     platform: P,
-    pairing: PairingCode,
+    security: Arc<Security>,
     diagnostics: Arc<Diagnostics>,
-    /// Name of the phone currently streaming, for the window.
+    /// The phone currently streaming, for the window.
     active: Arc<ActiveDevice>,
     restart: Restart,
 }
@@ -141,51 +175,66 @@ struct Shared<P> {
 #[derive(Default)]
 pub struct ActiveDevice {
     busy: AtomicBool,
-    name: std::sync::Mutex<Option<String>>,
+    phone: Mutex<Option<ActivePhone>>,
+}
+
+struct ActivePhone {
+    name: String,
+    key: PublicKey,
+    stream: TcpStream,
 }
 
 impl ActiveDevice {
+    fn lock(&self) -> MutexGuard<'_, Option<ActivePhone>> {
+        self.phone.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn name(&self) -> Option<String> {
-        self.name.lock().ok()?.clone()
+        self.lock().as_ref().map(|p| p.name.clone())
     }
 
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
     }
 
-    fn try_acquire(self: &Arc<Self>) -> Option<Slot> {
-        self.busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Slot(Arc::clone(self)))
+    /// End the connection if it belongs to this phone.
+    fn disconnect(&self, key: &PublicKey) {
+        if let Some(p) = self.lock().as_ref().filter(|p| p.key == *key) {
+            let _ = p.stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, name: &str, key: PublicKey, stream: &TcpStream) -> Option<Slot> {
+        let stream = stream.try_clone().ok()?;
+        self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        *self.lock() = Some(ActivePhone { name: name.into(), key, stream });
+        Some(Slot(Arc::clone(self)))
     }
 }
 
-/// Held for the lifetime of a session: only one phone streams at a time.
+/// Held while streaming: only one phone does at a time.
 struct Slot(Arc<ActiveDevice>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Ok(mut n) = self.0.name.lock() {
-            *n = None;
-        }
+        *self.0.lock() = None;
         self.0.busy.store(false, Ordering::Release);
     }
 }
 
-/// Counts a connection until it is paired or closed.
-struct PairingTicket(Arc<AtomicUsize>);
+/// Counts a connection until its device is trusted or it is closed.
+struct StrangerTicket(Arc<AtomicUsize>);
 
-impl PairingTicket {
+impl StrangerTicket {
     fn try_new(count: &Arc<AtomicUsize>) -> Option<Self> {
         // Counted first, so that dropping the ticket is always the undo.
         let earlier = count.fetch_add(1, Ordering::AcqRel);
         let ticket = Self(Arc::clone(count));
-        (earlier < MAX_PAIRING_CONNECTIONS).then_some(ticket)
+        (earlier < MAX_STRANGERS).then_some(ticket)
     }
 }
 
-impl Drop for PairingTicket {
+impl Drop for StrangerTicket {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -201,13 +250,13 @@ pub fn bind(port: u16) -> Result<TcpListener> {
 pub fn serve<P: Platform>(
     listener: TcpListener,
     platform: P,
-    pairing: PairingCode,
+    security: Arc<Security>,
     diagnostics: Arc<Diagnostics>,
     active: Arc<ActiveDevice>,
     restart: Restart,
 ) -> Result<()> {
-    let shared = Arc::new(Shared { platform, pairing, diagnostics, active, restart });
-    let pairing_connections = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::new(Shared { platform, security, diagnostics, active, restart });
+    let strangers = Arc::new(AtomicUsize::new(0));
     loop {
         let stream = match listener.accept() {
             Ok((s, _)) => s,
@@ -217,16 +266,16 @@ pub fn serve<P: Platform>(
                 continue;
             }
         };
-        let Some(ticket) = PairingTicket::try_new(&pairing_connections) else {
-            warn!("Too many unpaired connections; closing the newest");
+        let Some(ticket) = StrangerTicket::try_new(&strangers) else {
+            warn!("Too many connections from unknown devices; closing the newest");
             continue;
         };
         let shared = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("sidescreen-session".into())
             .spawn(move || match session(stream, &shared, ticket) {
-                Ok(()) => info!("Session ended"),
-                Err(e) => warn!("Session ended: {e}"),
+                Ok(()) => info!("Connection ended"),
+                Err(e) => warn!("Connection ended: {e}"),
             });
         if let Err(e) = spawned {
             warn!("cannot start session thread: {e}");
@@ -236,134 +285,270 @@ pub fn serve<P: Platform>(
 
 // ── Handshake ─────────────────────────────────────────────────────────────
 
-fn reject(stream: &mut TcpStream, host_name: String, message: &str) -> Result<()> {
-    let ack = HelloAck {
-        protocol_version: PROTOCOL_VERSION,
-        host_name,
-        accepted: false,
-        message: message.into(),
-        host_nonce: [0; 32],
-        pake_message: Vec::new(),
-    };
-    write_frame(stream, MessageKind::HelloAck, &json_payload(&ack)?)?;
-    Ok(())
-}
-
-struct Paired {
+/// A phone that has proven its key.
+struct Guest {
     sender: Sender,
     receiver: Receiver,
-    slot: Slot,
-    device: String,
+    key: PublicKey,
+    transcript: [u8; 32],
+    name: String,
 }
 
-fn handshake<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<Paired> {
+fn greet<P: Platform>(mut stream: TcpStream, shared: &Shared<P>) -> Result<Guest> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let pairing = &shared.pairing;
-    let name = || shared.platform.host_name();
+    let read = |stream: &TcpStream| {
+        read_frame_limited(&mut Until { stream, at: deadline }, MAX_SMALL_MESSAGE).context("handshake")
+    };
+    let ack = |accepted, message: &str, handshake| {
+        json_payload(&HelloAck { protocol_version: PROTOCOL_VERSION, accepted, message: message.into(), handshake })
+    };
 
-    let (kind, payload) = read_frame_limited(&mut Until { stream: &stream, at: deadline }, MAX_UNPAIRED_MESSAGE)
-        .context("handshake")?;
+    let (kind, payload) = read(&stream)?;
     if kind != MessageKind::Hello {
         bail!("expected Hello, got {kind:?}");
     }
     let hello: Hello = parse_json(&payload)?;
-    let device = clean_name(&hello.device_name);
-
     if hello.protocol_version != PROTOCOL_VERSION {
-        reject(&mut stream, name(), "The Mac and phone apps have different versions. Update both.")?;
-        bail!("protocol version mismatch");
+        let message = "The Mac and phone apps have different versions. Update both.";
+        write_frame(&mut stream, MessageKind::HelloAck, &ack(false, message, Vec::new())?)?;
+        bail!("protocol version {} instead of {PROTOCOL_VERSION}", hello.protocol_version);
     }
-    if !validate_nonce(&hello.client_nonce) {
-        reject(&mut stream, name(), "Malformed handshake")?;
-        bail!("malformed Hello");
+    let mut handshake = handshake(&shared.security.identity, false);
+    handshake.read(&hello.handshake)?;
+    let answer = handshake.write(&[])?;
+    write_frame(&mut stream, MessageKind::HelloAck, &ack(true, "", answer)?)?;
+    let (kind, payload) = read(&stream)?;
+    if kind != MessageKind::Handshake {
+        bail!("expected Handshake, got {kind:?}");
     }
-    if let Err(e) = pairing.check_allowed() {
-        reject(&mut stream, name(), &e.to_string())?;
-        bail!("{e}");
-    }
-    // Only a paired phone takes the place, so an unpaired one cannot hold it.
-    if shared.active.is_busy() {
-        reject(&mut stream, name(), BUSY)?;
-        bail!("busy");
-    }
+    let info: DeviceInfo = parse_json(&handshake.read(&payload)?)?;
+    let Secured { keys, peer, transcript } = Secured::new(handshake, false)?;
+    let (sender, receiver) = split(stream, keys)?;
+    Ok(Guest { sender, receiver, key: peer, transcript, name: clean_name(&info.name) })
+}
 
-    let (pake, pake_message) = pairing.pake_start();
-    let host_nonce = generate_nonce();
-    let ack = HelloAck {
-        protocol_version: PROTOCOL_VERSION,
-        host_name: name(),
-        accepted: true,
-        message: String::new(),
-        host_nonce,
-        pake_message,
-    };
-    write_frame(&mut stream, MessageKind::HelloAck, &json_payload(&ack)?)?;
+// ── Before streaming ──────────────────────────────────────────────────────
 
-    // A malformed message is not a guess: it cannot reveal anything.
-    let secret = pake.finish(&hello.pake_message)?;
-    let keys = SessionKeys::for_host(&secret, &hello.client_nonce, &host_nonce);
-    let (mut sender, mut receiver) = split(stream, keys, deadline)?;
-
-    // Key confirmation: proves the phone used the same code.
-    let correct = loop {
-        match receiver.recv() {
-            Ok(Some((kind, payload))) => {
-                break kind == MessageKind::PairingConfirm && payload == CLIENT_CONFIRM
+/// Read from a phone until the connection ends. Until the Mac says so, only
+/// the few messages of the lobby have any effect; input has none.
+fn read_messages(mut receiver: Receiver, tx: &mpsc::Sender<Event>) -> Result<()> {
+    let mut last = Instant::now();
+    loop {
+        let Some((kind, payload)) = receiver.recv()? else {
+            if last.elapsed() > PEER_SILENCE_LIMIT {
+                bail!("the phone stopped responding");
             }
-            Ok(None) if Instant::now() < deadline => {}
-            Ok(None) => bail!("pairing timed out"),
-            Err(ChannelError::Cipher(_)) => break false,
-            Err(e) => bail!("pairing: {e}"),
-        }
-    };
-    match pairing.try_guess(correct) {
-        Ok(true) => {}
-        Ok(false) => {
-            let _ = sender.stream.write_all(&REJECT_SENTINEL);
-            bail!("wrong pairing code from '{device}'");
-        }
-        Err(e) => {
-            let _ = sender.stream.write_all(&RATE_LIMIT_SENTINEL);
-            bail!("'{device}': {e}");
+            continue;
+        };
+        last = Instant::now();
+        let event = match kind {
+            MessageKind::Ping => Event::Pong(payload),
+            MessageKind::TrustRequest => Event::TrustRequest,
+            MessageKind::TrustNonce => Event::TrustNonce(payload),
+            MessageKind::TrustAnswer => Event::PhoneAnswer(parse_json::<TrustAnswer>(&payload)?.accepted),
+            MessageKind::StartStream => {
+                let (answer, wait) = mpsc::channel();
+                if tx.send(Event::Start(answer)).is_err() {
+                    return Ok(());
+                }
+                match wait.recv() {
+                    Ok(Some(input)) => {
+                        receiver.allow(MAX_PHONE_MESSAGE);
+                        return read_loop(receiver, input, tx);
+                    }
+                    Ok(None) => continue,
+                    Err(_) => return Ok(()), // the connection is ending
+                }
+            }
+            MessageKind::Goodbye => return Ok(()),
+            MessageKind::Pong => continue,
+            other => bail!("{other:?} before streaming"),
+        };
+        if tx.send(event).is_err() {
+            return Ok(());
         }
     }
-    receiver.paired(MAX_PHONE_MESSAGE)?;
-    // Take the place first: once the phone hears that it is paired, no other
-    // phone may be accepted.
-    let slot = shared.active.try_acquire();
-    sender.send(MessageKind::PairingConfirm, HOST_CONFIRM)?;
-    let Some(slot) = slot else {
-        // Another phone finished pairing in the meantime.
-        send_error(&mut sender, "BUSY", BUSY)?;
-        bail!("busy");
+}
+
+/// The Mac's side of getting to know a phone, see `sidescreen_security::trust`.
+enum Trust {
+    Idle,
+    Committed { nonce: Nonce },
+    Shown { _asked: Asked, mac: bool, phone: bool, until: Instant },
+}
+
+/// Keep the phone informed and handle trust until it may stream. `None` if it
+/// left instead.
+fn lobby<P: Platform>(
+    sender: &mut Sender,
+    rx: &mpsc::Receiver<Event>,
+    tx: &mpsc::Sender<Event>,
+    phone: (&str, PublicKey, &[u8; 32]),
+    ticket: StrangerTicket,
+    shared: &Shared<P>,
+) -> Result<Option<Slot>> {
+    let (name, key, transcript) = phone;
+    let security = &shared.security;
+    let refuse = |sender: &mut Sender, message: &str| -> Result<()> {
+        let answer = TrustAnswer { accepted: false, message: message.into() };
+        sender.send(MessageKind::TrustAnswer, &json_payload(&answer)?)?;
+        Ok(())
     };
-    info!("Paired with {device}");
-    Ok(Paired { sender, receiver, slot, device })
+    let mut told: Option<HostInfo> = None;
+    let mut trust = Trust::Idle;
+    let mut ticket = Some(ticket);
+    let stranger_until = Instant::now() + STRANGER_TIMEOUT;
+    loop {
+        let trusted = security.trusted.is_trusted(&key);
+        if trusted {
+            ticket = None;
+            security.trusted.update_name(&key, name);
+        }
+        let host = HostInfo { name: shared.platform.host_name(), trusted, busy: shared.active.is_busy() };
+        if told.as_ref() != Some(&host) {
+            sender.send(MessageKind::HostInfo, &json_payload(&host)?)?;
+            told = Some(host);
+        }
+        match &trust {
+            Trust::Shown { until, .. } if Instant::now() > *until => {
+                trust = Trust::Idle;
+                refuse(sender, "Nobody confirmed the number in time.")?;
+            }
+            Trust::Shown { .. } => {}
+            _ if ticket.is_some() && Instant::now() > stranger_until => return Ok(None),
+            _ => {}
+        }
+
+        match rx.recv_timeout(LOBBY_TICK) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("internal channel closed"),
+            Ok(Event::PeerGone(end)) => return end.map(|()| None),
+            Ok(Event::Pong(payload)) => {
+                sender.send(MessageKind::Pong, &payload)?;
+            }
+            Ok(Event::TrustRequest) => {
+                trust = Trust::Idle; // takes back an earlier question
+                match security.approvals.may_ask(Instant::now()) {
+                    Ok(()) => {
+                        let nonce = generate_nonce();
+                        sender.send(MessageKind::TrustCommit, &commitment(transcript, &nonce))?;
+                        trust = Trust::Committed { nonce };
+                    }
+                    Err(why) => refuse(sender, &why)?,
+                }
+            }
+            Ok(Event::TrustNonce(theirs)) => {
+                let Trust::Committed { nonce } = trust else { bail!("a nonce out of turn") };
+                let theirs: Nonce = theirs.as_slice().try_into().map_err(|_| Error::new("malformed nonce"))?;
+                let number = comparison_number(transcript, &nonce, &theirs);
+                let tx = tx.clone();
+                let reply = Box::new(move |ok| {
+                    let _ = tx.send(Event::MacAnswer(ok));
+                });
+                trust = match security.approvals.ask(name, &number, reply) {
+                    Ok(asked) => {
+                        sender.send(MessageKind::TrustReveal, &nonce)?;
+                        info!("{name} ({key}) asks to be trusted");
+                        Trust::Shown { _asked: asked, mac: false, phone: false, until: Instant::now() + TRUST_TIMEOUT }
+                    }
+                    Err(why) => {
+                        refuse(sender, &why)?;
+                        Trust::Idle
+                    }
+                };
+            }
+            Ok(Event::MacAnswer(accepted)) => {
+                if let Trust::Shown { mac, .. } = &mut trust {
+                    if accepted {
+                        *mac = true;
+                        let answer = TrustAnswer { accepted, message: String::new() };
+                        sender.send(MessageKind::TrustAnswer, &json_payload(&answer)?)?;
+                    } else {
+                        trust = Trust::Idle;
+                        refuse(sender, "The Mac did not allow this phone.")?;
+                    }
+                }
+            }
+            Ok(Event::PhoneAnswer(accepted)) => match &mut trust {
+                Trust::Shown { phone, .. } if accepted => *phone = true,
+                _ => trust = Trust::Idle,
+            },
+            Ok(Event::Start(answer)) => {
+                // Asked again here: trust may have been taken back.
+                let slot = if security.trusted.is_trusted(&key) {
+                    shared.active.try_acquire(name, key, &sender.stream)
+                } else {
+                    None
+                };
+                if slot.is_some() {
+                    let _ = answer.send(Some(shared.platform.input()));
+                    return Ok(slot);
+                }
+                told = None; // tell the phone why not
+                let _ = answer.send(None);
+            }
+            Ok(_) => {}
+        }
+        if let Trust::Shown { mac: true, phone: true, .. } = trust {
+            trust = Trust::Idle;
+            match security.trusted.trust(key, name) {
+                Ok(()) => info!("{name} ({key}) is trusted from now on"),
+                Err(e) => {
+                    warn!("{e}");
+                    refuse(sender, "The Mac could not save this phone.")?;
+                }
+            }
+        }
+    }
 }
 
 // ── Session ───────────────────────────────────────────────────────────────
 
-fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, ticket: PairingTicket) -> Result<()> {
+fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, ticket: StrangerTicket) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
-    let Paired { mut sender, receiver, slot, device } = handshake(stream, shared)?;
-    drop(ticket); // paired: no longer counts as unpaired
-    if let Ok(mut n) = slot.0.name.lock() {
-        *n = Some(device);
-    }
-    shared.diagnostics.reconnected();
-
+    let Guest { mut sender, receiver, key, transcript, name } = greet(stream, shared)?;
     let (tx, rx) = mpsc::channel();
-    let mut progress = Progress { sent: 0, acked: 0, in_flight: Arc::new(AtomicUsize::new(0)) };
-    let input = shared.platform.input();
     let reader = {
         let tx = tx.clone();
         std::thread::Builder::new().name("sidescreen-input".into()).spawn(move || {
-            let end = read_loop(receiver, input, &tx);
+            let end = read_messages(receiver, &tx);
             let _ = tx.send(Event::PeerGone(end));
         })?
     };
+    let result = match lobby(&mut sender, &rx, &tx, (&name, key, &transcript), ticket, shared) {
+        Ok(Some(slot)) => {
+            info!("{name} ({key}) gets the screen");
+            let result = stream_to_phone(&mut sender, (&tx, &rx), shared);
+            // Only now may another phone begin.
+            finish(&mut sender, rx, reader);
+            drop(slot);
+            return result;
+        }
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    finish(&mut sender, rx, reader);
+    result
+}
+
+/// Say goodbye and wait until the reading thread has released the input.
+fn finish(sender: &mut Sender, rx: mpsc::Receiver<Event>, reader: std::thread::JoinHandle<()>) {
+    let _ = sender.send(MessageKind::Goodbye, &[]);
+    let _ = sender.stream.shutdown(Shutdown::Both);
+    drop(rx); // also ends a reader that waits for permission to stream
+    let _ = reader.join();
+}
+
+fn stream_to_phone<P: Platform>(
+    sender: &mut Sender,
+    (tx, rx): (&mpsc::Sender<Event>, &mpsc::Receiver<Event>),
+    shared: &Shared<P>,
+) -> Result<()> {
+    shared.diagnostics.reconnected();
+
+    let mut progress = Progress { sent: 0, acked: 0, in_flight: Arc::new(AtomicUsize::new(0)) };
     shared.restart.set(Some(tx.clone()));
 
     let result = loop {
@@ -371,32 +556,27 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, ticket: PairingTi
         let video = match shared.platform.start(output) {
             Ok(v) => v,
             Err(e) => {
-                let _ = send_error(&mut sender, "VIDEO_FAILED", &e.to_string());
+                let _ = send_error(sender, "VIDEO_FAILED", &e.to_string());
                 break Err(e);
             }
         };
-        let outcome = stream_loop(&mut sender, video.as_ref(), &rx, &mut progress, &shared.diagnostics);
+        let outcome = stream_loop(sender, video.as_ref(), rx, &mut progress, &shared.diagnostics);
         drop(video);
         match outcome {
             Ok(Outcome::Ended) => break Ok(()),
             Ok(Outcome::Restart) => {
-                if let Some(end) = discard_old_video(&rx, &mut progress) {
+                if let Some(end) = discard_old_video(rx, &mut progress) {
                     break end;
                 }
             }
             Err(e) => {
-                let _ = send_error(&mut sender, "SESSION_FAILED", &e.to_string());
+                let _ = send_error(sender, "SESSION_FAILED", &e.to_string());
                 break Err(e);
             }
         }
     };
 
     shared.restart.set(None);
-    let _ = sender.send(MessageKind::Goodbye, &[]);
-    // Unblocks the reading thread, which then drops the input sink.
-    let _ = sender.stream.shutdown(Shutdown::Both);
-    let _ = reader.join();
-    drop(slot);
     result
 }
 
@@ -532,6 +712,8 @@ fn stream_loop(
                 codec_config = Some(c);
                 config_sent = false;
             }
+            // Late messages about trust, which is settled by now.
+            Ok(Event::TrustRequest | Event::TrustNonce(_) | Event::PhoneAnswer(_) | Event::MacAnswer(_) | Event::Start(_)) => {}
             Ok(Event::Frame(frame)) => {
                 match send_frame(sender, &frame, codec_config.as_ref(), &mut config_sent, &mut progress.sent)? {
                     Some(bytes) => {

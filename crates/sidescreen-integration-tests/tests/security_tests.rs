@@ -1,61 +1,34 @@
-//! Security crate integration tests (protocol v4: CPace + sealed frames).
+//! Security crate integration tests (protocol v5: Noise handshake + sealed frames).
 use sidescreen_security::*;
 
-fn pake(code_client: &str, code_host: &str) -> ([u8; 64], [u8; 64]) {
-    let (c, cm) = pake_start(code_client);
-    let (h, hm) = pake_start(code_host);
-    (c.finish(&hm).unwrap(), h.finish(&cm).unwrap())
-}
-
-#[test]
-fn generated_code_has_six_digits() {
-    let c = PairingCode::generate();
-    assert!(is_valid_code_format(c.expose_for_local_ui()));
-}
-
-#[test]
-fn host_pake_matches_client_with_same_code() {
-    let host = PairingCode::from_env_or_generate();
-    let code = host.expose_for_local_ui().to_string();
-    let (hs, hm) = host.pake_start();
-    let (cs, cm) = pake_start(&code);
-    assert_eq!(hs.finish(&cm).unwrap(), cs.finish(&hm).unwrap());
-}
-
-#[test]
-fn wrong_code_yields_different_secret() {
-    let (a, b) = pake("000001", "000002");
-    assert_ne!(a, b);
-}
-
-#[test]
-fn rate_limiter_eventually_blocks() {
-    let c = PairingCode::generate();
-    for _ in 0..6 { let _ = c.try_guess(false); }
-    assert!(matches!(c.check_allowed(), Err(PairingError::RateLimited { .. })));
+fn secured() -> (Secured, Secured) {
+    let (phone, mac) = (Identity::generate(), Identity::generate());
+    let (mut p, mut m) = (handshake(&phone, true), handshake(&mac, false));
+    m.read(&p.write(b"").unwrap()).unwrap();
+    p.read(&m.write(b"").unwrap()).unwrap();
+    m.read(&p.write(b"name").unwrap()).unwrap();
+    (Secured::new(p, true).unwrap(), Secured::new(m, false).unwrap())
 }
 
 #[test]
 fn end_to_end_sealed_exchange() {
-    let (cn, hn) = (generate_nonce(), generate_nonce());
-    let (sc, sh) = pake("482915", "482915");
-    let mut client = SessionKeys::for_client(&sc, &cn, &hn);
-    let mut host   = SessionKeys::for_host(&sh, &cn, &hn);
-
+    let (mut phone, mut mac) = secured();
     let mut wire = Vec::new();
-    for i in 0u8..10 { wire.extend(seal(&mut client.send, &[i; 100]).unwrap()); }
+    for i in 0u8..10 { wire.extend(seal(&mut phone.keys.send, &[i; 100]).unwrap()); }
     let mut reader = SealedReader::new();
     let mut src = wire.as_slice();
     for i in 0u8..10 {
-        assert_eq!(reader.poll(&mut src, &mut host.recv).unwrap().unwrap(), vec![i; 100]);
+        assert_eq!(reader.poll(&mut src, &mut mac.keys.recv).unwrap().unwrap(), vec![i; 100]);
     }
 }
 
 #[test]
-fn reject_sentinel_is_reported() {
-    let mut dec = SessionCipher::new(&[1u8; 32]);
-    let mut r = SealedReader::new();
-    assert!(matches!(r.poll(&mut &REJECT_SENTINEL[..], &mut dec), Err(ChannelError::Rejected)));
+fn messages_of_another_connection_are_refused() {
+    let (mut phone, _) = secured();
+    let (_, mut other_mac) = secured();
+    let wire = seal(&mut phone.keys.send, b"hello").unwrap();
+    assert!(matches!(SealedReader::new().poll(&mut wire.as_slice(), &mut other_mac.keys.recv),
+        Err(ChannelError::Cipher(CipherError::AuthFailed))));
 }
 
 #[test]

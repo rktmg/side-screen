@@ -1,10 +1,12 @@
-//! Test phone: pair with a running host and save its video stream.
+//! Test phone: connect to a running host that trusts it (see the example
+//! `trust`) and save its video stream.
 //!
-//! `record <code> <output.h26x> <seconds> [--touch]`
+//! `record <output.h26x> <seconds> [--touch]`
 
 use sidescreen_base::Result;
 use sidescreen_protocol::{InputEvent, PointerAction, VideoConfig, DEFAULT_PORT};
-use sidescreen_session::client::{connect, VideoSink};
+use sidescreen_security::Identity;
+use sidescreen_session::client::{connect, Cancel, Me, VideoSink};
 use sidescreen_video::Codec;
 use std::fs::File;
 use std::io::Write;
@@ -35,17 +37,26 @@ impl VideoSink for Recorder {
     }
 }
 
+/// The test phone's key and name are kept in `$SIDESCREEN_PHONE_DIR`, so that
+/// the Mac recognizes it the next time.
+fn me() -> Result<Me> {
+    let dir = std::env::var("SIDESCREEN_PHONE_DIR").unwrap_or_else(|_| "/tmp/sidescreen-test-phone".into());
+    let identity = Identity::load_or_create(&std::path::Path::new(&dir).join("identity.json"))?;
+    Ok(Me { identity, name: "Test phone".into(), app_version: "test".into() })
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [code, path, seconds, ..] = &args[..] else {
-        sidescreen_base::bail!("usage: record <code> <output> <seconds> [--touch]");
+    let [path, seconds, ..] = &args[..] else {
+        sidescreen_base::bail!("usage: record <output> <seconds> [--touch]");
     };
     let duration = Duration::from_secs(seconds.parse()?);
     let touch = args.iter().any(|a| a == "--touch");
 
-    let connection = connect(([127, 0, 0, 1], DEFAULT_PORT).into(), code, "Test phone", "test")?;
-    println!("paired with {}", connection.host_name);
+    let connection = connect(([127, 0, 0, 1], DEFAULT_PORT).into(), &me()?, &Cancel::default())?;
+    println!("found {}, trusted {}", connection.host.name, connection.host.trusted);
     let remote = connection.remote.clone();
+    remote.start();
     let mut sink = Recorder { file: File::create(path)?, start: Instant::now(), frames: 0, keyframes: 0, bytes: 0, configs: 0 };
     std::thread::spawn(move || {
         let end = Instant::now() + duration;
@@ -61,7 +72,7 @@ fn main() -> Result<()> {
         }
         remote.disconnect();
     });
-    let result = connection.run(&mut sink);
+    let result = connection.run(&mut sink, &mut |_| {});
     let secs = sink.start.elapsed().as_secs_f64();
     println!(
         "{} frames ({} keyframes, {} configs), {} bytes, {:.1} fps",

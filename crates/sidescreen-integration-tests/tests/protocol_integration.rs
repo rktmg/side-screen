@@ -23,7 +23,7 @@ fn rejects_oversized_control() {
     let mut b = Vec::new();
     b.extend_from_slice(b"SSRN");
     b.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-    b.push(MessageKind::Hello as u8);
+    b.push(MessageKind::Ping as u8);
     b.extend_from_slice(&(MAX_CONTROL_FRAME as u32 + 1).to_be_bytes());
     assert!(matches!(read_frame(&mut b.as_slice()), Err(ProtocolError::FrameTooLarge(_))));
 }
@@ -116,31 +116,6 @@ fn stream_receiver_stopped_rejects_frames() {
     assert_eq!(rx.state, StreamState::Stopped);
     let hdr = VideoFrameHeader { timestamp_micros:0, sequence:1, keyframe:true, width:1920, height:1080, codec:2 };
     assert!(matches!(rx.on_frame(&hdr), Err(StreamError::NotRunning)));
-}
-
-#[test]
-fn hello_json_roundtrip() {
-    let h = Hello {
-        protocol_version: PROTOCOL_VERSION,
-        app_version: "0.3".into(),
-        device_name: "Pixel".into(),
-        client_nonce: [1u8; 32],
-        pake_message: vec![0x11; 33],
-    };
-    assert_eq!(parse_json::<Hello>(&json_payload(&h).unwrap()).unwrap(), h);
-}
-
-#[test]
-fn hello_ack_json_roundtrip() {
-    let a = HelloAck {
-        protocol_version: PROTOCOL_VERSION,
-        host_name: "Mac".into(),
-        accepted: true,
-        message: "OK".into(),
-        host_nonce: [2u8; 32],
-        pake_message: vec![0x22; 33],
-    };
-    assert_eq!(parse_json::<HelloAck>(&json_payload(&a).unwrap()).unwrap(), a);
 }
 
 #[test]

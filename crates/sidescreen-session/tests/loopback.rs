@@ -1,155 +1,32 @@
-//! Complete host <-> client sessions over a real TCP loopback connection.
+//! Complete sessions over a real TCP loopback connection.
 
+mod common;
+
+use common::*;
 use sidescreen_base::Result;
-use sidescreen_diagnostics::Diagnostics;
-use sidescreen_protocol::{InputEvent, PointerAction, VideoConfig};
-use sidescreen_security::PairingCode;
-use sidescreen_session::client::{connect, connect_cancellable, Cancel, Connection, Problem, VideoSink};
-use sidescreen_session::host::{serve, ActiveDevice, InputSink, Platform, Restart, VideoOutput, VideoStream};
-use sidescreen_session::reconnect::Pairing;
+use sidescreen_protocol::{
+    json_payload, parse_json, read_frame, write_frame, DeviceInfo, Hello, HelloAck, InputEvent, MessageKind,
+    PointerAction, VideoConfig, PROTOCOL_VERSION,
+};
+use sidescreen_security::{handshake, seal, Identity, Secured, SessionKeys, TrustStore};
+use sidescreen_session::client::{connect, Cancel, Event, Me, Problem, VideoSink};
+use sidescreen_session::host::{InputSink, Platform, Restart, Security, VideoOutput, VideoStream, MAX_STRANGERS};
 use sidescreen_video::{Codec, CodecConfig, EncodedFrame, VideoFormat};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-const FORMAT: VideoFormat =
-    VideoFormat { width: 1280, height: 720, fps: 60, bitrate_bps: 1_000_000, codec: Codec::H264 };
-const PARAMS: &[u8] = &[0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2];
-
-/// Emits numbered frames; every `request_keyframe` yields config + keyframe.
-struct FakeMac {
-    input: mpsc::Sender<InputEvent>,
-    released: Arc<AtomicBool>,
-    frame_size: usize,
-    produced: Arc<AtomicUsize>,
-}
-struct FakeVideo {
-    keyframe: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-}
-struct FakeInput(mpsc::Sender<InputEvent>, Arc<AtomicBool>);
-
-impl VideoStream for FakeVideo {
-    fn format(&self) -> VideoFormat { FORMAT }
-    fn request_keyframe(&self) { self.keyframe.store(true, Ordering::Release); }
-}
-impl Drop for FakeVideo {
-    fn drop(&mut self) { self.stop.store(true, Ordering::Release); }
-}
-impl InputSink for FakeInput {
-    fn inject(&mut self, event: &InputEvent) { let _ = self.0.send(event.clone()); }
-}
-impl Drop for FakeInput {
-    fn drop(&mut self) { self.1.store(true, Ordering::Release); }
-}
-impl Platform for FakeMac {
-    fn host_name(&self) -> String { "Test Mac".into() }
-    fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
-        let (keyframe, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (k, s, size, produced) = (Arc::clone(&keyframe), Arc::clone(&stop), self.frame_size, Arc::clone(&self.produced));
-        std::thread::spawn(move || {
-            let mut n = 0u64;
-            while !s.load(Ordering::Acquire) {
-                if !out.congested() {
-                    let key = k.swap(false, Ordering::AcqRel);
-                    if key { out.codec_config(CodecConfig { codec: Codec::H264, data: PARAMS.to_vec() }); }
-                    let mut bytes = vec![0x41; size];
-                    bytes[..8].copy_from_slice(&n.to_be_bytes());
-                    out.frame(EncodedFrame { timestamp_micros: n, sequence: n, keyframe: key, format: FORMAT, bytes });
-                    n += 1;
-                    produced.store(n as usize, Ordering::Release);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
-        Ok(Box::new(FakeVideo { keyframe, stop }))
-    }
-    fn input(&self) -> Box<dyn InputSink> {
-        Box::new(FakeInput(self.input.clone(), Arc::clone(&self.released)))
-    }
-}
-
-struct Host {
-    addr: SocketAddr,
-    code: String,
-    pairing: PairingCode,
-    input: mpsc::Receiver<InputEvent>,
-    released: Arc<AtomicBool>,
-    active: Arc<ActiveDevice>,
-    restart: Restart,
-    produced: Arc<AtomicUsize>,
-}
-
-fn start_host(frame_size: usize) -> Host {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let pairing = PairingCode::generate();
-    let code = pairing.expose_for_local_ui().to_string();
-    let limiter = pairing.clone();
-    let (tx, input) = mpsc::channel();
-    let released = Arc::new(AtomicBool::new(false));
-    let active = Arc::new(ActiveDevice::default());
-    let produced = Arc::new(AtomicUsize::new(0));
-    let mac = FakeMac { input: tx, released: Arc::clone(&released), frame_size, produced: Arc::clone(&produced) };
-    let a = Arc::clone(&active);
-    let restart = Restart::default();
-    let r = restart.clone();
-    std::thread::spawn(move || serve(listener, mac, pairing, Arc::new(Diagnostics::default()), a, r));
-    Host { addr, code, pairing: limiter, input, released, active, restart, produced }
-}
-
-fn other_code(code: &str) -> String {
-    format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000)
-}
-
-/// Checks ordering; optionally fails once to exercise recovery.
-struct Sink<'a> {
-    configured: usize,
-    frames: usize,
-    last: Option<u64>,
-    fail_at: Option<usize>,
-    size: usize,
-    count: &'a AtomicUsize,
-    delay: Duration,
-    /// Largest number of frames the host was ahead of this decoder.
-    produced: Option<Arc<AtomicUsize>>,
-    max_lag: usize,
-}
-impl VideoSink for Sink<'_> {
-    fn configure(&mut self, c: &VideoConfig, codec: Codec, annexb: &[u8]) -> Result<()> {
-        assert_eq!((c.width, c.height, codec), (1280, 720, Codec::H264));
-        assert_eq!(annexb, PARAMS);
-        self.configured += 1;
-        self.last = None;
-        Ok(())
-    }
-    fn decode(&mut self, au: &[u8], ts: u64, keyframe: bool) -> Result<()> {
-        assert_eq!(au.len(), self.size);
-        assert_eq!(u64::from_be_bytes(au[..8].try_into().unwrap()), ts);
-        match self.last {
-            None => assert!(keyframe, "decoding must start at a keyframe"),
-            Some(prev) => assert_eq!(ts, prev + 1, "no frame may be lost"),
-        }
-        self.last = Some(ts);
-        std::thread::sleep(self.delay);
-        if let Some(p) = &self.produced {
-            self.max_lag = self.max_lag.max(p.load(Ordering::Acquire).saturating_sub(ts as usize));
-        }
-        self.frames += 1;
-        self.count.fetch_add(1, Ordering::Release);
-        if self.fail_at == Some(self.frames) { sidescreen_base::bail!("simulated decoder error"); }
-        Ok(())
-    }
-}
-
-fn run_client(host: &Host, fail_at: Option<usize>, size: usize, until: usize) -> (usize, usize) {
-    let conn = connect(host.addr, &host.code, "Test Phone", "t").unwrap();
-    assert_eq!(conn.host_name, "Test Mac");
+fn run_client(host: &Host, me: &Me, fail_at: Option<usize>, size: usize, until: usize) -> (usize, usize) {
+    let conn = dial_and_start(host.addr, me);
+    assert_eq!(conn.host.name, "Test Mac");
+    assert_eq!(conn.key, host.security.identity.public());
     let remote = conn.remote.clone();
     let count = AtomicUsize::new(0);
-    let mut sink = Sink { configured: 0, frames: 0, last: None, fail_at, size, count: &count, delay: Duration::ZERO, produced: None, max_lag: 0 };
+    let mut sink = Sink { fail_at, ..Sink::new(size, &count) };
     let (active, count, remote) = (&host.active, &count, &remote);
+    let mut events = Vec::new();
     std::thread::scope(|s| {
         s.spawn(move || {
             let t = Instant::now();
@@ -162,25 +39,19 @@ fn run_client(host: &Host, fail_at: Option<usize>, size: usize, until: usize) ->
             std::thread::sleep(Duration::from_millis(50));
             remote.disconnect();
         });
-        conn.run(&mut sink).unwrap();
+        conn.run(&mut sink, &mut |e| events.push(e)).unwrap();
     });
     assert!(sink.frames >= until, "only {} frames", sink.frames);
+    assert_eq!(events.iter().filter(|e| **e == Event::Streaming).count(), 1, "{events:?}");
     (sink.configured, sink.frames)
-}
-
-fn wait_idle(host: &Host) {
-    let t = Instant::now();
-    while !(host.released.load(Ordering::Acquire) && host.active.name().is_none()) {
-        assert!(t.elapsed() < Duration::from_secs(5), "host did not clean up");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]
 fn streams_video_and_input_then_reconnects() {
     let host = start_host(5_000);
+    let me = trusted(&host.security, "Test Phone");
     for _ in 0..2 {
-        run_client(&host, None, 5_000, 200);
+        run_client(&host, &me, None, 5_000, 200);
         assert!(matches!(host.input.recv_timeout(Duration::from_secs(1)).unwrap(),
             InputEvent::Pointer { action: PointerAction::Down, .. }));
         assert_eq!(host.input.recv_timeout(Duration::from_secs(1)).unwrap(),
@@ -192,12 +63,14 @@ fn streams_video_and_input_then_reconnects() {
 
 #[test]
 fn frames_larger_than_one_chunk_arrive_intact() {
-    run_client(&start_host(9_000_000), None, 9_000_000, 3);
+    let host = start_host(9_000_000);
+    run_client(&host, &trusted(&host.security, "Test Phone"), None, 9_000_000, 3);
 }
 
 #[test]
 fn decoder_error_recovers_with_new_keyframe() {
-    let (configured, _) = run_client(&start_host(2_000), Some(20), 2_000, 100);
+    let host = start_host(2_000);
+    let (configured, _) = run_client(&host, &trusted(&host.security, "Test Phone"), Some(20), 2_000, 100);
     assert!(configured >= 2, "stream must be reconfigured after an error");
 }
 
@@ -213,7 +86,7 @@ fn switching_displays_restarts_the_video_in_place() {
         }
     });
     // `Sink` asserts that every restart begins with a keyframe.
-    let (configured, _) = run_client(&host, None, 2_000, 250);
+    let (configured, _) = run_client(&host, &trusted(&host.security, "Test Phone"), None, 2_000, 250);
     assert!(configured >= 3, "configured {configured} times");
 }
 
@@ -222,64 +95,32 @@ fn switching_displays_restarts_the_video_in_place() {
 #[test]
 fn slow_decoder_does_not_build_up_delay() {
     let host = start_host(1_000);
-    let conn = connect(host.addr, &host.code, "Slow", "t").unwrap();
+    let conn = dial_and_start(host.addr, &trusted(&host.security, "Slow"));
     let remote = conn.remote.clone();
     let count = AtomicUsize::new(0);
     let mut sink = Sink {
-        configured: 0, frames: 0, last: None, fail_at: None, size: 1_000, count: &count,
-        delay: Duration::from_millis(20), produced: Some(Arc::clone(&host.produced)), max_lag: 0,
+        delay: Duration::from_millis(20), produced: Some(Arc::clone(&host.produced)), ..Sink::new(1_000, &count)
     };
     let stopped = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1500));
         remote.disconnect();
         Instant::now()
     });
-    conn.run(&mut sink).unwrap();
+    conn.run(&mut sink, &mut ignore).unwrap();
     assert!(stopped.join().unwrap().elapsed() < Duration::from_millis(300));
     assert!(sink.frames > 20);
     assert!(sink.max_lag <= 6, "phone was {} frames behind", sink.max_lag);
 }
 
 #[test]
-fn wrong_code_is_rejected_then_rate_limited() {
-    let host = start_host(100);
-    let wrong = other_code(&host.code);
-    let mut messages = Vec::new();
-    for _ in 0..5 {
-        messages.push(connect(host.addr, &wrong, "p", "t").err().unwrap().to_string());
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    assert!(messages[0].contains("Wrong code"), "{messages:?}");
-    assert!(messages[4].contains("Too many wrong codes"), "{messages:?}");
-    // The right code works again after the back-off.
-    std::thread::sleep(Duration::from_millis(2100));
-    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
-}
-
-#[test]
-fn second_phone_is_told_the_mac_is_busy() {
-    let host = start_host(100);
-    let _first = connect(host.addr, &host.code, "a", "t").unwrap();
-    let second = connect(host.addr, &host.code, "b", "t").err().unwrap().to_string();
-    assert!(second.contains("Another device"), "{second}");
-}
-
-#[test]
 fn garbage_does_not_take_the_host_down() {
-    use std::io::Write;
     let host = start_host(100);
-    std::net::TcpStream::connect(host.addr).unwrap().write_all(&[0xff; 4096]).unwrap();
+    TcpStream::connect(host.addr).unwrap().write_all(&[0xff; 4096]).unwrap();
     std::thread::sleep(Duration::from_millis(50));
-    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+    assert!(dial(host.addr, &stranger("p")).is_ok());
 }
 
-// ── Limits for peers that have not paired ─────────────────────────────────
-
-use sidescreen_protocol::{json_payload, parse_json, read_frame, write_frame, Hello, HelloAck, MessageKind, PROTOCOL_VERSION};
-use sidescreen_security::{generate_nonce, pake_start, seal, SealedReader, SessionKeys, CLIENT_CONFIRM};
-use sidescreen_session::host::MAX_PAIRING_CONNECTIONS;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+// ── Limits for devices that are not trusted ───────────────────────────────
 
 /// True once the host has closed the connection.
 fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
@@ -305,13 +146,14 @@ fn oversized_first_messages_are_refused_without_waiting_for_the_data() {
         s.write_all(&header).unwrap();
         assert!(closed_within(&mut s, Duration::from_secs(2)), "{kind:?} claiming {claim} bytes");
     }
-    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+    assert!(dial(host.addr, &stranger("p")).is_ok());
 }
 
 #[test]
-fn unpaired_connections_are_limited_and_released() {
+fn strangers_are_limited_but_never_keep_a_trusted_phone_out_for_long() {
     let host = start_host(100);
-    let idle: Vec<TcpStream> = (0..MAX_PAIRING_CONNECTIONS).map(|_| TcpStream::connect(host.addr).unwrap()).collect();
+    let me = trusted(&host.security, "p");
+    let idle: Vec<TcpStream> = (0..MAX_STRANGERS).map(|_| TcpStream::connect(host.addr).unwrap()).collect();
     std::thread::sleep(Duration::from_millis(100));
     for _ in 0..50 {
         let mut extra = TcpStream::connect(host.addr).unwrap();
@@ -319,14 +161,23 @@ fn unpaired_connections_are_limited_and_released() {
     }
     drop(idle);
     std::thread::sleep(Duration::from_millis(100));
-    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+    // Trusted phones that are only listed do not use up the places.
+    let waiting: Vec<_> = (0..MAX_STRANGERS + 3)
+        .map(|_| {
+            let c = dial(host.addr, &me).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            c
+        })
+        .collect();
+    assert!(dial(host.addr, &stranger("s")).is_ok());
+    drop(waiting);
 }
 
 #[test]
 fn connection_flood_does_not_disturb_a_running_session() {
     let host = start_host(2_000);
     let addr = host.addr;
-    let conn = connect(addr, &host.code, "Test Phone", "t").unwrap();
+    let conn = dial_and_start(addr, &trusted(&host.security, "Test Phone"));
     let remote = conn.remote.clone();
     let flood = std::thread::spawn(move || {
         let open: Vec<_> = (0..300).filter_map(|_| {
@@ -337,92 +188,106 @@ fn connection_flood_does_not_disturb_a_running_session() {
         open.len()
     });
     let count = AtomicUsize::new(0);
-    let mut sink = Sink { configured: 0, frames: 0, last: None, fail_at: None, size: 2_000, count: &count,
-        delay: Duration::ZERO, produced: None, max_lag: 0 };
-    conn.run(&mut sink).unwrap();
+    let mut sink = Sink::new(2_000, &count);
+    conn.run(&mut sink, &mut ignore).unwrap();
     assert!(flood.join().unwrap() > 100);
     assert!(sink.frames > 100, "{} frames", sink.frames);
 }
 
-/// Pair by hand so that the test can misbehave afterwards.
-fn raw_pair(host: &Host) -> (TcpStream, SessionKeys) {
+/// Greet by hand so that the test can misbehave afterwards.
+fn raw(host: &Host, me: &Me) -> (TcpStream, SessionKeys) {
     let mut s = TcpStream::connect(host.addr).unwrap();
-    let client_nonce = generate_nonce();
-    let (pake, pake_message) = pake_start(&host.code);
-    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(),
-        device_name: "Raw\n".to_string() + &"x".repeat(500), client_nonce, pake_message };
+    let mut hs = handshake(&me.identity, true);
+    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: hs.write(&[]).unwrap() };
     write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
     let ack: HelloAck = parse_json(&read_frame(&mut s).unwrap().1).unwrap();
-    let mut keys = SessionKeys::for_client(&pake.finish(&ack.pake_message).unwrap(), &client_nonce, &ack.host_nonce);
-    let mut confirm = Vec::new();
-    write_frame(&mut confirm, MessageKind::PairingConfirm, CLIENT_CONFIRM).unwrap();
-    s.write_all(&seal(&mut keys.send, &confirm).unwrap()).unwrap();
-    let mut reader = SealedReader::new();
-    reader.poll(&mut s, &mut keys.recv).unwrap().unwrap();
-    (s, keys)
+    hs.read(&ack.handshake).unwrap();
+    let info = DeviceInfo { name: "Raw\n\u{202e}".to_string() + &"x".repeat(500), app_version: "t".into() };
+    let last = hs.write(&json_payload(&info).unwrap()).unwrap();
+    write_frame(&mut s, MessageKind::Handshake, &last).unwrap();
+    (s, Secured::new(hs, true).unwrap().keys)
 }
+
+fn send(s: &mut TcpStream, keys: &mut SessionKeys, kind: MessageKind, payload: &[u8]) {
+    let mut frame = Vec::new();
+    write_frame(&mut frame, kind, payload).unwrap();
+    s.write_all(&seal(&mut keys.send, &frame).unwrap()).unwrap();
+}
+
+const CLICK: &[u8] = br#"{"type":"pointer","x":0.5,"y":0.5,"action":"down","pointer_id":0}"#;
 
 #[test]
-fn oversized_message_from_a_paired_phone_ends_only_its_session() {
+fn oversized_message_from_a_streaming_phone_ends_only_its_session() {
     let host = start_host(100);
-    let (mut s, mut keys) = raw_pair(&host);
-    std::thread::sleep(Duration::from_millis(50));
+    let me = trusted(&host.security, "p");
+    let (mut s, mut keys) = raw(&host, &me);
+    send(&mut s, &mut keys, MessageKind::StartStream, &[]);
+    eventually("streaming", || host.active.name().is_some());
     let name = host.active.name().unwrap();
     assert!(name.starts_with("Rawx") && name.len() == 64, "{name:?}");
-    let mut frame = Vec::new();
-    write_frame(&mut frame, MessageKind::InputEvent, &vec![b' '; 100 * 1024]).unwrap();
-    s.write_all(&seal(&mut keys.send, &frame).unwrap()).unwrap();
+    send(&mut s, &mut keys, MessageKind::InputEvent, &vec![b' '; 100 * 1024]);
     assert!(closed_within(&mut s, Duration::from_secs(3)));
     wait_idle(&host);
-    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+    assert!(dial(host.addr, &me).is_ok());
 }
 
-// ── Pairing must not be a way to lock the user out ────────────────────────
+/// A device that is not trusted can neither see nor touch anything, whatever
+/// it sends.
+#[test]
+fn a_stranger_gets_no_picture_and_no_input() {
+    let host = start_host(100);
+    // Asking for the screen is answered with "not trusted", nothing more.
+    let (mut s, mut keys) = raw(&host, &stranger("s"));
+    for _ in 0..3 {
+        send(&mut s, &mut keys, MessageKind::StartStream, &[]);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((host.active.name(), host.produced.load(Ordering::Acquire)), (None, 0));
+    // Input ends the connection, and is not carried out.
+    for me in [stranger("s"), trusted(&host.security, "p")] {
+        let (mut s, mut keys) = raw(&host, &me);
+        send(&mut s, &mut keys, MessageKind::InputEvent, CLICK);
+        assert!(closed_within(&mut s, Duration::from_secs(3)), "input before streaming");
+    }
+    assert!(host.input.try_recv().is_err());
+    // The same input does work for a trusted phone that is streaming.
+    let (mut s, mut keys) = raw(&host, &trusted(&host.security, "p"));
+    send(&mut s, &mut keys, MessageKind::StartStream, &[]);
+    send(&mut s, &mut keys, MessageKind::InputEvent, CLICK);
+    assert!(host.input.recv_timeout(Duration::from_secs(2)).is_ok());
+}
 
 #[test]
 fn broken_and_abandoned_attempts_do_not_block_the_user() {
     let host = start_host(100);
     for i in 0..40 {
         let mut s = TcpStream::connect(host.addr).unwrap();
-        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), device_name: "x".into(),
-            client_nonce: generate_nonce(),
-            // Malformed key exchange, or a valid one that is never finished.
-            pake_message: if i % 2 == 0 { vec![0; 32] } else { pake_start("000000").1 } };
+        let mut hs = handshake(&Identity::generate(), true);
+        // Malformed key exchange, or a valid one that is never finished.
+        let message = if i % 2 == 0 { vec![0; 32] } else { hs.write(&[]).unwrap() };
+        let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), handshake: message };
         write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
         let _ = read_frame(&mut s);
     }
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(host.pairing.failures(), 0);
-    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+    assert!(dial(host.addr, &stranger("p")).is_ok());
 }
 
+/// Older apps get a sentence that they can show, in the form they expect.
 #[test]
-fn parallel_connections_get_no_extra_guesses() {
+fn another_version_is_told_to_update() {
     let host = start_host(100);
-    let wrong = other_code(&host.code);
-    let messages: Vec<String> = std::thread::scope(|s| {
-        let all: Vec<_> = (0..MAX_PAIRING_CONNECTIONS)
-            .map(|_| s.spawn(|| connect(host.addr, &wrong, "p", "t").err().unwrap().to_string()))
-            .collect();
-        all.into_iter().map(|t| t.join().unwrap()).collect()
-    });
-    let judged = messages.iter().filter(|m| m.contains("Wrong code")).count();
-    assert_eq!(judged, 4, "{messages:?}");
-    assert!(messages.iter().all(|m| m.contains("Wrong code") || m.contains("Too many wrong codes")), "{messages:?}");
-    assert_eq!(host.pairing.failures(), 4);
-    assert!(host.pairing.is_being_guessed());
-}
-
-#[test]
-fn unfinished_pairing_does_not_make_the_mac_busy() {
-    let host = start_host(100);
+    let v4 = format!(
+        r#"{{"protocol_version":4,"app_version":"0.5.1","device_name":"Old","client_nonce":"{}","pake_message":"{}"}}"#,
+        "ab".repeat(32), "cd".repeat(32)
+    );
     let mut s = TcpStream::connect(host.addr).unwrap();
-    let hello = Hello { protocol_version: PROTOCOL_VERSION, app_version: "t".into(), device_name: "x".into(),
-        client_nonce: generate_nonce(), pake_message: pake_start("000000").1 };
-    write_frame(&mut s, MessageKind::Hello, &json_payload(&hello).unwrap()).unwrap();
-    read_frame(&mut s).unwrap();
-    // `s` stays open, half paired.
-    assert!(connect(host.addr, &host.code, "p", "t").is_ok());
+    write_frame(&mut s, MessageKind::Hello, v4.as_bytes()).unwrap();
+    let answer = String::from_utf8(read_frame(&mut s).unwrap().1).unwrap();
+    assert!(answer.contains(r#""accepted":false"#) && answer.contains("Update both"), "{answer}");
+    for field in ["host_name", "host_nonce", "pake_message"] {
+        assert!(answer.contains(field), "version 4 needs {field}: {answer}");
+    }
 }
 
 // ── Display changes while streaming ───────────────────────────────────────
@@ -482,13 +347,13 @@ fn display_size_changes_reach_the_phone_without_reconnecting() {
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let pairing = PairingCode::generate();
-    let code = pairing.expose_for_local_ui().to_string();
+    let security = Arc::new(Security::new(Identity::generate(), TrustStore::in_memory()));
+    let me = trusted(&security, "p");
     let mac = ResizingMac(std::sync::Mutex::new(SIZES.to_vec()), mpsc::channel().0);
-    std::thread::spawn(move || serve(listener, mac, pairing, Arc::default(), Arc::default(), Restart::default()));
-    let conn = connect(addr, &code, "p", "t").unwrap();
+    serve_on(listener, mac, security, Arc::default(), Restart::default());
+    let conn = dial_and_start(addr, &me);
     let mut sink = Sizes(Vec::new(), 0, conn.remote.clone());
-    conn.run(&mut sink).unwrap();
+    conn.run(&mut sink, &mut ignore).unwrap();
     assert_eq!(sink.0, SIZES);
 }
 
@@ -497,54 +362,52 @@ fn display_size_changes_reach_the_phone_without_reconnecting() {
 fn only_one_of_two_racing_phones_streams() {
     for _ in 0..20 {
         let host = start_host(100);
-        let outcomes: Vec<std::result::Result<usize, String>> = std::thread::scope(|s| {
-            let all: Vec<_> = (0..2).map(|_| s.spawn(|| {
-                let conn = connect(host.addr, &host.code, "p", "t").map_err(|e| e.to_string())?;
-                let remote = conn.remote.clone();
-                let count = AtomicUsize::new(0);
-                let mut sink = Sink { configured: 0, frames: 0, last: None, fail_at: None, size: 100, count: &count,
-                    delay: Duration::ZERO, produced: None, max_lag: 0 };
-                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(150)); remote.disconnect(); });
-                conn.run(&mut sink).map_err(|e| e.to_string())?;
-                Ok(sink.frames)
-            })).collect();
+        let outcomes: Vec<(usize, bool)> = std::thread::scope(|s| {
+            let all: Vec<_> = ["a", "b"].map(|name| s.spawn({
+                let (addr, security) = (host.addr, &host.security);
+                move || {
+                    let conn = dial_and_start(addr, &trusted(security, name));
+                    let remote = conn.remote.clone();
+                    let count = AtomicUsize::new(0);
+                    let mut sink = Sink::new(100, &count);
+                    std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(500)); remote.disconnect(); });
+                    let mut told_busy = false;
+                    conn.run(&mut sink, &mut |e| told_busy |= matches!(e, Event::Host(h) if h.busy)).unwrap();
+                    (sink.frames, told_busy)
+                }
+            })).into_iter().collect();
             all.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        let streamed = outcomes.iter().filter(|o| matches!(o, Ok(n) if *n > 0)).count();
-        let refused = outcomes.iter().filter(|o| matches!(o, Err(e) if e.contains("Another device"))).count();
+        let streamed = outcomes.iter().filter(|(n, busy)| *n > 0 && !busy).count();
+        let refused = outcomes.iter().filter(|(n, busy)| *n == 0 && *busy).count();
         assert_eq!((streamed, refused), (1, 1), "{outcomes:?}");
     }
 }
 
+// ── The cable ─────────────────────────────────────────────────────────────
+
 #[test]
-fn failures_say_what_to_do_next() {
-    let host = start_host(100);
-    let problem = |r: Result<_, sidescreen_session::client::Failure>| r.map(|_: Connection| ()).err().unwrap().problem;
-
-    assert_eq!(problem(connect(host.addr, &other_code(&host.code), "p", "t")), Problem::WrongCode);
-    let first = connect(host.addr, &host.code, "a", "t").unwrap();
-    assert_eq!(problem(connect(host.addr, &host.code, "b", "t")), Problem::Busy);
-    drop(first);
-
+fn failures_say_what_is_missing() {
+    let me = stranger("p");
     // Nothing listens there any more.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    assert_eq!(problem(connect(free, "123456", "p", "t")), Problem::Unreachable);
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    assert_eq!(dial(free, &me).err().unwrap().problem, Problem::NoCable);
     // An adb tunnel without the Mac app: connects, then closes.
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let t = std::thread::spawn(move || drop(l.accept()));
-    assert_eq!(problem(connect(addr, "123456", "p", "t")), Problem::Unreachable);
+    assert_eq!(dial(addr, &me).err().unwrap().problem, Problem::NoAnswer);
     t.join().unwrap();
 }
 
 #[test]
 fn an_attempt_can_be_cancelled_while_the_mac_is_silent() {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let cancel = Cancel::default();
     let other = cancel.clone();
     let started = Instant::now();
-    let t = std::thread::spawn(move || connect_cancellable(addr, "123456", "p", "t", &other).err().unwrap().problem);
+    let t = std::thread::spawn(move || connect(addr, &stranger("p"), &other).err().unwrap().problem);
     let _silent = l.accept().unwrap();
     std::thread::sleep(Duration::from_millis(100));
     cancel.cancel();
@@ -552,76 +415,30 @@ fn an_attempt_can_be_cancelled_while_the_mac_is_silent() {
     assert!(started.elapsed() < Duration::from_secs(3));
 
     // Cancelled before it even started.
-    assert_eq!(connect_cancellable(addr, "123456", "p", "t", &cancel).err().unwrap().problem, Problem::Cancelled);
-}
-
-/// Stands in for the USB cable: forwards connections until it is unplugged.
-struct Cable {
-    addr: SocketAddr,
-    plugged: Arc<AtomicBool>,
-    open: Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
-}
-
-impl Cable {
-    fn new(mac: SocketAddr) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let plugged = Arc::new(AtomicBool::new(true));
-        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (p, o) = (Arc::clone(&plugged), Arc::clone(&open));
-        std::thread::spawn(move || {
-            for phone in listener.incoming().map_while(Result::<_, std::io::Error>::ok) {
-                if !p.load(Ordering::Acquire) { continue; } // closes it at once
-                let mac = std::net::TcpStream::connect(mac).unwrap();
-                for (from, to) in [(&phone, &mac), (&mac, &phone)] {
-                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
-                    std::thread::spawn(move || {
-                        let _ = std::io::copy(&mut from, &mut to);
-                        let _ = to.shutdown(std::net::Shutdown::Both);
-                    });
-                }
-                o.lock().unwrap().extend([phone, mac]);
-            }
-        });
-        Self { addr, plugged, open }
-    }
-
-    fn unplug(&self) {
-        self.plugged.store(false, Ordering::Release);
-        for s in self.open.lock().unwrap().drain(..) {
-            let _ = s.shutdown(std::net::Shutdown::Both);
-        }
-    }
+    assert_eq!(connect(addr, &stranger("p"), &cancel).err().unwrap().problem, Problem::Cancelled);
 }
 
 #[test]
-fn a_pulled_cable_is_reported_as_lost_and_the_same_code_reconnects() {
+fn a_pulled_cable_is_reported_as_lost_and_the_phone_gets_back_in() {
     let host = start_host(100);
     let cable = Cable::new(host.addr);
-    let mut pairing = Pairing::new(host.code.clone());
+    let me = trusted(&host.security, "p");
     let count = AtomicUsize::new(0);
-    let sink = || Sink { configured: 0, frames: 0, last: None, fail_at: None, size: 100, count: &count, delay: Duration::ZERO, produced: None, max_lag: 0 };
 
-    let conn = connect(cable.addr, pairing.code(), "p", "t").unwrap();
-    pairing.paired(Instant::now());
+    let conn = dial_and_start(cable.addr, &me);
     let failure = std::thread::scope(|s| {
         s.spawn(|| {
             while count.load(Ordering::Acquire) < 20 { std::thread::sleep(Duration::from_millis(2)); }
             cable.unplug();
         });
-        conn.run(&mut sink()).unwrap_err()
+        conn.run(&mut Sink::new(100, &count), &mut ignore).unwrap_err()
     });
     assert_eq!(failure.problem, Problem::Lost, "{failure}");
-    assert!(pairing.failed(&failure, Instant::now()).is_some());
-
-    // Still unplugged: tried again, and allowed to go on trying.
-    let failure = connect(cable.addr, pairing.code(), "p", "t").err().unwrap();
-    assert_eq!(failure.problem, Problem::Unreachable, "{failure}");
-    assert!(pairing.failed(&failure, Instant::now()).is_some());
+    assert_eq!(dial(cable.addr, &me).err().unwrap().problem, Problem::NoAnswer);
 
     cable.plugged.store(true, Ordering::Release);
     wait_idle(&host);
-    let conn = connect(cable.addr, pairing.code(), "p", "t").unwrap();
+    let conn = dial_and_start(cable.addr, &me);
     let remote = conn.remote.clone();
     let before = count.load(Ordering::Acquire);
     std::thread::scope(|s| {
@@ -629,6 +446,6 @@ fn a_pulled_cable_is_reported_as_lost_and_the_same_code_reconnects() {
             while count.load(Ordering::Acquire) < before + 20 { std::thread::sleep(Duration::from_millis(2)); }
             remote.disconnect();
         });
-        conn.run(&mut sink()).unwrap();
+        conn.run(&mut Sink::new(100, &count), &mut ignore).unwrap();
     });
 }

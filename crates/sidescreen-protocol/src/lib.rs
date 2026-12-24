@@ -5,12 +5,12 @@
 //! use a binary header followed by chunk metadata and NAL data.
 //!
 //! # Session security integration
-//! After pairing (HelloAck.accepted = true), both parties derive session keys
-//! with `sidescreen_security`. The framing here carries plaintext or sealed
+//! Hello, HelloAck and Handshake carry a Noise handshake, from which both
+//! parties get session keys with `sidescreen_security`. The framing here carries plaintext or sealed
 //! payloads; encryption is applied at the session layer above this module.
 //!
 //! # JSON encoding
-//! Byte fields (nonces, CPace messages) are lowercase hex strings. Enum
+//! Byte fields are lowercase hex strings. Enum
 //! values are lowercase snake_case strings. Unknown object keys are ignored.
 
 #![allow(clippy::match_like_matches_macro)]
@@ -21,7 +21,10 @@ use std::io::{Read, Write};
 
 /// v4: CPace pairing (code never on the wire), key confirmation, dedicated
 /// CodecConfig message, hex-encoded byte fields.
-pub const PROTOCOL_VERSION:  u16   = 4;
+pub const PROTOCOL_VERSION:  u16   = 5;
+/// Frame version of [`Hello`] and [`HelloAck`]. It stays the same for ever, so
+/// that apps of any two versions can tell each other that they do not match.
+const GREETING_VERSION:      u16   = 4;
 pub const DEFAULT_PORT:      u16   = 54321;
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;      // 1 MiB
 pub const MAX_VIDEO_FRAME:   usize = 32 * 1024 * 1024; // 32 MiB
@@ -47,15 +50,35 @@ pub enum MessageKind {
     InputAck        = 11,
     StreamStarted   = 12,
     StreamStopped   = 13,
-    PairingRequired = 14,
+    // 14 and 16 belonged to the pairing codes of protocol v4.
     StreamReset     = 15,
-    /// Sealed key-confirmation message sent by each side after CPace.
-    PairingConfirm  = 16,
     /// Codec parameter sets (SPS/PPS, plus VPS for HEVC) in Annex-B form.
     /// Payload: [codec u8 (1=H264, 2=H265)][Annex-B bytes].
     CodecConfig     = 17,
     /// Phone -> Mac after each complete video frame. Payload: [sequence u64].
     FrameAck        = 18,
+    /// Phone -> Mac: the third handshake message, with a sealed [`DeviceInfo`].
+    Handshake       = 19,
+    /// Mac -> phone: [`HostInfo`], first thing and whenever it changes.
+    HostInfo        = 20,
+    /// Phone -> Mac: the user wants the two devices to trust each other.
+    TrustRequest    = 21,
+    /// Mac -> phone: [commitment; 32]
+    TrustCommit     = 22,
+    /// Phone -> Mac: [nonce; 32]
+    TrustNonce      = 23,
+    /// Mac -> phone: [nonce; 32]. Now both can show the number.
+    TrustReveal     = 24,
+    /// Either way: the user's answer, [`TrustAnswer`].
+    TrustAnswer     = 25,
+    /// Phone -> Mac: show me the screen. Only a trusted phone gets it.
+    StartStream     = 26,
+}
+
+impl MessageKind {
+    fn frame_version(self) -> u16 {
+        if matches!(self, Self::Hello | Self::HelloAck) { GREETING_VERSION } else { PROTOCOL_VERSION }
+    }
 }
 
 impl TryFrom<u8> for MessageKind {
@@ -66,9 +89,10 @@ impl TryFrom<u8> for MessageKind {
             4  => Self::VideoFrame, 5  => Self::InputEvent, 6  => Self::Ping,
             7  => Self::Pong, 8  => Self::Error, 9  => Self::Goodbye,
             10 => Self::DisplayInfo, 11 => Self::InputAck, 12 => Self::StreamStarted,
-            13 => Self::StreamStopped, 14 => Self::PairingRequired, 15 => Self::StreamReset,
-            16 => Self::PairingConfirm, 17 => Self::CodecConfig,
-            18 => Self::FrameAck,
+            13 => Self::StreamStopped, 15 => Self::StreamReset, 17 => Self::CodecConfig,
+            18 => Self::FrameAck, 19 => Self::Handshake, 20 => Self::HostInfo,
+            21 => Self::TrustRequest, 22 => Self::TrustCommit, 23 => Self::TrustNonce,
+            24 => Self::TrustReveal, 25 => Self::TrustAnswer, 26 => Self::StartStream,
             _  => return Err(ProtocolError::UnknownKind(v)),
         })
     }
@@ -86,35 +110,39 @@ fn f32_field(v: &Value, key: &'static str) -> Result<f32, SchemaError> {
     Ok(required_f64(v, key)? as f32)
 }
 
-fn nonce_field(v: &Value, key: &'static str) -> Result<[u8; 32], SchemaError> {
-    bytes_field(v, key)?.try_into().map_err(|_| SchemaError(key))
-}
-
 // ── Control message types ─────────────────────────────────────────────────
 
-/// Sent by Android → Mac to initiate a session.
+/// Phone -> Mac, unencrypted: begins the handshake.
+///
+/// Version 4 used the same two messages with more fields. They are still
+/// written, empty, so that an old app understands enough to say that the
+/// versions differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
     pub protocol_version: u16,
     pub app_version:      String,
-    pub device_name:      String,
-    /// 32-byte random client nonce for session key derivation.
-    pub client_nonce:     [u8; 32],
-    /// CPace message derived from the pairing code (the code itself is
-    /// never transmitted).
-    pub pake_message:     Vec<u8>,
+    /// First handshake message.
+    pub handshake:        Vec<u8>,
 }
+
+const NO_NONCE: [u8; 32] = [0; 32];
 
 impl ToJson for Hello {
     fn to_json(&self) -> Value {
         Value::object(vec![
             ("protocol_version", self.protocol_version.into()),
             ("app_version", self.app_version.as_str().into()),
-            ("device_name", self.device_name.as_str().into()),
-            ("client_nonce", hex_encode(&self.client_nonce).into()),
-            ("pake_message", hex_encode(&self.pake_message).into()),
+            ("handshake", hex_encode(&self.handshake).into()),
+            ("device_name", "".into()),
+            ("client_nonce", hex_encode(&NO_NONCE).into()),
+            ("pake_message", "".into()),
         ])
     }
+}
+
+/// Absent in messages from version 4.
+fn handshake_field(v: &Value) -> Result<Vec<u8>, SchemaError> {
+    if v.get("handshake").is_some() { bytes_field(v, "handshake") } else { Ok(Vec::new()) }
 }
 
 impl FromJson for Hello {
@@ -122,35 +150,32 @@ impl FromJson for Hello {
         Ok(Self {
             protocol_version: uint_field(v, "protocol_version")?,
             app_version:      str_field(v, "app_version")?,
-            device_name:      str_field(v, "device_name")?,
-            client_nonce:     nonce_field(v, "client_nonce")?,
-            pake_message:     bytes_field(v, "pake_message")?,
+            handshake:        handshake_field(v)?,
         })
     }
 }
 
-/// Sent by Mac → Android in response to Hello.
+/// Mac -> phone, unencrypted: the answer to [`Hello`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloAck {
     pub protocol_version: u16,
-    pub host_name:        String,
     pub accepted:         bool,
+    /// Why not, for the user.
     pub message:          String,
-    /// 32-byte random host nonce for session key derivation.
-    pub host_nonce:       [u8; 32],
-    /// Host's CPace message. Empty when `accepted` is false.
-    pub pake_message:     Vec<u8>,
+    /// Second handshake message.
+    pub handshake:        Vec<u8>,
 }
 
 impl ToJson for HelloAck {
     fn to_json(&self) -> Value {
         Value::object(vec![
             ("protocol_version", self.protocol_version.into()),
-            ("host_name", self.host_name.as_str().into()),
             ("accepted", self.accepted.into()),
             ("message", self.message.as_str().into()),
-            ("host_nonce", hex_encode(&self.host_nonce).into()),
-            ("pake_message", hex_encode(&self.pake_message).into()),
+            ("handshake", hex_encode(&self.handshake).into()),
+            ("host_name", "".into()),
+            ("host_nonce", hex_encode(&NO_NONCE).into()),
+            ("pake_message", "".into()),
         ])
     }
 }
@@ -159,12 +184,76 @@ impl FromJson for HelloAck {
     fn from_json(v: &Value) -> Result<Self, SchemaError> {
         Ok(Self {
             protocol_version: uint_field(v, "protocol_version")?,
-            host_name:        str_field(v, "host_name")?,
             accepted:         bool_field(v, "accepted")?,
             message:          str_field(v, "message")?,
-            host_nonce:       nonce_field(v, "host_nonce")?,
-            pake_message:     bytes_field(v, "pake_message")?,
+            handshake:        handshake_field(v)?,
         })
+    }
+}
+
+/// About the phone. Encrypted, inside the last handshake message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub name:        String,
+    pub app_version: String,
+}
+
+impl ToJson for DeviceInfo {
+    fn to_json(&self) -> Value {
+        Value::object(vec![("name", self.name.as_str().into()), ("app_version", self.app_version.as_str().into())])
+    }
+}
+impl FromJson for DeviceInfo {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
+        Ok(Self { name: str_field(v, "name")?, app_version: str_field(v, "app_version")? })
+    }
+}
+
+/// About the Mac, as seen by the phone it is sent to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostInfo {
+    /// The computer's name in the system settings.
+    pub name:    String,
+    /// Whether the Mac trusts this phone.
+    pub trusted: bool,
+    /// Whether it shows its screen to another phone now.
+    pub busy:    bool,
+}
+
+impl ToJson for HostInfo {
+    fn to_json(&self) -> Value {
+        Value::object(vec![
+            ("name", self.name.as_str().into()),
+            ("trusted", self.trusted.into()),
+            ("busy", self.busy.into()),
+        ])
+    }
+}
+impl FromJson for HostInfo {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
+        Ok(Self {
+            name:    str_field(v, "name")?,
+            trusted: bool_field(v, "trusted")?,
+            busy:    bool_field(v, "busy")?,
+        })
+    }
+}
+
+/// "The numbers match" from one of the two users, or why there is no trust.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustAnswer {
+    pub accepted: bool,
+    pub message:  String,
+}
+
+impl ToJson for TrustAnswer {
+    fn to_json(&self) -> Value {
+        Value::object(vec![("accepted", self.accepted.into()), ("message", self.message.as_str().into())])
+    }
+}
+impl FromJson for TrustAnswer {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
+        Ok(Self { accepted: bool_field(v, "accepted")?, message: str_field(v, "message")? })
     }
 }
 
@@ -457,7 +546,7 @@ pub fn write_frame<W: Write>(w: &mut W, kind: MessageKind, payload: &[u8]) -> Re
     let lim = if kind == MessageKind::VideoFrame { MAX_VIDEO_FRAME } else { MAX_CONTROL_FRAME };
     if payload.len() > lim { return Err(ProtocolError::FrameTooLarge(payload.len())); }
     w.write_all(&MAGIC)?;
-    w.write_all(&PROTOCOL_VERSION.to_be_bytes())?;
+    w.write_all(&kind.frame_version().to_be_bytes())?;
     w.write_all(&[kind as u8])?;
     w.write_all(&(payload.len() as u32).to_be_bytes())?;
     w.write_all(payload)?;
@@ -478,9 +567,9 @@ pub fn read_frame_limited<R: Read>(r: &mut R, max: usize) -> Result<(MessageKind
     if magic != MAGIC { return Err(ProtocolError::BadMagic); }
     let mut v = [0u8; 2]; r.read_exact(&mut v)?;
     let ver = u16::from_be_bytes(v);
-    if ver != PROTOCOL_VERSION { return Err(ProtocolError::UnsupportedVersion(ver)); }
     let mut k = [0u8; 1]; r.read_exact(&mut k)?;
     let kind = MessageKind::try_from(k[0])?;
+    if ver != kind.frame_version() { return Err(ProtocolError::UnsupportedVersion(ver)); }
     let mut l = [0u8; 4]; r.read_exact(&mut l)?;
     let len = u32::from_be_bytes(l) as usize;
     let lim = if kind == MessageKind::VideoFrame { MAX_VIDEO_FRAME } else { MAX_CONTROL_FRAME };
@@ -777,37 +866,37 @@ mod tests {
         rx.on_reset();
         assert_eq!(rx.state, StreamState::AwaitingKeyframe);
     }
-    #[test]
-    fn hello_json_roundtrip() {
-        let h = Hello { protocol_version:PROTOCOL_VERSION, app_version:"0.4".into(), device_name:"Phone".into(),
-            client_nonce:[1u8;32], pake_message: vec![9u8; 33] };
-        assert_eq!(parse_json::<Hello>(&json_payload(&h).unwrap()).unwrap(), h);
+    fn roundtrip<T: ToJson + FromJson + PartialEq + fmt::Debug>(v: T) {
+        assert_eq!(parse_json::<T>(&json_payload(&v).unwrap()).unwrap(), v);
     }
     #[test]
-    fn hello_ack_json_roundtrip() {
-        let a = HelloAck { protocol_version:PROTOCOL_VERSION, host_name:"Mac".into(), accepted:true,
-            message:"OK".into(), host_nonce:[2u8;32], pake_message: vec![7u8; 33] };
-        assert_eq!(parse_json::<HelloAck>(&json_payload(&a).unwrap()).unwrap(), a);
+    fn greetings_and_trust_messages_roundtrip() {
+        roundtrip(Hello { protocol_version: PROTOCOL_VERSION, app_version: "0.5".into(), handshake: vec![9; 32] });
+        roundtrip(HelloAck { protocol_version: PROTOCOL_VERSION, accepted: true, message: String::new(), handshake: vec![7; 96] });
+        roundtrip(DeviceInfo { name: "सीताको \"phone\"".into(), app_version: "0.5".into() });
+        roundtrip(HostInfo { name: "Ram's MacBook Pro".into(), trusted: true, busy: false });
+        roundtrip(TrustAnswer { accepted: false, message: "No.".into() });
     }
     #[test]
-    fn hello_wire_format_is_hex_and_snake_case() {
-        let h = Hello { protocol_version:3, app_version:"a".into(), device_name:"d".into(),
-            client_nonce:[0xab;32], pake_message: vec![0x01, 0xff] };
-        let text = String::from_utf8(json_payload(&h).unwrap()).unwrap();
-        assert!(text.contains(&format!("\"client_nonce\":\"{}\"", "ab".repeat(32))));
-        assert!(text.contains("\"pake_message\":\"01ff\""));
-        assert!(text.contains("\"protocol_version\":3"));
+    fn hello_rejects_bad_fields_and_accepts_version_4() {
+        let v4 = br#"{"protocol_version":4,"app_version":"a","device_name":"d","client_nonce":"00","pake_message":"01"}"#;
+        let h = parse_json::<Hello>(v4).unwrap();
+        assert_eq!((h.protocol_version, h.handshake), (4, Vec::new()));
+        let bad_hex = br#"{"protocol_version":5,"app_version":"a","handshake":"zz"}"#;
+        assert!(matches!(parse_json::<Hello>(bad_hex), Err(ProtocolError::Schema("handshake"))));
+        let too_big_version = br#"{"protocol_version":70000,"app_version":"a"}"#;
+        assert!(matches!(parse_json::<Hello>(too_big_version), Err(ProtocolError::Schema("protocol_version"))));
     }
     #[test]
-    fn hello_rejects_missing_or_bad_fields() {
-        let missing = br#"{"protocol_version":3,"app_version":"a","device_name":"d","pake_message":""}"#;
-        assert!(matches!(parse_json::<Hello>(missing), Err(ProtocolError::Schema("client_nonce"))));
-        let short_nonce = br#"{"protocol_version":3,"app_version":"a","device_name":"d","client_nonce":"00","pake_message":""}"#;
-        assert!(matches!(parse_json::<Hello>(short_nonce), Err(ProtocolError::Schema("client_nonce"))));
-        let bad_hex = format!(r#"{{"protocol_version":3,"app_version":"a","device_name":"d","client_nonce":"{}","pake_message":"zz"}}"#, "00".repeat(32));
-        assert!(matches!(parse_json::<Hello>(bad_hex.as_bytes()), Err(ProtocolError::Schema("pake_message"))));
-        let too_big_version = format!(r#"{{"protocol_version":70000,"app_version":"a","device_name":"d","client_nonce":"{}","pake_message":""}}"#, "00".repeat(32));
-        assert!(matches!(parse_json::<Hello>(too_big_version.as_bytes()), Err(ProtocolError::Schema("protocol_version"))));
+    fn only_greetings_may_have_the_old_frame_version() {
+        for (kind, version) in [(MessageKind::Hello, 4), (MessageKind::HelloAck, 4), (MessageKind::Handshake, 5), (MessageKind::VideoFrame, 5)] {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, kind, &[]).unwrap();
+            assert_eq!(frame[5], version, "{kind:?}");
+            assert_eq!(read_frame(&mut frame.as_slice()).unwrap().0, kind);
+            frame[5] ^= 1; // 4 <-> 5
+            assert!(matches!(read_frame(&mut frame.as_slice()), Err(ProtocolError::UnsupportedVersion(_))));
+        }
     }
     #[test]
     fn rejects_malformed_json_payload() {
@@ -845,10 +934,12 @@ mod tests {
     }
     #[test]
     fn new_kinds_roundtrip() {
-        for k in [MessageKind::PairingConfirm, MessageKind::CodecConfig, MessageKind::FrameAck] {
-            assert_eq!(MessageKind::try_from(k as u8).unwrap(), k);
+        for n in (1..=26).filter(|n| ![14, 16].contains(n)) {
+            assert_eq!(MessageKind::try_from(n).unwrap() as u8, n);
         }
-        assert!(MessageKind::try_from(19).is_err());
+        for n in [0, 14, 16, 27, 255] {
+            assert!(MessageKind::try_from(n).is_err(), "{n}");
+        }
     }
     #[test]
     fn codec_config_roundtrip() {
