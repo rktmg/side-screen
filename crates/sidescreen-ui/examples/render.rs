@@ -1,11 +1,14 @@
-//! Render every screen to PPM files: `cargo run --example render -- <font.ttf> <dir>`
+//! Render every screen to PPM files: `cargo run --example render -- <font.ttf> <dir> [width height]`
 use sidescreen_ui::{Button, Canvas, Font, Ui};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let [_, font, dir] = &args[..] else { panic!("usage: render <font.ttf> <output dir>") };
+    let [_, font, dir, size @ ..] = &args[..] else { panic!("usage: render <font.ttf> <output dir> [width height]") };
     let mut font = Font::load(&[font.as_str()]).expect("usable font");
-    let (w, h) = (2400, 1080);
+    let (w, h) = match size {
+        [w, h] => (w.parse().expect("width"), h.parse().expect("height")),
+        _ => (2400, 1080),
+    };
     let mut save = |name: &str, setup: &dyn Fn(&mut Ui)| {
         let mut ui = Ui::new();
         ui.resize(w, h);
@@ -23,6 +26,8 @@ fn main() {
     save("error", &|ui| {
         ui.show_connect("Can't reach the Mac. Check the cable, USB debugging, and that SideScreen is open on the Mac.", true);
     });
+    save("wrong-code", &|ui| ui.show_connect("Wrong code. Enter the 6 digits shown on the Mac.", true));
+    save("disconnected", &|ui| ui.show_connect("Disconnected.", false));
     save("hint", &|ui| ui.show_streaming());
     save("menu", &|ui| { ui.show_streaming(); ui.back(); });
 }

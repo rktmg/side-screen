@@ -21,11 +21,34 @@ emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftsha
 adb wait-for-device
 timeout 400 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done'
 adb shell settings put global window_animation_scale 0
+adb shell settings put secure immersive_mode_confirmations confirmed # no one-time system hint
 adb shell input keyevent 82 || true
 sleep 8
 
+SIZE=($(adb shell wm size | tail -1 | grep -oE '[0-9]+'))
+W=$((SIZE[0] > SIZE[1] ? SIZE[0] : SIZE[1])); H=$((SIZE[0] > SIZE[1] ? SIZE[1] : SIZE[0]))
+echo "screen ${W}x$H"
+adb pull -q /system/fonts/Roboto-Regular.ttf "$OUT/font.ttf"
+mkdir -p "$OUT/expected"
+cargo run -q --release --locked --example render -p sidescreen-ui -- "$OUT/font.ttf" "$OUT/expected" $W $H
+
 FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
+# The screenshot must match what the UI code draws on this computer.
+same_screen() { # screenshot, expected, minimum similarity
+    local s; s=$(ffmpeg -hide_banner -i "$OUT/$1.png" -i "$OUT/expected/$2.ppm" -lavfi "[0]format=rgb24[a];[1]format=rgb24[b];[a][b]ssim" -f null - 2>&1 | grep -oE 'All:[0-9.]+' | cut -d: -f2)
+    echo "similarity $1 / $2: ${s:-none}"
+    awk "BEGIN{exit !(${s:-0} >= $3)}" || fail "$1 does not look like $2"
+}
+# The video area must match one of the frames that were sent.
+shows_video() { # screenshot
+    local vh=$H vw=$((H * 16 / 9)); ((vw <= W)) || { vw=$W; vh=$((W * 9 / 16)); }
+    local s; s=$(ffmpeg -hide_banner -i "$OUT/video.h264" -loop 1 -i "$OUT/$1.png" -lavfi \
+        "[1]crop=$vw:$vh,scale=640:360,format=yuv420p[b];[0]scale=640:360,format=yuv420p[a];[a][b]ssim=stats_file=-:shortest=1" \
+        -f null - 2>/dev/null | grep -oE 'All:[0-9.]+' | cut -d: -f2 | sort -n | tail -1)
+    echo "best match of $1 with a sent frame: ${s:-none}"
+    awk "BEGIN{exit !(${s:-0} >= 0.85)}" || fail "$1 does not show the video"
+}
 shot() { adb exec-out screencap -p >"$OUT/$1.png"; }
 adb install -r "$APK"
 adb logcat -c
@@ -34,8 +57,6 @@ adb reverse tcp:54321 tcp:54321
 
 adb shell am start -W -n com.sidescreen.client/android.app.NativeActivity
 sleep 5; shot 1-start
-# Dismiss the system's one-time "viewing full screen" hint if present.
-adb shell input keyevent 66 || true
 
 type_code() { for d in $(sed 's/./& /g' <<<"$1"); do adb shell input keyevent $((7 + d)); done; }
 type_code 111111; sleep 1; shot 2-typed
@@ -56,9 +77,15 @@ grep -q "Key { key_code: 29, pressed: true }" "$OUT/host.txt" || fail "no key ar
 adb shell input keyevent 3; sleep 3
 adb shell am start -n com.sidescreen.client/android.app.NativeActivity; sleep 4; shot 6-resumed
 adb shell input keyevent 4; sleep 2; shot 7-menu
-SIZE=($(adb shell wm size | tail -1 | grep -oE '[0-9]+'))
-W=$((SIZE[0] > SIZE[1] ? SIZE[0] : SIZE[1])); H=$((SIZE[0] > SIZE[1] ? SIZE[1] : SIZE[0]))
-echo "screen ${W}x$H"
+cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video does not move"
+# "Disconnect" in the dialog, at (378, 266) on the UI's 960x440 grid.
+read -r X Y <<<"$(awk "BEGIN{s=$W/960; if ($H/440 < s) s=$H/440; print int(($W-960*s)/2+378*s), int(($H-440*s)/2+266*s)}")"
+adb shell input tap $X $Y; sleep 3; shot 8-disconnected
+same_screen 1-start start 0.97
+same_screen 3-wrong-code wrong-code 0.97
+shows_video 4-streaming
+shows_video 6-resumed
+same_screen 8-disconnected disconnected 0.97
 adb shell pidof com.sidescreen.client || fail "the app is not running"
 adb logcat -d >"$OUT/logcat.txt"
 grep -E "SideScreen|FATAL|DEBUG  :|AndroidRuntime" "$OUT/logcat.txt" | tail -60
