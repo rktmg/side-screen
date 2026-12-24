@@ -55,7 +55,7 @@ cat "$OUT/window.log"
 if ((FAILED)); then
     echo "=== debugger"
     codesign --force --sign - /tmp/SideScreen.app # without the hardened runtime
-    (sleep 25; target/release/examples/record 482915 /tmp/x.bin 3; pkill -f headless) &
+    (sleep 25; target/release/examples/record 482915 /tmp/x.bin 45; pkill -f headless) &
     lldb --batch -o "settings set target.process.stop-on-exec false" -o run \
         -k "thread info" -k bt -k "register read" -k "disassemble --pc" -k quit -- "$APP" --headless 2>&1 | tail -80 || true
 fi

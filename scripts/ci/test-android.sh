@@ -59,14 +59,6 @@ shows_video() { # screenshot
     awk "BEGIN{exit !(${s:-0} > 0.95)}" || fail "$1 does not show the video"
 }
 shot() { adb exec-out screencap -p >"$OUT/$1.png"; }
-adb install -r "$APK"
-adb logcat -c
-stdbuf -oL target/release/examples/replay 482915 "$OUT/video.h264" 1920 1080 30 >"$OUT/host.txt" 2>"$OUT/host.log" &
-adb reverse tcp:54321 tcp:54321
-
-adb shell am start -W -n com.sidescreen.client/android.app.NativeActivity
-wait_screen 1-start start
-
 # Slow emulators need time: poll until the expected screen is there.
 wait_screen() { # name, expected
     for _ in $(seq 20); do
@@ -76,6 +68,14 @@ wait_screen() { # name, expected
     done
     fail "$1: '$2' never appeared"
 }
+adb install -r "$APK"
+adb logcat -c
+stdbuf -oL target/release/examples/replay 482915 "$OUT/video.h264" 1920 1080 30 >"$OUT/host.txt" 2>"$OUT/host.log" &
+adb reverse tcp:54321 tcp:54321
+
+adb shell am start -W -n com.sidescreen.client/android.app.NativeActivity
+wait_screen 1-start start
+
 type_code() { for d in $(sed 's/./& /g' <<<"$1"); do adb shell input keyevent $((7 + d)); done; }
 type_code 111111; sleep 1; shot 2-typed
 adb shell input keyevent 66; wait_screen 3-wrong-code wrong-code
