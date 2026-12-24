@@ -37,7 +37,8 @@ impl Cf {
     /// # Safety
     /// `r` must be null or a CoreFoundation object owned by the caller.
     pub unsafe fn own(r: CFTypeRef) -> Option<Cf> {
-        (!r.is_null()).then_some(Cf(r))
+        // Lazy on purpose: a `Cf` holding null would crash when dropped.
+        if r.is_null() { None } else { Some(Cf(r)) }
     }
     pub fn get(&self) -> CFTypeRef {
         self.0

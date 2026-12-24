@@ -42,23 +42,31 @@ mkdir -p "$OUT/expected"
 cargo run -q --release --locked --example render -p sidescreen-ui -- "$OUT/font.ttf" "$OUT/expected" $W $H
 
 FAILED=0
+shot() { adb exec-out screencap -p >"$OUT/$1.png"; }
 fail() { echo "FAIL: $*"; FAILED=1; }
 # The screenshot must match what the UI code draws on this computer.
 same_screen() { # screenshot, expected, minimum similarity
     local s; s=$(ffmpeg -hide_banner -i "$OUT/$1.png" -i "$OUT/expected/$2.ppm" -lavfi "[0]format=rgb24[a];[1]format=rgb24[b];[a][b]ssim" -f null - 2>&1 | grep -oE 'All:[0-9.]+' | cut -d: -f2)
     echo "similarity $1 / $2: ${s:-none}"
-    awk "BEGIN{exit !(${s:-0} > $3)}" || fail "$1 does not look like $2"
+    [[ "${s:-0}" > $3 ]] || fail "$1 does not look like $2"
 }
 # The video area must match one of the frames that were sent.
-shows_video() { # screenshot
+best_match() { # screenshot
     local vh=$H vw=$((H * 16 / 9)); ((vw <= W)) || { vw=$W; vh=$((W * 9 / 16)); }
     local s; s=$(ffmpeg -hide_banner -i "$OUT/video.h264" -loop 1 -i "$OUT/$1.png" -lavfi \
         "[1]crop=$vw:$vh,scale=640:360,format=yuv420p[b];[0]scale=640:360,format=yuv420p[a];[a][b]ssim=stats_file=-:shortest=1" \
         -f null - 2>/dev/null | grep -oE 'All:[0-9.]+' | cut -d: -f2 | sort -n | tail -1)
-    echo "best match of $1 with a sent frame: ${s:-none}"
-    awk "BEGIN{exit !(${s:-0} > 0.95)}" || fail "$1 does not show the video"
+    echo "${s:-0}"
 }
-shot() { adb exec-out screencap -p >"$OUT/$1.png"; }
+wait_video() { # name
+    local s
+    for _ in $(seq 10); do
+        shot "$1"; s=$(best_match "$1")
+        [[ "$s" > 0.95 ]] && { echo "best match of $1 with a sent frame: $s"; return; }
+        sleep 1
+    done
+    fail "$1 does not show the video ($s)"
+}
 # Slow emulators need time: poll until the expected screen is there.
 wait_screen() { # name, expected
     for _ in $(seq 20); do
@@ -80,7 +88,7 @@ type_code() { for d in $(sed 's/./& /g' <<<"$1"); do adb shell input keyevent $(
 type_code 111111; sleep 1; shot 2-typed
 adb shell input keyevent 66; wait_screen 3-wrong-code wrong-code
 type_code 482915; adb shell input keyevent 66
-sleep 6; shot 4-streaming
+wait_video 4-streaming
 sleep 1; shot 5-streaming-later
 grep -q PAIRED "$OUT/host.txt" || fail "did not pair"
 
@@ -93,7 +101,7 @@ grep -q "Key { key_code: 29, pressed: true }" "$OUT/host.txt" || fail "no key ar
 
 # Leave the app and come back while streaming.
 adb shell input keyevent 3; sleep 3
-adb shell am start -n com.sidescreen.client/android.app.NativeActivity; sleep 4; shot 6-resumed
+adb shell am start -n com.sidescreen.client/android.app.NativeActivity; sleep 2; wait_video 6-resumed
 adb shell input keyevent 4; sleep 2; shot 7-menu
 cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video does not move"
 # "Disconnect" in the dialog, at (378, 266) on the UI's 960x440 grid.
@@ -103,8 +111,6 @@ for _ in $(seq 20); do adb logcat -d | grep -q 'Session ended' && break; sleep 1
 wait_screen 8-disconnected disconnected
 same_screen 1-start start 0.99
 same_screen 3-wrong-code wrong-code 0.99
-shows_video 4-streaming
-shows_video 6-resumed
 same_screen 8-disconnected disconnected 0.99
 adb shell pidof com.sidescreen.client || fail "the app is not running"
 adb logcat -d >"$OUT/logcat.txt"
