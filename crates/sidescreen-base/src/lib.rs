@@ -1,6 +1,8 @@
 //! Small shared building blocks: error type, logging and random bytes.
 //! Standard library only (plus the system log on Android).
 
+pub mod handover;
+
 use std::fmt;
 use std::io::Read;
 

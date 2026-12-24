@@ -3,7 +3,8 @@
 use crate::ffi::*;
 use crate::gl::{system_font, Renderer};
 use crate::video::{FrameSource, Picture, Player};
-use crate::{Glue, Resources};
+use crate::{Glue, Looper, Resources};
+use sidescreen_base::handover::Wake;
 use sidescreen_base::{info, warn, Error, Result};
 use sidescreen_input::fit_viewport;
 use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT};
@@ -63,7 +64,9 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         ALooper_acquire(l);
         l
     };
-    glue.lock().looper = looper;
+    // From here on every hand-over wakes this thread, including one that was
+    // requested while the font was still loading.
+    glue.0.attach(Looper(looper));
 
     let (tx, rx) = mpsc::channel();
     let mut app = App {
@@ -88,17 +91,8 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         };
         unsafe { ALooper_pollOnce(timeout, null_mut(), null_mut(), null_mut()) };
 
-        let queue = {
-            let mut s = glue.lock();
-            if s.current != s.wanted {
-                app.apply(s.current, s.wanted);
-                s.current = s.wanted;
-                glue.changed.notify_all();
-            }
-            if s.quit {
-                break;
-            }
-            s.current.queue
+        let Some(Resources { queue, .. }) = glue.0.sync(|old, new| app.apply(old, new)) else {
+            break;
         };
         if !queue.is_null() {
             app.read_input(queue);
@@ -199,18 +193,17 @@ impl App {
     // ── Connection ────────────────────────────────────────────────────────
 
     fn start_session(&mut self, code: String) {
-        struct Looper(*mut ALooper);
-        // Safety: waking a looper is allowed from any thread, and `run` keeps
-        // a permanent reference to it.
-        unsafe impl Send for Looper {}
+        // Safety: only used for waking, which is allowed from any thread.
+        struct Shared(Looper);
+        unsafe impl Send for Shared {}
 
-        let looper = Looper(self.looper);
+        let looper = Shared(Looper(self.looper));
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new().name("sidescreen-session".into()).spawn(move || {
-            let looper = looper;
+            let Shared(looper) = { looper };
             let send = |event| {
                 let _ = tx.send(event);
-                unsafe { ALooper_wake(looper.0) };
+                looper.wake();
             };
             let address = ([127, 0, 0, 1], DEFAULT_PORT).into();
             let result = connect(address, &code, &device_name(), env!("CARGO_PKG_VERSION")).and_then(|c| {
