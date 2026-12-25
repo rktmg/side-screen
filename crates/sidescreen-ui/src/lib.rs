@@ -22,7 +22,7 @@ pub use pages::{About, Diagnostics, Page, TrustedMac};
 
 use layout::{Area, CardLayout, DevicesLayout, StreamLayout};
 use pages::{Item, PageLayout, Widths};
-use sidescreen_core::phone::{PhoneSettings, Rotation, Scaling};
+use sidescreen_core::phone::{PhoneSettings, Resolution, Rotation, Scaling};
 use std::time::{Duration, Instant};
 
 /// How long the name of the Mac stays on top of the video.
@@ -93,6 +93,7 @@ pub enum Button {
     Rotation(Rotation),
     TouchInput(bool),
     Scaling(Scaling),
+    Resolution(Resolution),
     /// Turn to another leaf of a page.
     NextLeaf,
     PreviousLeaf,
@@ -193,6 +194,8 @@ pub struct Ui {
     from_trusted: bool,
     /// The Mac shows its screen, whatever is on this one now.
     connected: bool,
+    /// That Mac lets the phone choose the resolution.
+    host_limits: bool,
     widths: Widths,
     pressed: Option<Button>,
     /// A tap that ended just now, and until when to show it.
@@ -238,6 +241,7 @@ impl Ui {
             swipe: None,
             from_trusted: false,
             connected: false,
+            host_limits: true,
             widths: Widths::unknown(),
             pressed: None,
             flash: None,
@@ -347,6 +351,14 @@ impl Ui {
     pub fn set_settings(&mut self, settings: PhoneSettings) {
         if self.settings != settings {
             self.settings = settings;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether the Mac in use lets the phone choose the resolution.
+    pub fn set_host_limits(&mut self, limits: bool) {
+        if self.host_limits != limits {
+            self.host_limits = limits;
             self.dirty = true;
         }
     }
@@ -661,6 +673,7 @@ impl Ui {
             (Button::Rotation(rotation), Screen::Page(Page::Settings)) => self.choose(PhoneSettings { rotation, ..self.settings }),
             (Button::TouchInput(touch), Screen::Page(Page::Settings)) => self.choose(PhoneSettings { touch, ..self.settings }),
             (Button::Scaling(scaling), Screen::Page(Page::Settings)) => self.choose(PhoneSettings { scaling, ..self.settings }),
+            (Button::Resolution(resolution), Screen::Page(Page::Settings)) => self.choose(PhoneSettings { resolution, ..self.settings }),
             (Button::NextLeaf, Screen::Page(_)) => {
                 self.turn(1);
                 None
@@ -1013,7 +1026,7 @@ impl Button {
             Button::Dismiss => "Dismiss this message, button".into(),
             Button::Open(page) => format!("{}, button", page.title()),
             Button::Home => "Home, button".into(),
-            Button::Rotation(_) | Button::TouchInput(_) | Button::Scaling(_) => "button".into(),
+            Button::Rotation(_) | Button::TouchInput(_) | Button::Scaling(_) | Button::Resolution(_) => "button".into(),
             Button::Up => "Back, button".into(),
             Button::NextLeaf => "Next page, button".into(),
             Button::PreviousLeaf => "Previous page, button".into(),
@@ -1357,7 +1370,8 @@ mod tests {
                 u.set_message(message);
                 let l = u.devices_layout();
                 let mut all: Vec<Rect> = l.rows.iter().map(|r| r.panel).collect();
-                all.extend([l.title, l.subtitle, l.help, l.menu]);
+                all.extend([l.sign, l.title, l.subtitle, l.help, l.menu]);
+                all.extend(l.hero);
                 all.extend(l.more);
                 all.extend(l.dismiss);
                 all.extend(l.empty);
@@ -1595,8 +1609,12 @@ mod tests {
         assert_eq!(tap(&mut u, Button::Rotation(Rotation::Portrait)), Some(Action::Set(portrait)));
         assert!(says(&u, "Screen rotation: Portrait, selected") && !says(&u, "Auto, selected"));
         assert_eq!(tap(&mut u, Button::TouchInput(false)), Some(Action::Set(PhoneSettings { touch: false, ..portrait })));
-        let all = PhoneSettings { rotation: Rotation::Portrait, touch: false, scaling: Scaling::Fill };
+        let all = PhoneSettings { rotation: Rotation::Portrait, touch: false, scaling: Scaling::Fill, resolution: Resolution::FullHd };
         assert_eq!(tap(&mut u, Button::Scaling(Scaling::Fill)), Some(Action::Set(all)));
+        for resolution in [Resolution::Qhd, Resolution::Hd, Resolution::FullHd] {
+            assert_eq!(tap(&mut u, Button::Resolution(resolution)), Some(Action::Set(PhoneSettings { resolution, ..all })));
+            assert!(says(&u, &format!("Resolution: {}, selected", resolution.name())));
+        }
         u.back();
         assert!(says(&u, "Settings, Touch is off, button"));
         // While streaming, the state of touch is visible, too.
@@ -1607,6 +1625,12 @@ mod tests {
             u.back();
             assert_eq!(says(&u, "Touch is off"), !touch);
         }
+        // An older Mac app does not know the choice, and the phone says so.
+        let mut u = streaming((1080.0, 2400.0), Metrics { density: 2.625, ..Metrics::default() });
+        u.go_to(Screen::Page(Page::Settings));
+        assert!(!says(&u, "Update SideScreen on the Mac"));
+        u.set_host_limits(false);
+        assert!(says(&u, "Update SideScreen on the Mac"));
         // Loaded settings are shown, not reported as a change.
         let mut u = phone();
         u.set_settings(all);
@@ -1620,7 +1644,7 @@ mod tests {
         u.set_about(about());
         let text = read(&mut u, Page::Diagnostics);
         for part in ["State: Not connected", "USB debugging: Not available", "Power by cable: Not available", "USB connection: No Mac can be reached", "Search: Looking for a Mac",
-            "Trusted Macs: 0", "Last connected: Not available", "Last error: None since the start", "Mac's screen: Not available", "Shown per second: Not available",
+            "Trusted Macs: 0", "Last connected: Not available", "Last error: None since the start", "Resolution: Not available", "Shown per second: Not available",
             "Shown so far: Not available", "Version: 1.2.3", "Android: 9 (API 28)"] {
             assert!(text.contains(part), "{part:?} is missing in {text}");
         }
@@ -1642,7 +1666,7 @@ mod tests {
         u.set_diagnostics(known.clone());
         let text = read(&mut u, Page::Diagnostics);
         for part in ["State: Connected to Test Mac", "USB debugging: On", "Power by cable: No", "USB connection: Works", "Trusted Macs: 1", "Last connected: 25 Dec 2026, 14:04",
-            "Last error: Connection lost (14:05)", "Mac's screen: 1920 × 1080", "Shown per second: 30 pictures", "Shown so far: 1234 pictures"] {
+            "Last error: Connection lost (14:05)", "Resolution: 1920 × 1080", "Shown per second: 30 pictures", "Shown so far: 1234 pictures"] {
             assert!(text.contains(part), "{part:?} is missing in {text}");
         }
         // A new value is drawn, the same one is not.
@@ -1776,7 +1800,7 @@ mod tests {
         let (l, _) = u.card().unwrap();
         check(&[l.panel], area, what);
         let mut parts = l.buttons.clone();
-        parts.extend(l.dots);
+        parts.extend(l.link);
         parts.extend(l.number);
         parts.extend([l.headline, l.body]);
         check(&parts, &Area { rect: l.panel, ..*area }, what);

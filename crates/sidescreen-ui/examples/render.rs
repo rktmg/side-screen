@@ -4,7 +4,7 @@
 //!
 //! Also writes `positions.txt` with the middle of the buttons a test taps on.
 //! `RENDER_NUMBER` is the number to compare, `RENDER_MAC` the Mac's name.
-use sidescreen_core::phone::{PhoneSettings, Rotation, Scaling};
+use sidescreen_core::phone::{PhoneSettings, Resolution, Rotation, Scaling};
 use sidescreen_input::Placement;
 use sidescreen_ui::{About, Button, Canvas, Font, Mac, Metrics, Missing, Page, Rect, Status, Tone, TrustedMac, Ui};
 use std::time::{Duration, Instant};
@@ -73,6 +73,9 @@ fn main() {
             ("landscape", Button::Rotation(Rotation::Landscape)),
             ("touch-on", Button::TouchInput(true)),
             ("touch-off", Button::TouchInput(false)),
+            ("720p", Button::Resolution(Resolution::Hd)),
+            ("1080p", Button::Resolution(Resolution::FullHd)),
+            ("1440p", Button::Resolution(Resolution::Qhd)),
             ("fit", Button::Scaling(Scaling::Fit)),
             ("fill", Button::Scaling(Scaling::Fill)),
             ("home", Button::Home),
@@ -199,7 +202,7 @@ fn main() {
         });
     }
     // Every leaf of the settings, before and after changing all of them.
-    let changed = PhoneSettings { rotation: Rotation::Landscape, touch: false, scaling: Scaling::Fill };
+    let changed = PhoneSettings { rotation: Rotation::Landscape, touch: false, scaling: Scaling::Fill, resolution: Resolution::Hd };
     for (label, settings) in [("page-settings", PhoneSettings::default()), ("page-settings-changed", changed)] {
         for leaf in 0..3 {
             save(&format!("{label}-{}", leaf + 1), &|ui| {

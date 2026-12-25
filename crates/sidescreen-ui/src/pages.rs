@@ -7,7 +7,7 @@
 use crate::canvas::Rect;
 use crate::layout::{Area, TOUCH_TARGET};
 use crate::{Button, Font, MacId, Missing, Status, Tone, Ui};
-use sidescreen_core::phone::{Rotation, Scaling};
+use sidescreen_core::phone::{Resolution, Rotation, Scaling};
 
 /// The menu and what it leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -196,9 +196,9 @@ impl PageLayout {
                 Item::Link { .. } => (rect, vec![rect]),
                 Item::Choice { options, .. } => {
                     let n = options.len() as f32;
-                    let bw = (inner - 8.0 * (n - 1.0)) / n;
+                    let bw = inner / n;
                     let top = y + heights[i] - TOUCH_TARGET;
-                    let buttons = (0..options.len()).map(|b| px(left + b as f32 * (bw + 8.0), top, bw, TOUCH_TARGET)).collect();
+                    let buttons = (0..options.len()).map(|b| px(left + b as f32 * bw, top, bw, TOUCH_TARGET)).collect();
                     (px(left, y, inner, heights[i] - TOUCH_TARGET - 8.0), buttons)
                 }
                 _ => (rect, Vec::new()),
@@ -351,7 +351,7 @@ impl Ui {
                 };
                 out.push(link(Button::Open(Page::Trusted), Page::Trusted.title(), trusted));
                 out.push(link(Button::Open(Page::Help), Page::Help.title(), "Connecting, step by step".into()));
-                let touch = if self.settings.touch { "Rotation, touch, picture size" } else { "Touch is off" };
+                let touch = if self.settings.touch { "Resolution, rotation, touch" } else { "Touch is off" };
                 out.push(link(Button::Open(Page::Settings), Page::Settings.title(), touch.into()));
                 out.push(link(Button::Open(Page::Diagnostics), Page::Diagnostics.title(), "What works and what does not".into()));
                 out.push(link(Button::Open(Page::About), Page::About.title(), format!("Version {}", self.about.version)));
@@ -388,6 +388,15 @@ impl Ui {
                     Rotation::Portrait => "Portrait",
                     Rotation::Landscape => "Landscape",
                 }, s.rotation == r);
+                out.push(Item::Choice {
+                    title: "Resolution",
+                    note: if self.connected && !self.host_limits {
+                        "Update SideScreen on the Mac to choose this. The picture is 1080p."
+                    } else {
+                        "Higher is sharper, lower is smoother. Never more than the Mac's own screen has."
+                    },
+                    options: Resolution::ALL.map(|r| (Button::Resolution(r), r.name(), s.resolution == r)).into(),
+                });
                 out.push(Item::Choice {
                     title: "Screen rotation",
                     note: "Auto follows the way you hold this phone.",
@@ -457,7 +466,7 @@ impl Ui {
             Item::Fact("Last connected", or_not(d.last_connection.clone())),
             Item::Fact("Last error", d.last_error.clone().unwrap_or_else(|| "None since the start".into())),
             Item::Heading("Picture"),
-            Item::Fact("Mac's screen", live(self.video.map(|(_, (w, h))| format!("{w} × {h}")))),
+            Item::Fact("Resolution", live(self.video.map(|(_, (w, h))| format!("{w} × {h}")))),
             Item::Fact("Shown per second", live(d.rate.map(|r| format!("{r:.0} pictures")))),
             Item::Fact("Shown so far", live(d.pictures.map(|n| format!("{n} pictures")))),
             Item::Heading("App"),

@@ -62,6 +62,8 @@ Mac's screen, too.
 
 *Menu → Settings* on the phone:
 
+- **Resolution:** 720p, 1080p or 1440p, also while the Mac's screen is shown. The
+  picture is never larger than the Mac's own screen.
 - **Screen rotation:** Auto, Portrait or Landscape.
 - **Touch controls the Mac:** when off, no touch, pointer or wheel is sent. The
   picture and a keyboard still work.

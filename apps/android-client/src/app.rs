@@ -8,10 +8,10 @@ use crate::system::Environment;
 use crate::{Glue, Looper, Resources};
 use sidescreen_base::handover::Wake;
 use sidescreen_base::{info, warn, Error};
-use sidescreen_core::phone::{PhoneSettings, Scaling};
+use sidescreen_core::phone::{PhoneSettings, Resolution, Scaling};
 use sidescreen_diagnostics::FrameMeter;
 use sidescreen_input::Placement;
-use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT};
+use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT, StreamLimit};
 use sidescreen_security::trust::Comparison;
 use sidescreen_security::{Identity, Kept, PublicKey, TrustStore};
 use sidescreen_session::client::{self, connect, Cancel, Failure, HostInfo, Me, Problem, Remote};
@@ -420,7 +420,10 @@ impl App {
         if !new.touch {
             self.release_video_touch(); // while that may still be sent
         }
-        self.settings = new;
+        let old = std::mem::replace(&mut self.settings, new);
+        if old.resolution != new.resolution {
+            self.limit_picture(); // also in the middle of a stream
+        }
         self.extra_draws = DRAWS_AFTER_RESIZE; // the picture may move
         let saved = self.settings_file.as_ref().map(|f| new.save(f));
         match saved {
@@ -429,6 +432,14 @@ impl App {
                 warn!("the settings are not saved: {other:?}");
                 self.macs.complain(NOT_SAVED);
             }
+        }
+    }
+
+    /// Tell the Mac how large the picture may be, if it knows about that.
+    fn limit_picture(&self) {
+        if let Some(remote) = self.remote().filter(|_| self.macs.host_limits()) {
+            let (width, height) = self.settings.resolution.size();
+            remote.limit(StreamLimit { width, height });
         }
     }
 
@@ -591,6 +602,12 @@ impl App {
                 self.last_end = result.as_ref().map_or_else(|f| f.problem, |()| Problem::NoAnswer);
                 self.connection_gone();
                 self.macs.gone(&result, Instant::now());
+                let is_too_large = matches!(&result, Err(f) if f.problem == Problem::Picture);
+                if is_too_large && self.settings.resolution == Resolution::Qhd {
+                    self.set_settings(PhoneSettings { resolution: Resolution::FullHd, ..self.settings });
+                    self.ui.set_settings(self.settings);
+                    self.macs.complain("This phone cannot play 1440p. The resolution is 1080p again. Please connect once more.");
+                }
                 if self.macs.phase() == Phase::Reconnecting {
                     info!("Trying to reconnect");
                 }
@@ -606,7 +623,10 @@ impl App {
         match next {
             Do::Nothing => {}
             Do::RequestTrust => remote.request_trust(),
-            Do::Start => remote.start(),
+            Do::Start => {
+                self.limit_picture();
+                remote.start();
+            }
         }
     }
 
@@ -637,6 +657,7 @@ impl App {
             since: local_day(p.trusted_since),
         });
         self.ui.set_trusted(trusted.collect());
+        self.ui.set_host_limits(self.macs.host_limits());
 
         let phase = self.macs.phase();
         match phase {

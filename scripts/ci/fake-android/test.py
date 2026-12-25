@@ -388,12 +388,14 @@ def settings():
     name = "settings"
     phone, mac = Phone(name), Mac(name)
     file = os.path.join(phone.private, "no_backup", "settings.json")
-    result(phone.says("PhoneSettings { rotation: Auto, touch: true, scaling: Fit }"), f"{name}: the first start uses the defaults")
+    result(phone.says("PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd }"), f"{name}: the first start uses the defaults")
     result(not os.path.exists(file), f"{name}: and saves nothing")
     result(not any(l.startswith("ORIENTATION") for l in phone.log), f"{name}: nor asks Android to turn")
     get_to_know(phone, mac)
     phone.shows("streaming")
     streams = lambda: sum("STREAMING" in l for l in mac.lines)
+    limits = lambda: [l.split()[1] for l in mac.lines if l.startswith("LIMIT")]
+    result(limits() == ["1920x1080"], f"{name}: the phone asks for 1080p at first")
     pointers = lambda n: [l for l in mac.lines[n:] if "Pointer" in l or "Scroll" in l]
     seen = lambda: [l for l in phone.log if l.startswith("VIDEO")][-1]
     frames = lambda: int(next(l for l in phone.do("frames") if l.startswith("FRAMES")).split()[1])
@@ -431,8 +433,10 @@ def settings():
     # Touch off: nothing of it reaches the Mac, whatever kind it is.
     choose("touch-off")
     choose("fill")
+    choose("720p")
+    result(wait(lambda: limits()[-1] == "1280x720", 5), f"{name}: 720p reaches the Mac while it streams")
     phone.shows("page-settings-changed-1", save="settings-page-changed")
-    result(json.load(open(file)) == {"rotation": "landscape", "touch": False, "scaling": "fill"}, f"{name}: all of it is saved")
+    result(json.load(open(file)) == {"rotation": "landscape", "touch": False, "scaling": "fill", "resolution": "720p"}, f"{name}: all of it is saved")
     phone.do("key 4")
     phone.do("key 4")
     phone.shows("streaming-fill", save="settings-fill")
@@ -459,6 +463,8 @@ def settings():
     # On again: the same connection, and what is under the finger is hit.
     open_settings()
     choose("touch-on")
+    choose("1080p")
+    result(wait(lambda: limits()[-1] == "1920x1080", 5), f"{name}: and back to 1080p")
     back_to_the_picture()
     n = len(mac.lines)
     every_touch()
@@ -480,11 +486,13 @@ def settings():
     phone.do("tap 100 500")
     time.sleep(0.5)
     result(not pointers(n), f"{name}: Fit: the black bar is not the Mac")
-    result(streams() == 1, f"{name}: no setting has interrupted the connection")
+    result(streams() == 3 and not phone.says("Trying to reconnect", 0), f"{name}: no setting has interrupted the connection")
 
     # In the background and back, then a restart.
     open_settings()
     choose("touch-off")
+    choose("1440p")
+    result(wait(lambda: limits()[-1] == "2560x1440", 5), f"{name}: 1440p, too")
     back_to_the_picture()
     phone.do("hide")
     phone.do("show")
@@ -494,11 +502,12 @@ def settings():
     result(not pointers(n), f"{name}: touch stays off after leaving the app")
     phone.end()
     phone = Phone(name, w=2400, h=1080)
-    result(phone.says("PhoneSettings { rotation: Landscape, touch: false, scaling: Fit }"), f"{name}: kept over a restart")
+    result(phone.says("PhoneSettings { rotation: Landscape, touch: false, scaling: Fit, resolution: Qhd }"), f"{name}: kept over a restart")
     result(phone.says("ORIENTATION 6"), f"{name}: the rotation, too, from the start")
     phone.shows("available", 12)
     phone.tap("available", "mac")
     phone.shows("streaming-touch-off", 12, save="settings-touch-off")
+    result(limits()[-1] == "2560x1440" and limits()[-2] == "2560x1440", f"{name}: and it is asked for from the start")
     n = len(mac.lines)
     every_touch()
     time.sleep(0.5)
@@ -510,9 +519,9 @@ def settings():
     # A damaged file, and values from another version.
     trusted = open(os.path.join(phone.private, "no_backup", "trusted.json")).read()
     for text, expected in [
-        ('{"rotation": "portr', "PhoneSettings { rotation: Auto, touch: true, scaling: Fit }"),
-        ("\0\1\2", "PhoneSettings { rotation: Auto, touch: true, scaling: Fit }"),
-        ('{"rotation": "diagonal", "touch": false, "scaling": 3}', "PhoneSettings { rotation: Auto, touch: false, scaling: Fit }"),
+        ('{"rotation": "portr', "PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd }"),
+        ("\0\1\2", "PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd }"),
+        ('{"rotation": "diagonal", "touch": false, "scaling": 3}', "PhoneSettings { rotation: Auto, touch: false, scaling: Fit, resolution: FullHd }"),
     ]:
         open(file, "w").write(text)
         phone = Phone(name)
@@ -547,7 +556,7 @@ def diagnostics():
     phone.tap("no-mac", "open-menu")
     phone.tap("page-menu", "diagnostics")
     result(has("State: Not connected", "USB debugging: On", "Power by cable: Yes", "USB connection: No Mac can be reached", "Search: Looking for a Mac", "Trusted Macs: 0"), f"{name}: without a Mac")
-    result(has("Last connected: Not available", "Last error: None since the start", "Mac's screen: Not available", "Shown per second: Not available", "Shown so far: Not available"), f"{name}: what is not known is not made up")
+    result(has("Last connected: Not available", "Last error: None since the start", "Resolution: Not available", "Shown per second: Not available", "Shown so far: Not available"), f"{name}: what is not known is not made up")
     result(has("Version: " + VERSION, "Android: 10 (API 29)"), f"{name}: the app and Android")
     phone.do("usb 0 0")
     result(has("USB debugging: Off", "Power by cable: No"), f"{name}: a change is seen by itself")
@@ -563,7 +572,7 @@ def diagnostics():
     phone.do("key 4")
     phone.tap("menu", "open-menu")
     phone.tap("page-menu-connected", "diagnostics")
-    result(has("State: Connected to Test Mac", "Mac's screen: 1920 × 1080", "Trusted Macs: 1", "Search: Connected"), f"{name}: during a connection")
+    result(has("State: Connected to Test Mac", "Resolution: 1920 × 1080", "Trusted Macs: 1", "Search: Connected"), f"{name}: during a connection")
     value = lambda what: next((l.split(": ")[1].split()[0] for l in lines() if l.startswith(what)), "?")
     result(wait(lambda: value("Shown per second").isdigit(), 5), f"{name}: the rate is measured")
     time.sleep(1.5)
@@ -582,7 +591,7 @@ def diagnostics():
     phone.tap("disconnected", "open-menu")
     phone.tap("page-menu", "diagnostics")
     result(wait(lambda: any(l.startswith("Last error: Connection lost") for l in lines()), 5), f"{name}: the last error is kept")
-    result(has("Shown per second: Not available", "Mac's screen: Not available"), f"{name}: old values of the picture are gone")
+    result(has("Shown per second: Not available", "Resolution: Not available"), f"{name}: old values of the picture are gone")
     phone.end()
 
 

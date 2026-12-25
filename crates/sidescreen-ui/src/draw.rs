@@ -3,21 +3,25 @@
 use crate::canvas::{rgb, wrap, Align, Canvas, Color, Rect};
 use crate::layout::{Area, DevicesLayout, RowLayout, StreamLayout};
 use crate::pages::{fact_columns, is_wide, Item, Page, HEADING, TEXT as TEXT_SIZE};
-use crate::{status_text, Button, Font, Screen, Status, Tone, Ui, LOOKING};
+use crate::{status_text, Button, Font, Missing, Screen, Status, Tone, Ui, LOOKING};
 
-const BACKGROUND: Color = rgb(0x0f172a);
-const PANEL: Color = rgb(0x1e293b);
-const PRESSED: Color = rgb(0x475569);
-const BORDER: Color = rgb(0x64748b);
-const TEXT: Color = rgb(0xf1f5f9);
-const MUTED: Color = rgb(0x94a3b8);
-const ACCENT: Color = rgb(0x2563eb);
-const ACCENT_PRESSED: Color = rgb(0x1e40af);
-const ACCENT_TEXT: Color = rgb(0x93c5fd);
-const DANGER: Color = rgb(0xc81e1e);
-const DANGER_PRESSED: Color = rgb(0x991b1b);
-const ERROR_TEXT: Color = rgb(0xfca5a5);
-const CONNECTED: Color = rgb(0x4ade80);
+// Copper, as in a cable, and the green it turns to: that is where the colors come
+// from. Copper is what the user can do, green is what works.
+const BACKGROUND: Color = rgb(0x0a191c);
+const PANEL: Color = rgb(0x14292d);
+const PRESSED: Color = rgb(0x31545a);
+const BORDER: Color = rgb(0x55797f);
+const TEXT: Color = rgb(0xf3efe6);
+const MUTED: Color = rgb(0x9db5b6);
+/// Text on copper.
+const INK: Color = rgb(0x1c0f06);
+const ACCENT: Color = rgb(0xe8935a);
+const ACCENT_PRESSED: Color = rgb(0xc4703a);
+const ACCENT_TEXT: Color = rgb(0xf5b88c);
+const DANGER: Color = rgb(0xb3261e);
+const DANGER_PRESSED: Color = rgb(0x861a14);
+const ERROR_TEXT: Color = rgb(0xff9d9d);
+const CONNECTED: Color = rgb(0x5fd6b0);
 
 /// Text is never made smaller than this part of its designed size.
 const SMALLEST_TEXT: f32 = 0.7;
@@ -31,7 +35,7 @@ struct Style {
 }
 
 const OUTLINED: Style = Style { fill: PANEL, pressed: PRESSED, border: Some(BORDER), text: TEXT };
-const PRIMARY: Style = Style { fill: ACCENT, pressed: ACCENT_PRESSED, border: None, text: TEXT };
+const PRIMARY: Style = Style { fill: ACCENT, pressed: ACCENT_PRESSED, border: None, text: INK };
 const DESTRUCTIVE: Style = Style { fill: DANGER, pressed: DANGER_PRESSED, border: None, text: TEXT };
 
 struct Painter<'a> {
@@ -54,6 +58,15 @@ impl Painter<'_> {
         self.c.text(self.font, &text, x, r.center().1 + px * 0.355, px, align, color);
     }
 
+    /// One line in bold: the phone's font comes in one weight, so it is drawn
+    /// twice.
+    fn strong(&mut self, text: &str, r: Rect, size: f32, align: Align, color: Color) {
+        let d = (size * self.text * 0.03).round().max(1.0);
+        let r = Rect { w: r.w - d, ..r };
+        self.line(text, r, size, align, color);
+        self.line(text, Rect { x: r.x + d, ..r }, size, align, color);
+    }
+
     /// Several lines from the top of `r`, or in its middle if they are
     /// centered; smaller if there is too much text. If it has several parts,
     /// the first one stands out.
@@ -72,7 +85,7 @@ impl Painter<'_> {
     }
 
     fn button(&mut self, caption: &str, r: Rect, size: f32, style: &Style, pressed: bool) {
-        let radius = 12.0 * self.scale;
+        let radius = 14.0 * self.scale;
         self.c.round_rect(r, radius, if pressed { style.pressed } else { style.fill });
         if let Some(border) = style.border {
             self.c.round_rect_outline(r, radius, 1.5 * self.scale, border);
@@ -81,21 +94,134 @@ impl Painter<'_> {
         self.line(caption, Rect::new(r.x + pad, r.y, r.w - 2.0 * pad, r.h), size, Align::Center, style.text);
     }
 
-    /// One of several to choose from. The one in use has a check mark, so that
-    /// it does not only differ in color.
+    /// Several to choose from, in one track. The one in use has a check mark, so
+    /// that it does not only differ in color.
+    fn options_track(&mut self, places: &[Rect]) {
+        let Some(all) = places.iter().copied().reduce(|a, b| a.union(&b)) else { return };
+        self.c.round_rect(all, 14.0 * self.scale, PANEL);
+        self.c.round_rect_outline(all, 14.0 * self.scale, 1.2 * self.scale, BORDER);
+    }
+
     fn option(&mut self, name: &str, r: Rect, used: bool, pressed: bool) {
         let s = self.scale;
+        let thumb = Rect::new(r.x + 4.0 * s, r.y + 4.0 * s, r.w - 8.0 * s, r.h - 8.0 * s);
+        let (fill, color) = match (used, pressed) {
+            (true, false) => (Some(ACCENT), INK),
+            (true, true) => (Some(ACCENT_PRESSED), INK),
+            (false, true) => (Some(PRESSED), TEXT),
+            (false, false) => (None, TEXT),
+        };
+        if let Some(fill) = fill {
+            self.c.round_rect(thumb, 10.0 * s, fill);
+        }
         let mark = if used { 20.0 * s } else { 0.0 };
-        self.button("", r, 17.0, if used { &PRIMARY } else { &OUTLINED }, pressed);
-        let room = r.w - mark - 12.0 * s;
+        let room = thumb.w - mark - 8.0 * s;
         let width = self.font.text_width(name, 17.0 * self.text).min(room);
         let x = r.x + (r.w - mark - width) / 2.0;
         if used {
-            let y = r.center().1;
-            self.c.line((x, y), (x + 4.5 * s, y + 4.5 * s), 2.2 * s, TEXT);
-            self.c.line((x + 4.5 * s, y + 4.5 * s), (x + 13.0 * s, y - 5.0 * s), 2.2 * s, TEXT);
+            self.check((x, r.center().1), color);
         }
-        self.line(name, Rect::new(x + mark, r.y, width + 1.0, r.h), 17.0, Align::Left, TEXT);
+        self.line(name, Rect::new(x + mark, r.y, width + 1.0, r.h), 17.0, Align::Left, color);
+    }
+
+    /// ✓ with its left end at this point.
+    fn check(&mut self, (x, y): (f32, f32), color: Color) {
+        let s = self.scale;
+        self.c.line((x, y), (x + 4.5 * s, y + 4.5 * s), 2.2 * s, color);
+        self.c.line((x + 4.5 * s, y + 4.5 * s), (x + 13.0 * s, y - 5.0 * s), 2.2 * s, color);
+    }
+
+    /// The Mac, the phone and what is between them. It shows only what the phone
+    /// knows. `step`: something is going on, and a light moves along the cable.
+    fn link(&mut self, r: Rect, link: Link, step: Option<u32>) {
+        let u = (r.h / 134.0).min(r.w / 290.0);
+        let (cx, cy) = (r.center().0, r.center().1 - 16.0 * u);
+        let at = |x: f32, y: f32| (cx + x * u, cy + y * u);
+        let rect = |x: f32, y: f32, w: f32, h: f32| Rect::new(cx + x * u, cy + y * u, w * u, h * u);
+        let (mac, phone) = match link {
+            Link::Live => (CONNECTED, CONNECTED),
+            Link::Ready => (ACCENT, TEXT),
+            _ => (BORDER, TEXT),
+        };
+        // From the Mac's side to the socket at the bottom of the phone.
+        let cable = |t: f32| {
+            let curve = |p: [(f32, f32); 4], t: f32| {
+                let (a, b, c, d) = ((1.0 - t).powi(3), 3.0 * t * (1.0 - t).powi(2), 3.0 * t * t * (1.0 - t), t.powi(3));
+                at(a * p[0].0 + b * p[1].0 + c * p[2].0 + d * p[3].0, a * p[0].1 + b * p[1].1 + c * p[2].1 + d * p[3].1)
+            };
+            if t < 0.5 {
+                curve([(-14.0, 31.0), (34.0, 31.0), (16.0, 76.0), (64.0, 76.0)], t * 2.0)
+            } else {
+                curve([(64.0, 76.0), (104.0, 76.0), (118.0, 72.0), (118.0, 42.0)], t * 2.0 - 1.0)
+            }
+        };
+        const PIECES: usize = 40;
+        let color = match link {
+            Link::Live => CONNECTED,
+            Link::Ready => ACCENT,
+            _ => BORDER,
+        };
+        let end = if link == Link::Unplugged { PIECES / 2 } else { PIECES };
+        for i in (0..end).filter(|i| link != Link::Unknown || i % 4 < 2) {
+            self.c.line(cable(i as f32 / PIECES as f32), cable((i + 1) as f32 / PIECES as f32), 4.5 * u, color);
+        }
+        if link == Link::Unplugged {
+            self.c.round_rect(rect(62.0, 69.0, 16.0, 14.0), 3.0 * u, color);
+            self.c.round_rect(rect(77.0, 72.0, 8.0, 8.0), 1.5 * u, color);
+        } else {
+            self.c.round_rect(rect(112.0, 40.0, 12.0, 14.0), 3.0 * u, color);
+        }
+        // The Mac
+        self.c.round_rect(rect(-128.0, -44.0, 100.0, 68.0), 7.0 * u, PANEL);
+        self.c.round_rect_outline(rect(-128.0, -44.0, 100.0, 68.0), 7.0 * u, 4.0 * u, mac);
+        self.c.line(at(-138.0, 31.0), at(-18.0, 31.0), 6.0 * u, mac);
+        // The phone
+        self.c.round_rect(rect(96.0, -46.0, 44.0, 86.0), 9.0 * u, PANEL);
+        self.c.round_rect_outline(rect(96.0, -46.0, 44.0, 86.0), 9.0 * u, 4.0 * u, phone);
+        // What the Mac shows, and the same on the phone once it is connected.
+        if matches!(link, Link::Live | Link::Ready) {
+            self.c.round_rect(rect(-114.0, -30.0, 46.0, 30.0), 3.0 * u, mac.alpha(200));
+            self.c.round_rect(rect(-62.0, -30.0, 20.0, 40.0), 3.0 * u, mac.alpha(90));
+        }
+        if link == Link::Live {
+            self.c.round_rect(rect(106.0, -30.0, 24.0, 32.0), 3.0 * u, phone.alpha(200));
+            self.c.round_rect(rect(106.0, 8.0, 24.0, 14.0), 3.0 * u, phone.alpha(90));
+        }
+        if let Some(step) = step {
+            let (x, y) = cable((step % 3) as f32 * 0.3 + if link == Link::Unplugged { 0.0 } else { 0.2 });
+            let d = 13.0 * u;
+            self.c.round_rect(Rect::new(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, ACCENT_TEXT);
+        }
+    }
+
+    /// Two screens, one in front of the other: the app's sign.
+    fn sign(&mut self, r: Rect) {
+        let u = r.w / 34.0;
+        let rect = |x: f32, y: f32, w: f32, h: f32| Rect::new(r.x + x * u, r.y + y * u, w * u, h * u);
+        self.c.round_rect_outline(rect(0.0, 4.0, 28.0, 20.0), 4.0 * u, 2.6 * u, TEXT);
+        self.c.line((r.x + 9.0 * u, r.y + 29.0 * u), (r.x + 17.0 * u, r.y + 29.0 * u), 2.6 * u, TEXT);
+        self.c.round_rect(rect(19.0, 9.0, 16.0, 25.0), 5.0 * u, BACKGROUND);
+        self.c.round_rect(rect(21.0, 11.0, 12.0, 21.0), 3.0 * u, ACCENT);
+    }
+
+    /// A small picture for each page, in a round field.
+    fn icon(&mut self, button: Button, (x, y): (f32, f32)) {
+        let (s, c) = (self.scale, ACCENT_TEXT);
+        let at = |dx: f32, dy: f32| (x + dx * s, y + dy * s);
+        self.c.round_rect(Rect::new(x - 19.0 * s, y - 19.0 * s, 38.0 * s, 38.0 * s), 12.0 * s, BACKGROUND);
+        let strokes: &[&[(f32, f32)]] = match button {
+            Button::Home => &[&[(-9.0, 0.0), (0.0, -8.5), (9.0, 0.0)], &[(-6.0, 0.0), (-6.0, 8.0), (6.0, 8.0), (6.0, 0.0)]],
+            Button::Open(Page::Trusted) => &[&[(-8.0, -6.0), (0.0, -9.5), (8.0, -6.0), (7.0, 3.0), (0.0, 9.5), (-7.0, 3.0), (-8.0, -6.0)], &[(-3.5, 0.0), (-0.8, 2.8), (3.8, -2.8)]],
+            Button::Open(Page::Help) => &[&[(-4.0, -4.5), (-1.5, -8.0), (2.5, -7.5), (4.5, -4.5), (3.0, -1.0), (0.0, 1.0), (0.0, 3.0)], &[(0.0, 8.0), (0.0, 8.1)]],
+            Button::Open(Page::Settings) => &[&[(-9.0, -5.0), (9.0, -5.0)], &[(-9.0, 5.0), (9.0, 5.0)], &[(3.0, -8.0), (3.0, -2.0)], &[(-3.0, 2.0), (-3.0, 8.0)]],
+            Button::Open(Page::Diagnostics) => &[&[(-10.0, 1.0), (-5.0, 1.0), (-2.0, -7.5), (2.0, 8.0), (5.0, 1.0), (10.0, 1.0)]],
+            _ => &[&[(0.0, -8.0), (0.0, -7.9)], &[(0.0, -2.5), (0.0, 8.5)]],
+        };
+        for stroke in strokes {
+            for ends in stroke.windows(2) {
+                self.c.line(at(ends[0].0, ends[0].1), at(ends[1].0, ends[1].1), 2.3 * s, c);
+            }
+        }
     }
 
     fn focus_ring(&mut self, r: Rect) {
@@ -107,14 +233,6 @@ impl Painter<'_> {
     fn dot(&mut self, x: f32, y: f32, diameter: f32, color: Color) {
         let d = diameter * self.scale;
         self.c.round_rect(Rect::new(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, color);
-    }
-
-    /// Three dots, one of them lit, starting at `x`.
-    fn progress(&mut self, x: f32, y: f32, step: u32) {
-        for i in 0..3 {
-            let color = if step % 3 == i { ACCENT_TEXT } else { BORDER };
-            self.dot(x + (i as f32 * 16.0 + 4.0) * self.scale, y, 8.0, color);
-        }
     }
 
     /// ☰
@@ -147,6 +265,17 @@ impl Painter<'_> {
             self.dot(x, y + dy * self.scale, 4.5, color);
         }
     }
+}
+
+/// What is known about the way between the Mac and the phone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Unplugged,
+    Unknown,
+    /// The cable works, but nobody answers on the Mac.
+    Idle,
+    Ready,
+    Live,
 }
 
 struct Line {
@@ -309,29 +438,49 @@ impl Ui {
         }
     }
 
+    /// What the drawing of the Mac and the phone shows, and whether it moves.
+    fn link(&self) -> (Link, Option<u32>) {
+        match self.screen {
+            Screen::Connecting | Screen::Comparing { .. } => (Link::Ready, Some(self.dots)),
+            Screen::Streaming { .. } => (Link::Live, Some(self.dots)),
+            Screen::Reconnecting => (Link::Unknown, Some(self.dots)),
+            _ if self.available() > 0 => (Link::Ready, None),
+            _ => (match self.missing {
+                Missing::Cable => Link::Unplugged,
+                Missing::MacApp => Link::Idle,
+                Missing::Unknown | Missing::Debugging => Link::Unknown,
+            }, self.macs.is_empty().then_some(self.dots)),
+        }
+    }
+
     fn draw_devices(&self, c: &mut Canvas, font: &mut Font, l: &DevicesLayout) {
         let mut p = Painter { c, font, scale: l.scale, text: l.text };
-        p.line("SideScreen", l.title, 38.0, Align::Left, TEXT);
+        p.sign(l.sign);
+        p.strong("SideScreen", l.title, 32.0, Align::Left, TEXT);
         if self.is_pressed(Button::Open(Page::Menu)) {
             p.c.round_rect(l.menu, 12.0 * l.scale, PRESSED);
         }
         p.bars(l.menu);
         p.line(&self.state_text(), l.subtitle, 19.0, Align::Left, MUTED);
 
+        if let Some(r) = l.hero {
+            let (link, step) = self.link();
+            p.link(r, link, step);
+        }
         for (mac, row) in self.visible_macs(l) {
-            let radius = 14.0 * l.scale;
+            let radius = 16.0 * l.scale;
             let ready = mac.status == Status::Available;
             let pressed = self.is_pressed(Button::Mac(mac.id));
             p.c.round_rect(row.panel, radius, if pressed { PRESSED } else { PANEL });
             if ready {
-                p.c.round_rect_outline(row.panel, radius, 2.0 * l.scale, ACCENT_TEXT);
+                p.c.round_rect_outline(row.panel, radius, 1.5 * l.scale, ACCENT);
             }
             let (active, state) = status_text(mac);
             let name = readable(&mac.name, p.font);
             let connect = ready.then(|| connect_mark(row, mac.trusted, l.scale)).flatten();
             let free = connect.map_or(f32::MAX, |r| r.x - row.name.x - 8.0 * l.scale);
             let narrow = |r: Rect| Rect { w: r.w.min(free), ..r };
-            p.line(&name, narrow(row.name), 21.0, Align::Left, if active { TEXT } else { MUTED });
+            p.strong(&name, narrow(row.name), 20.0, Align::Left, if active { TEXT } else { MUTED });
             // On a pressed row the quieter color would be hard to read.
             let color = if pressed { TEXT } else { MUTED };
             p.dot(row.status.x + 5.0 * l.scale, row.status.center().1, 10.0, if active { CONNECTED } else { BORDER });
@@ -355,12 +504,16 @@ impl Ui {
         let (help, tone) = self.help();
         if let Some(r) = l.empty {
             // Nothing to list yet: say so, and that the app keeps looking.
-            p.c.round_rect_outline(r, 14.0 * l.scale, 1.5 * l.scale, BORDER);
+            p.c.round_rect(r, 16.0 * l.scale, PANEL);
             let pad = 20.0 * l.scale;
-            let inside = Rect::new(r.x + pad, r.y, r.w - 2.0 * pad, r.h);
-            let text_w = p.font.text_width(LOOKING, 19.0 * l.text).min(inside.w - 56.0 * l.scale);
-            p.line(LOOKING, Rect::new(inside.x, inside.y, text_w + 1.0, inside.h), 19.0, Align::Left, TEXT);
-            p.progress(inside.x + text_w + 14.0 * l.scale, r.center().1 + 2.0 * l.scale, self.dots);
+            let mark = Rect::new(r.x + pad, r.y, 26.0 * l.scale, r.h);
+            // A light that comes and goes, for those who do not look at the drawing.
+            for i in 0..3 {
+                let on = self.dots % 3 == i;
+                p.dot(mark.x + (4.0 + 9.0 * i as f32) * l.scale, r.center().1, if on { 8.0 } else { 5.0 }, if on { ACCENT_TEXT } else { BORDER });
+            }
+            let x = mark.x + mark.w + 14.0 * l.scale;
+            p.strong(LOOKING, Rect::new(x, r.y, r.x + r.w - pad - x, r.h), 18.0, Align::Left, TEXT);
         }
         p.paragraph(&help, l.help, 18.0, Align::Left, if tone == Tone::Info { MUTED } else { ERROR_TEXT });
         if let Some(r) = l.dismiss {
@@ -381,12 +534,12 @@ impl Ui {
             p.c.round_rect(l.back, radius, PRESSED);
         }
         p.arrow(l.back.center(), -1.0, TEXT);
-        p.line(page.title(), l.title, 26.0, Align::Left, TEXT);
+        p.strong(page.title(), l.title, 25.0, Align::Left, TEXT);
         for place in &l.places {
             let r = place.rect;
             let inside = |x: f32, y: f32, w: f32, h: f32| Rect::new(r.x + x * s, r.y + y * l.text, r.w - (x + w) * s, h * l.text);
             match &items[place.item] {
-                Item::Heading(t) => p.line(t, r, HEADING, Align::Left, TEXT),
+                Item::Heading(t) => p.strong(t, r, HEADING, Align::Left, TEXT),
                 Item::Text(t) => p.paragraph(t, r, TEXT_SIZE, Align::Left, MUTED),
                 Item::Message(t, tone) => {
                     let color = if *tone == Tone::Info { TEXT } else { ERROR_TEXT };
@@ -406,14 +559,15 @@ impl Ui {
                 Item::Link { button, title, note } => {
                     let pressed = self.is_pressed(*button);
                     p.c.round_rect(r, radius, if pressed { PRESSED } else { PANEL });
+                    p.icon(*button, (r.x + 31.0 * s, r.center().1));
                     let top = 7.0 * s / l.text;
                     let (at, below) = if is_wide(r.w / s + 0.1) {
                         let half = r.w * 0.45;
-                        (Rect { x: r.x + 16.0 * s, w: half - 24.0 * s, ..r }, Rect { x: r.x + half, w: r.w - half - 40.0 * s, ..r })
+                        (Rect { x: r.x + 64.0 * s, w: half - 72.0 * s, ..r }, Rect { x: r.x + half, w: r.w - half - 40.0 * s, ..r })
                     } else {
-                        (inside(16.0, top, 40.0, 26.0), inside(16.0, top + 26.0, 40.0, 22.0))
+                        (inside(64.0, top, 40.0, 26.0), inside(64.0, top + 26.0, 40.0, 22.0))
                     };
-                    p.line(title, at, 19.0, Align::Left, TEXT);
+                    p.strong(title, at, 18.0, Align::Left, TEXT);
                     let note = readable_text(note, p.font);
                     p.line(&note, below, 15.0, Align::Left, if pressed { TEXT } else { MUTED });
                     p.arrow((r.x + r.w - 20.0 * s, r.center().1), 1.0, if pressed { TEXT } else { MUTED });
@@ -423,7 +577,7 @@ impl Ui {
                     let end = (r.w - place.words.w) / s;
                     let top = 12.0 * s / l.text;
                     let name = readable(name, p.font);
-                    p.line(&name, inside(16.0, top, end, 28.0), 20.0, Align::Left, TEXT);
+                    p.strong(&name, inside(16.0, top, end, 28.0), 19.0, Align::Left, TEXT);
                     for (i, line) in lines.iter().enumerate() {
                         p.line(line, inside(16.0, top + 28.0 + 22.0 * i as f32, end, 22.0), 15.0, Align::Left, MUTED);
                     }
@@ -433,8 +587,9 @@ impl Ui {
                 }
                 Item::Choice { title, note, options } => {
                     let (w, head) = (place.words, 28.0 * l.text);
-                    p.line(title, Rect { h: head, ..w }, HEADING, Align::Left, TEXT);
+                    p.strong(title, Rect { h: head, ..w }, HEADING, Align::Left, TEXT);
                     p.paragraph(note, Rect { y: w.y + head, h: w.h - head, ..w }, TEXT_SIZE, Align::Left, MUTED);
+                    p.options_track(&place.buttons);
                     for ((button, name, used), b) in options.iter().zip(&place.buttons) {
                         p.option(name, *b, *used, self.is_pressed(*button));
                     }
@@ -463,15 +618,24 @@ impl Ui {
         let Some((l, buttons)) = self.card() else { return };
         let (headline, body) = self.card_text(&self.mac(font));
         let mut p = Painter { c, font, scale: l.scale, text: l.text };
-        p.c.round_rect(l.panel, 18.0 * l.scale, BACKGROUND);
-        p.c.round_rect_outline(l.panel, 18.0 * l.scale, 1.5 * l.scale, BORDER);
-        if let Some(r) = l.dots {
-            p.progress(r.center().0 - 20.0 * l.scale, r.center().1, self.dots);
+        p.c.round_rect(l.panel, 24.0 * l.scale, PANEL);
+        if let Some(r) = l.link {
+            let (link, step) = self.link();
+            p.link(r, link, step);
         }
-        p.line(&headline, l.headline, 26.0, Align::Center, TEXT);
+        p.strong(&headline, l.headline, 24.0, Align::Center, TEXT);
         if let (Some(r), Screen::Comparing { number, .. }) = (l.number, &self.screen) {
-            let (left, right) = number.split_at(number.len() / 2);
-            p.line(&format!("{left} {right}"), r, 52.0, Align::Center, ACCENT_TEXT);
+            // One field per digit, in two groups, as on the Mac.
+            let n = number.chars().count().max(1) as f32;
+            let (gap, middle) = (6.0 * l.scale, 18.0 * l.scale);
+            let w = ((r.w - gap * (n - 2.0) - middle) / n).min(50.0 * l.text);
+            let mut x = r.center().0 - (w * n + gap * (n - 2.0) + middle) / 2.0;
+            for (i, digit) in number.chars().enumerate() {
+                let field = Rect::new(x, r.y, w, r.h);
+                p.c.round_rect(field, 10.0 * l.scale, BACKGROUND);
+                p.strong(&digit.to_string(), field, 38.0, Align::Center, ACCENT_TEXT);
+                x += w + if i + 1 == number.chars().count() / 2 { middle } else { gap };
+            }
         }
         p.paragraph(&body, l.body, 18.0, Align::Center, if self.late { TEXT } else { MUTED });
         for (button, r) in buttons.iter().zip(&l.buttons) {
@@ -510,7 +674,7 @@ impl Ui {
             StreamLayout::Nothing => {}
             StreamLayout::Button(r) => {
                 p.c.round_rect(r, r.w / 2.0, if pressed { PRESSED } else { PANEL });
-                p.c.round_rect_outline(r, r.w / 2.0, 1.5 * d, BORDER);
+                p.c.round_rect_outline(r, r.w / 2.0, 1.2 * d, BORDER);
                 p.options(r, TEXT);
                 p.dot(r.x + r.w - 7.0 * d, r.y + 7.0 * d, 11.0, CONNECTED);
             }
@@ -561,8 +725,22 @@ mod tests {
             }
         }
         for color in [TEXT, MUTED, ERROR_TEXT, ACCENT_TEXT] {
-            assert!(contrast(color, BACKGROUND) >= 4.5);
+            for surface in [BACKGROUND, PANEL] {
+                assert!(contrast(color, surface) >= 4.5, "{color:?} on {surface:?}");
+            }
         }
+        // Shapes that say something, and the edges of controls.
+        for color in [BORDER, ACCENT, CONNECTED] {
+            assert!(contrast(color, PANEL) >= 3.0 && contrast(color, BACKGROUND) >= 3.0, "{color:?}");
+        }
+    }
+
+    /// What Android shows while the app starts must not flash in another color.
+    #[test]
+    fn the_app_starts_in_its_own_color() {
+        let styles = include_str!("../../../platforms/android/res/values/styles.xml");
+        let Color { r, g, b, .. } = BACKGROUND;
+        assert!(styles.contains(&format!("\"background\">#{r:02X}{g:02X}{b:02X}<")));
     }
 
     #[test]

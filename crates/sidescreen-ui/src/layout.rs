@@ -65,7 +65,10 @@ pub struct DevicesLayout {
     /// Pixels per dp for shapes and for text.
     pub scale: f32,
     pub text: f32,
+    pub sign: Rect,
     pub title: Rect,
+    /// The Mac, the phone and the cable, if there is room to spare.
+    pub hero: Option<Rect>,
     /// Opens the menu, beside the title.
     pub menu: Rect,
     pub subtitle: Rect,
@@ -92,6 +95,8 @@ pub struct RowLayout {
     pub status: Rect,
 }
 
+/// Least height for the drawing, in dp.
+const HERO: f32 = 96.0;
 const OPTIONS: f32 = 56.0;
 const ROW_GAP: f32 = 12.0;
 /// Lines of text below or beside the list, and in place of it: every step
@@ -133,6 +138,7 @@ impl DevicesLayout {
         let top = margin + (spare / 5.0).min(if landscape { 60.0 } else { 40.0 });
         let (mut list_x, mut list_y, mut list_w, mut list_h);
         let mut help: (f32, f32, f32);
+        let mut hero = None;
         let column = if landscape { inner * 0.42 } else { inner };
         if landscape {
             list_x = left + column + 32.0;
@@ -144,11 +150,22 @@ impl DevicesLayout {
                 (help, list_x, list_y, list_w) = ((list_x, list_y, list_w), help.0, help.1, column);
                 list_h -= head_h + 16.0;
             }
+            let y = if count == 0 { list_y + row_h } else { help.1 + help_h } + 12.0;
+            if h - margin - y >= HERO {
+                hero = Some((left, y, column, (h - margin - y).min(column * 0.5)));
+            }
         } else {
             (list_x, list_y, list_w) = (left, top + head_h + 16.0, inner);
             list_h = h - margin - help_h - 16.0 - list_y;
             // Right below the list, not at the far end of the screen.
             let used = (count.max(1) as f32 * (row_h + ROW_GAP) - ROW_GAP).min(list_h);
+            let free = list_h - used - 8.0;
+            if free >= HERO {
+                let hero_h = free.min(inner * 0.5).min(210.0);
+                hero = Some((left, list_y, inner, hero_h));
+                list_y += hero_h + 8.0;
+                list_h -= hero_h + 8.0;
+            }
             help = (left, list_y + used + 16.0, inner);
         }
         let dismiss = dismiss.then(|| {
@@ -178,7 +195,9 @@ impl DevicesLayout {
         Self {
             scale: k,
             text: k * f,
-            title: px(left, top, column - TOUCH_TARGET - 8.0, 46.0 * f),
+            sign: px(left, top + 23.0 * f - 17.0, 34.0, 34.0),
+            title: px(left + 46.0, top, column - 46.0 - TOUCH_TARGET - 8.0, 46.0 * f),
+            hero: hero.map(|(x, y, w, h)| px(x, y, w, h)),
             menu: px(left + column - TOUCH_TARGET, top + (46.0 * f - TOUCH_TARGET) / 2.0, TOUCH_TARGET, TOUCH_TARGET),
             subtitle: px(left, top + (46.0 * f).max(23.0 * f + TOUCH_TARGET / 2.0), column, 26.0 * f),
             help,
@@ -197,8 +216,8 @@ pub struct CardLayout {
     pub scale: f32,
     pub text: f32,
     pub panel: Rect,
-    /// Progress dots above the headline, if wanted.
-    pub dots: Option<Rect>,
+    /// The Mac, the phone and the cable above the headline, if wanted.
+    pub link: Option<Rect>,
     pub headline: Rect,
     /// The number to compare, if wanted.
     pub number: Option<Rect>,
@@ -206,8 +225,11 @@ pub struct CardLayout {
     pub buttons: Vec<Rect>,
 }
 
+/// The drawing in a dialog and the gap below it.
+const LINK: f32 = 92.0;
+
 impl CardLayout {
-    pub fn new(area: &Area, dots: bool, number: bool, body_lines: usize, buttons: usize) -> Self {
+    pub fn new(area: &Area, link: bool, number: bool, body_lines: usize, buttons: usize) -> Self {
         let f = area.font_scale;
         let (w, h) = area.dp();
         let side_by_side = |w: f32| match buttons {
@@ -217,9 +239,9 @@ impl CardLayout {
         };
         let height = |w: f32| {
             let button_rows = if buttons == 0 { 0.0 } else if side_by_side(w) { 1.0 } else { buttons as f32 };
-            let dots = if dots { 32.0 } else { 0.0 };
+            let link = if link { LINK } else { 0.0 };
             let number = if number { 72.0 * f } else { 0.0 };
-            24.0 + dots + 44.0 * f + number + 25.0 * f * body_lines as f32 + button_rows * 72.0 + 24.0
+            24.0 + link + 44.0 * f + number + 25.0 * f * body_lines as f32 + button_rows * 72.0 + 24.0
         };
         let width = (w - 32.0).clamp(240.0, 460.0);
         let k = area.density * area.largest_scale().min((h - 16.0) / height(width)).min((w - 16.0) / width);
@@ -229,9 +251,9 @@ impl CardLayout {
         let px = |dx: f32, dy: f32, w: f32, h: f32| Rect::new(x + dx * k, y + dy * k, w * k, h * k);
         let inner = width - 48.0;
         let mut top = 24.0;
-        let dots = dots.then(|| px(24.0, top, inner, 20.0));
-        if dots.is_some() {
-            top += 32.0;
+        let link = link.then(|| px(24.0, top, inner, LINK - 16.0));
+        if link.is_some() {
+            top += LINK;
         }
         let headline = px(24.0, top, inner, 38.0 * f);
         top += 44.0 * f;
@@ -253,7 +275,7 @@ impl CardLayout {
                 }
             })
             .collect();
-        Self { scale: k, text: k * f, panel: px(0.0, 0.0, width, card_h), dots, headline, number, body, buttons }
+        Self { scale: k, text: k * f, panel: px(0.0, 0.0, width, card_h), link, headline, number, body, buttons }
     }
 }
 

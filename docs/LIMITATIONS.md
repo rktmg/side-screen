@@ -28,7 +28,10 @@
   13. The app must be in an Applications folder.
 - Both apps must have the same protocol version. Otherwise they say so.
 - One phone at a time. Only the first finger moves the pointer.
-- The stream is at most 1920 × 1080 at 60 frames per second.
+- The stream is at most 2560 × 1440 at 60 frames per second, and 1920 × 1080
+  unless the user chooses otherwise on the phone. The extra display has
+  1920 × 1080, so 1440p makes no difference there. A phone that cannot play
+  1440p goes back to 1080p.
 - **Screen readers.** The phone app draws its own screen. For TalkBack it places
   invisible, described views over the controls. This was tested only against a
   stand-in for Android, not yet with TalkBack on a phone.

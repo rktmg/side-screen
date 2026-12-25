@@ -218,13 +218,16 @@ if prepare; then
     elif since | grep "Key { key_code: 30" >/dev/null; then pass "touch is off, and keys still work"
     else fail "with touch off, keys do not work either"; fi
     open_settings; choose touch-on; choose auto
+    BEFORE=$(wc -l <"$OUT/host.txt")
+    choose 720p; sleep 2; choose 1080p; sleep 2
+    [[ "$(since | grep LIMIT | xargs)" == "LIMIT 1280x720 LIMIT 1920x1080" ]] && pass "the resolution can be chosen" || fail "the Mac was not asked for 720p and then 1080p"
     settle && draw_expected && wait_screen 22-settings-again page-settings-1
     back 1; tap page-menu-connected about; wait_screen 23-about page-about
     back 1; tap page-menu-connected diagnostics; sleep 3; shot 24-diagnostics
     back 2; BEFORE=$(wc -l <"$OUT/host.txt"); touch_it
     since | grep "action: Down" >/dev/null && pass "touch is on again" || fail "touch does not work after it was off"
     wait_video 25-after-the-settings
-    [[ $(grep -c STREAMING "$OUT/host.txt") == 3 ]] && pass "no page or setting interrupts the connection" || fail "the connection was interrupted by a page or setting"
+    [[ $(grep -c STREAMING "$OUT/host.txt") == 5 ]] && pass "no page or setting interrupts the connection" || fail "the connection was interrupted by a page or setting"
 fi
 
 adb logcat -d >"$OUT/logcat.txt"

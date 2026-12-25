@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="background">#0F172A</color>
+    <color name="background">#0A191C</color>
     <!-- Use the whole screen, including beside the camera cut-out. -->
     <style name="AppTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
         <item name="android:windowBackground">@color/background</item>

@@ -25,17 +25,49 @@ pub enum Scaling {
     Fill,
 }
 
+/// How large the Mac's picture may be. The Mac never sends a larger one than
+/// its own screen has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Resolution {
+    Hd,
+    #[default]
+    FullHd,
+    Qhd,
+}
+
+impl Resolution {
+    pub const ALL: [Self; 3] = [Self::Hd, Self::FullHd, Self::Qhd];
+
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Self::Hd => (1280, 720),
+            Self::FullHd => (1920, 1080),
+            Self::Qhd => (2560, 1440),
+        }
+    }
+
+    /// As the user knows it, and in the file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hd => "720p",
+            Self::FullHd => "1080p",
+            Self::Qhd => "1440p",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhoneSettings {
     pub rotation: Rotation,
     /// Touches and pointers on the picture control the Mac.
     pub touch: bool,
     pub scaling: Scaling,
+    pub resolution: Resolution,
 }
 
 impl Default for PhoneSettings {
     fn default() -> Self {
-        Self { rotation: Rotation::Auto, touch: true, scaling: Scaling::Fit }
+        Self { rotation: Rotation::Auto, touch: true, scaling: Scaling::Fit, resolution: Resolution::FullHd }
     }
 }
 
@@ -65,7 +97,7 @@ impl ToJson for PhoneSettings {
             Scaling::Fit => "fit",
             Scaling::Fill => "fill",
         };
-        Value::object(vec![("rotation", rotation.into()), ("touch", self.touch.into()), ("scaling", scaling.into())])
+        Value::object(vec![("rotation", rotation.into()), ("touch", self.touch.into()), ("scaling", scaling.into()), ("resolution", self.resolution.name().into())])
     }
 }
 
@@ -84,6 +116,7 @@ impl FromJson for PhoneSettings {
             },
             touch: v.get("touch").and_then(Value::as_bool).unwrap_or(default.touch),
             scaling: if text("scaling") == Some("fill") { Scaling::Fill } else { default.scaling },
+            resolution: Resolution::ALL.into_iter().find(|r| text("resolution") == Some(r.name())).unwrap_or_default(),
         })
     }
 }
@@ -103,7 +136,7 @@ mod tests {
     fn a_first_start_uses_the_defaults_and_writes_nothing() {
         let path = file("first");
         let s = PhoneSettings::load(&path).unwrap();
-        assert_eq!(s, PhoneSettings { rotation: Rotation::Auto, touch: true, scaling: Scaling::Fit });
+        assert_eq!(s, PhoneSettings { rotation: Rotation::Auto, touch: true, scaling: Scaling::Fit, resolution: Resolution::FullHd });
         assert!(!path.exists());
     }
 
@@ -112,9 +145,11 @@ mod tests {
         let path = file("restart");
         for rotation in [Rotation::Auto, Rotation::Portrait, Rotation::Landscape] {
             for (touch, scaling) in [(true, Scaling::Fit), (false, Scaling::Fit), (true, Scaling::Fill), (false, Scaling::Fill)] {
-                let s = PhoneSettings { rotation, touch, scaling };
-                s.save(&path).unwrap();
-                assert_eq!(PhoneSettings::load(&path).unwrap(), s);
+                for resolution in Resolution::ALL {
+                    let s = PhoneSettings { rotation, touch, scaling, resolution };
+                    s.save(&path).unwrap();
+                    assert_eq!(PhoneSettings::load(&path).unwrap(), s);
+                }
             }
         }
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -133,8 +168,10 @@ mod tests {
         for (text, expected) in [
             ("{}", PhoneSettings::default()),
             (r#"{"rotation":"upside down","touch":"yes","scaling":7}"#, PhoneSettings::default()),
-            (r#"{"rotation":null,"touch":0,"scaling":"stretch","future":true}"#, PhoneSettings::default()),
-            (r#"{"rotation":"sideways","touch":false,"scaling":"fill"}"#, PhoneSettings { rotation: Rotation::Auto, touch: false, scaling: Scaling::Fill }),
+            (r#"{"rotation":null,"touch":0,"scaling":"stretch","resolution":"8K","future":true}"#, PhoneSettings::default()),
+            (r#"{"rotation":"sideways","touch":false,"scaling":"fill"}"#, PhoneSettings { touch: false, scaling: Scaling::Fill, ..PhoneSettings::default() }),
+            // Saved before there was a choice of resolution.
+            (r#"{"rotation":"portrait","touch":true,"scaling":"fit"}"#, PhoneSettings { rotation: Rotation::Portrait, ..PhoneSettings::default() }),
         ] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(PhoneSettings::load(&path).unwrap(), expected, "{text}");
@@ -147,8 +184,8 @@ mod tests {
     }
 
     #[test]
-    fn the_file_holds_the_three_choices_and_nothing_else() {
+    fn the_file_holds_the_choices_and_nothing_else() {
         let text = PhoneSettings::default().to_json().to_json_string().unwrap();
-        assert_eq!(text, r#"{"rotation":"auto","touch":true,"scaling":"fit"}"#);
+        assert_eq!(text, r#"{"rotation":"auto","touch":true,"scaling":"fit","resolution":"1080p"}"#);
     }
 }
