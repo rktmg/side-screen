@@ -190,7 +190,8 @@ static void set_bars(int flags) {
     bar_flags = flags; fflush(stdout);
 }
 static float density = 2.625, font_scale = 1; static int cut[4], reader_on, api = 28;
-typedef struct Obj { char cls[80]; char text[256]; int v[4]; struct Obj *child[64], *place; int n; uint8_t bytes[512]; } Obj;
+static int debugging = 1, plugged = 2; /* 2: BATTERY_PLUGGED_USB; -1: Android does not say */
+typedef struct Obj { char cls[80]; char text[1024]; int v[4]; struct Obj *child[64], *place; int n; uint8_t bytes[512]; } Obj;
 typedef struct { char name[48], sig[160]; } Id;
 typedef union { int i; int64_t j; void *l; } Val;
 static __thread const char *exception; static __thread Obj *thrown; static __thread int frame_depth, attached; static int globals; static Obj *container;
@@ -221,6 +222,9 @@ static void *method_id(void *e, void *c, const char *n, const char *s) {
         "addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V", "removeViewAt(I)V", "getChildAt(I)Landroid/view/View;",
         "setContentDescription(Ljava/lang/CharSequence;)V", "setLayoutParams(Landroid/view/ViewGroup$LayoutParams;)V",
         "addView(Landroid/view/View;)V", "announceForAccessibility(Ljava/lang/CharSequence;)V", "sendAccessibilityEvent(I)V",
+        "getContentResolver()Landroid/content/ContentResolver;", "getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I",
+        "<init>(Ljava/lang/String;)V", "getIntExtra(Ljava/lang/String;I)I",
+        "registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
         "getNoBackupFilesDir()Ljava/io/File;", "getAbsolutePath()Ljava/lang/String;",
         "getInstance(Ljava/lang/String;)Ljava/security/KeyStore;", "load(Ljava/security/KeyStore$LoadStoreParameter;)V",
         "getKey(Ljava/lang/String;[C)Ljava/security/Key;", "getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;",
@@ -293,10 +297,15 @@ static void *call_object(void *e, Obj *o, Id *m, const Val *a) {
     if (!strcmp(m->name, "getChildAt")) { CHECK(a[0].i < o->n); return o->child[a[0].i]; }
     if (!strcmp(m->name, "getSystemService")) CHECK(!strcmp(((Obj *)a[0].l)->text, "accessibility"));
     if (!strcmp(m->name, "getDisplayCutout") && !(cut[0] | cut[1] | cut[2] | cut[3])) return NULL;
+    if (!strcmp(m->name, "registerReceiver")) { CHECK(!a[0].l && !strcmp(((Obj *)a[1].l)->text, "android.intent.action.BATTERY_CHANGED")); return plugged < 0 ? NULL : make("Intent"); }
     return make(m->name);
 }
+static int call_static_int(void *e, Obj *c, Id *m, const Val *a) {
+    (void)e; JAVA; CHECK(!strcmp(c->cls, "android/provider/Settings$Global") && !strcmp(m->name, "getInt") && a[0].l && !strcmp(((Obj *)a[1].l)->text, "adb_enabled"));
+    return debugging < 0 ? a[2].i : debugging;
+}
 static uint8_t call_bool(void *e, Obj *o, Id *m, const Val *a) { (void)e; (void)o; (void)m; (void)a; JAVA; return reader_on; }
-static int call_int(void *e, Obj *o, Id *m, const Val *a) { (void)e; (void)o; (void)a; JAVA; if (!strcmp(m->name, "getSystemUiVisibility")) { bar_looks++; return bar_flags; } return cut[strstr(m->name, "Left") ? 0 : strstr(m->name, "Top") ? 1 : strstr(m->name, "Right") ? 2 : 3]; }
+static int call_int(void *e, Obj *o, Id *m, const Val *a) { (void)e; (void)o; (void)a; JAVA; if (!strcmp(m->name, "getSystemUiVisibility")) { bar_looks++; return bar_flags; } if (!strcmp(m->name, "getIntExtra")) { CHECK(!strcmp(((Obj *)a[0].l)->text, "plugged")); return plugged; } return cut[strstr(m->name, "Left") ? 0 : strstr(m->name, "Top") ? 1 : strstr(m->name, "Right") ? 2 : 3]; }
 static void call_void(void *e, Obj *o, Id *m, const Val *a) {
     (void)e; JAVA;
     if (!strcmp(m->name, "setSystemUiVisibility")) {
@@ -329,10 +338,11 @@ static void call_void(void *e, Obj *o, Id *m, const Val *a) {
 static void *new_object(void *e, Obj *c, Id *m, const Val *a) { (void)e; JAVA; CHECK(!strcmp(m->name, "<init>")); Obj *o = make(c->cls);
     if (!strcmp(m->sig, "(I[B)V")) { Obj *b = a[1].l; o->v[0] = a[0].i; o->n = b->n; memcpy(o->bytes, b->bytes, b->n); return o; }
     if (!strcmp(m->sig, "(Ljava/lang/String;I)V")) { CHECK(!strcmp(((Obj *)a[0].l)->text, "sidescreen-identity")); o->v[0] = a[1].i; return o; }
+    if (!strcmp(m->sig, "(Ljava/lang/String;)V")) { CHECK(!strcmp(c->cls, "android/content/IntentFilter")); strcpy(o->text, ((Obj *)a[0].l)->text); return o; }
     if (strstr(m->sig, "II")) { o->v[0] = a[0].i; o->v[1] = a[1].i; if (!strcmp(m->sig, "(III)V")) CHECK(a[2].i == 0x33); } return o; }
 static void *field_id(void *e, void *c, const char *n, const char *s) { (void)e; (void)c; JAVA; CHECK(!strcmp(s, "F")); return strdup(n); }
 static float get_float(void *e, void *o, const char *f) { (void)e; (void)o; JAVA; return !strcmp(f, "density") ? density : font_scale; }
-static void *new_string(void *e, const uint16_t *s, int n) { (void)e; JAVA; Obj *o = make("String"); int k = 0; for (int i = 0; i < n && k < 250; i++) { if (s[i] < 0x80) o->text[k++] = s[i]; else if (s[i] < 0x800) { o->text[k++] = 0xc0 | s[i] >> 6; o->text[k++] = 0x80 | (s[i] & 63); } else o->text[k++] = '?'; } return o; }
+static void *new_string(void *e, const uint16_t *s, int n) { (void)e; JAVA; Obj *o = make("String"); int k = 0; for (int i = 0; i < n && k < 1000; i++) { if (s[i] < 0x80) o->text[k++] = s[i]; else if (s[i] < 0x800) { o->text[k++] = 0xc0 | s[i] >> 6; o->text[k++] = 0x80 | (s[i] & 63); } else o->text[k++] = '?'; } return o; }
 static int length(void *e, Obj *s) { (void)e; JAVA; return strlen(s->text); }
 static void read_text(void *e, Obj *s, int at, int n, char *out) { (void)e; JAVA; CHECK(at == 0); memcpy(out, s->text, n); out[n] = 0; }
 static int array_length(void *e, Obj *a) { (void)e; JAVA; CHECK(!strcmp(a->cls, "[B")); return a->n; }
@@ -340,7 +350,7 @@ static void *new_array(void *e, int n, Obj *c, Obj *first) { (void)e; JAVA; CHEC
 static void *new_bytes(void *e, int n) { (void)e; JAVA; CHECK(n >= 0 && n <= 512); Obj *o = make("[B"); o->n = n; return o; }
 static void get_bytes(void *e, Obj *a, int at, int n, uint8_t *out) { (void)e; JAVA; CHECK(at == 0 && n == a->n); memcpy(out, a->bytes, n); }
 static void set_bytes(void *e, Obj *a, int at, int n, const uint8_t *in) { (void)e; JAVA; CHECK(at == 0 && n == a->n); memcpy(a->bytes, in, n); }
-static void *table[235] = {[15] = occurred, [32] = instance_of, [113] = method_id, [116] = call_object, [164] = length, [168] = length, [171] = array_length,
+static void *table[235] = {[15] = occurred, [32] = instance_of, [113] = method_id, [116] = call_object, [131] = call_static_int, [164] = length, [168] = length, [171] = array_length,
     [172] = new_array, [176] = new_bytes, [200] = get_bytes, [208] = set_bytes, [221] = read_text, [6] = find_class, [17] = clear, [19] = push, [20] = pop, [21] = keep, [22] = drop_global, [30] = new_object, [31] = class_of, [33] = method_id, [36] = call_object, [39] = call_bool, [51] = call_int, [63] = call_void, [94] = field_id, [102] = get_float, [163] = new_string, [228] = check};
 static void **env = table;
 static int attach(void *vm, void ***out, void *args) { (void)vm; (void)args; CHECK(!HAS_JAVA); attached = 1; *out = (void **)&env; return 0; }
@@ -392,6 +402,7 @@ int main(int argc, char **argv) {
             sscanf(line, "%*s %f %f %d %d %d %d %d", &density, &font_scale, &cut[0], &cut[1], &cut[2], &cut[3], &reader_on);
             if (started) cb.configuration(&a);
         } else if (!strcmp(c, "api")) sscanf(line, "%*s %d", &api);
+        else if (!strcmp(c, "usb")) sscanf(line, "%*s %d %d", &debugging, &plugged);
         else if (!strcmp(c, "keystore")) sscanf(line, "%*s %15s", keystore);
         else if (!strcmp(c, "start")) { create(&a, NULL, 0); if (cb.resume) cb.resume(&a); cb.queue_created(&a, &queue); cb.window_created(&a, &window_object); cb.focus(&a, 1); started = 1; }
         else if (!strcmp(c, "hide")) { if (cb.pause) cb.pause(&a); cb.focus(&a, 0); set_bars(bar_flags & ~CLEARABLE); /* home shows them */ cb.window_destroyed(&a, &window_object); }

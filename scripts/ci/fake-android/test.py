@@ -200,7 +200,7 @@ def get_to_know(phone, mac, save=None):
 def whole_visit(name, **device):
     """Everything a user does, on one device."""
     phone = Phone(name, **device)
-    phone.shows("no-cable", save=f"{name}-1-looking")
+    phone.shows("no-mac", save=f"{name}-1-looking")
     mac = Mac(name)
     get_to_know(phone, mac, save=name)
     phone.shows("streaming", save=f"{name}-5-streaming")
@@ -290,6 +290,12 @@ def refusals():
     phone.tap("number", "matches")
     mac.answer(False)
     phone.shows("refused", save="refused-by-the-mac")
+    # That cannot be dismissed, and coming back to the app does not hide it.
+    result(("refused", "dismiss") not in phone.at, f"{name}: a refusal cannot be dismissed")
+    phone.do("hide")
+    time.sleep(0.5)
+    phone.do("show")
+    phone.shows("refused")
     # Asking again at once is not possible.
     phone.tap("new", "mac")
     time.sleep(5.5)
@@ -309,6 +315,73 @@ def refusals():
     mac.kill()
     trusted = os.path.join(DATA, "mac-" + name, "trusted.json")
     result(not os.path.exists(trusted), f"{name}: nobody was remembered")
+
+
+def guidance():
+    """What the phone says while there is no Mac, and how messages end."""
+    name = "guidance"
+    phone = Phone(name)
+    # The Mac app is not open, adb is missing on the Mac, or the question about
+    # USB debugging waits for an answer or was refused: the phone sees no
+    # difference and must not claim one.
+    phone.shows("no-mac", save="guidance-no-mac")
+    phone.do("usb 0 0")
+    phone.shows("no-debugging", save="guidance-no-debugging")
+    phone.do("usb 1 0")
+    phone.shows("no-cable", save="guidance-no-cable")
+    phone.do("usb -1 -1")
+    phone.shows("no-mac")
+    phone.do("usb 1 2")
+
+    # The tunnel exists, but nothing answers at its other end: adb accepts the
+    # connection and closes it.
+    with socket.create_server(("127.0.0.1", 54321)) as s:
+        s.settimeout(0.2)
+        stop = threading.Event()
+
+        def refuse():
+            while not stop.is_set():
+                try:
+                    s.accept()[0].close()
+                except TimeoutError:
+                    pass
+
+        thread = threading.Thread(target=refuse)
+        thread.start()
+        phone.shows("no-mac-app", save="guidance-no-mac-app")
+        stop.set()
+        thread.join()
+    phone.shows("no-mac")
+
+    # The Mac app starts after the phone app: allowed at last, or just opened.
+    mac = Mac(name)
+    get_to_know(phone, mac)
+    phone.shows("streaming")
+    phone.do("key 4")
+    phone.tap("menu", "disconnect")
+    phone.shows("ended")
+    phone.tap("ended", "dismiss")
+    phone.shows("available")
+    time.sleep(2)
+    phone.shows("available", 1)
+
+    # The connection breaks while the list is shown.
+    mac.kill()
+    phone.shows("broke", save="guidance-connection-broke")
+    time.sleep(2.5)
+    phone.shows("broke", 1)
+    mac = Mac(name)
+    phone.shows("available")
+    result(True, f"{name}: the old error is gone once the Mac is back")
+    mac.kill()
+    phone.shows("broke")
+    phone.tap("broke", "dismiss")
+    phone.shows("disconnected", save="guidance-disconnected")
+    time.sleep(3)
+    phone.shows("disconnected", 1)
+    phone.do("usb 0 2")
+    phone.shows("no-debugging-trusted")
+    phone.end()
 
 
 def identity(phone):
@@ -348,7 +421,7 @@ def storage():
     phone = start(keystore="locked")
     temporary, trusted = identity(phone)
     result(temporary != first and trusted == 0, f"{name}: works while the Keystore does not answer, trusting nobody")
-    phone.shows("no-cable")
+    phone.shows("no-mac")
     phone.end()
     result(key() == saved, f"{name}: and leaves the key alone")
     phone = start()
@@ -422,8 +495,8 @@ def changes():
     # Another Mac with the same name is another Mac.
     mac.kill()
     other = Mac("other")
-    time.sleep(3)
-    phone.tap("several", "mac")
+    phone.shows("two-macs", save="special-two-macs")
+    phone.tap("two-macs", "mac")
     result(wait(lambda: any(l.startswith("NUMBER") for l in other.lines), 5), f"{name}: another Mac of the same name must be confirmed, too")
     phone.do("key 4")
     other.kill()
@@ -476,7 +549,7 @@ def first_sizes():
         phone = Phone(name, w=w, h=h)
         result(phone.says(f"Window {w}x{h}"), f"{name}: starts with a window of {w}x{h}")
         phone.size(2400, 1080)
-        phone.shows("no-cable")
+        phone.shows("no-mac")
         phone.end()
 
 
@@ -486,7 +559,7 @@ def system_bars():
     the flags then, so there is nothing to see here."""
     name = "system bars"
     phone = Phone("bars-hidden")
-    phone.shows("no-cable")
+    phone.shows("no-mac")
 
     def state(change=""):
         line = next(l for l in phone.do(f"bars {change}") if l.startswith("BARS"))
@@ -551,7 +624,7 @@ def system_bars():
     result(phone.says("Android refused to hide the system bars", 3), f"{name}: an error is reported")
     time.sleep(3.5)
     result(sum("refused to hide" in l for l in phone.log) == 1, f"{name}: once")
-    phone.shows("no-cable")
+    phone.shows("no-mac")
     state("allow")
     result(wait(lambda: state()[0], 9), f"{name}: hidden after the error is gone")
     phone.end()
@@ -583,7 +656,7 @@ def screen_reader():
     result(phone.says("SAYS Connection lost. Reconnecting."), f"{name}: a lost connection is read out")
     phone.end()
     phone = Phone("no-reader", api=26)
-    phone.shows("no-cable")
+    phone.shows("no-mac")
     result(not [l for l in phone.do("views") if l.startswith("VIEW")], "without a screen reader no views are made (also on Android 8)")
     phone.end()
 
@@ -597,6 +670,7 @@ whole_visit("portrait", w=1080, h=2400)
 whole_visit("landscape", w=2400, h=1080)
 whole_visit("small-large-text", w=720, h=1280, density=2.0, font=1.3, cutout=(0, 48, 0, 0))
 refusals()
+guidance()
 storage()
 changes()
 first_sizes()

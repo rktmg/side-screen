@@ -45,6 +45,7 @@ fn main() {
             ("disconnect", Button::Disconnect),
             ("keep", Button::Resume),
             ("cancel", Button::Cancel),
+            ("dismiss", Button::Dismiss),
         ] {
             if let Some((x, y)) = ui.position_of(button) {
                 positions += &format!("{file} {label} {x:.0} {y:.0}\n");
@@ -57,13 +58,15 @@ fn main() {
         std::fs::write(format!("{dir}/{file}.ppm"), out).expect("write");
     };
     let list = |ui: &mut Ui, status, trusted| {
-        ui.set_macs(vec![Mac { id: [1; 32], name: name.into(), status, trusted }], Missing::Cable);
+        ui.set_macs(vec![Mac { id: [1; 32], name: name.into(), status, trusted }], Missing::Unknown);
     };
     let streaming = |ui: &mut Ui| {
         ui.show_connected(name);
         ui.set_video(Some((video, VIDEO)));
         ui.show_picture();
     };
+    save("no-mac", &|ui| ui.set_macs(Vec::new(), Missing::Unknown));
+    save("no-debugging", &|ui| ui.set_macs(Vec::new(), Missing::Debugging));
     save("no-cable", &|ui| ui.set_macs(Vec::new(), Missing::Cable));
     save("no-mac-app", &|ui| ui.set_macs(Vec::new(), Missing::MacApp));
     save("new", &|ui| list(ui, Status::Available, false));
@@ -74,17 +77,28 @@ fn main() {
     });
     save("refused", &|ui| {
         list(ui, Status::Available, false);
-        ui.show_devices(Some(("The Mac did not allow this phone.", Tone::Error)));
+        ui.set_message(Some(("The Mac did not allow this phone.", Tone::Warning)));
     });
     save("available", &|ui| list(ui, Status::Available, true));
     save("ended", &|ui| {
         list(ui, Status::Available, true);
-        ui.show_devices(Some(("Disconnected.", Tone::Info)));
+        ui.set_message(Some(("Disconnected.", Tone::Info)));
     });
     save("disconnected", &|ui| list(ui, Status::Disconnected, true));
+    save("broke", &|ui| {
+        list(ui, Status::Disconnected, true);
+        ui.set_message(Some((&format!("The connection to {name} broke. Check the cable."), Tone::Error)));
+    });
+    save("no-debugging-trusted", &|ui| {
+        ui.set_macs(vec![Mac { id: [1; 32], name: name.into(), status: Status::Disconnected, trusted: true }], Missing::Debugging);
+    });
     save("several", &|ui| {
         let mac = |id, name: &str, status| Mac { id: [id; 32], name: name.into(), status, trusted: true };
-        ui.set_macs(vec![mac(1, name, Status::Available), mac(2, "Office iMac", Status::Disconnected), mac(3, "Old MacBook", Status::Disconnected)], Missing::Cable);
+        ui.set_macs(vec![mac(1, name, Status::Available), mac(2, "Office iMac", Status::Disconnected), mac(3, "Old MacBook", Status::Disconnected)], Missing::Unknown);
+    });
+    save("two-macs", &|ui| {
+        let mac = |id, status, trusted| Mac { id: [id; 32], name: name.into(), status, trusted };
+        ui.set_macs(vec![mac(1, Status::Available, false), mac(2, Status::Disconnected, true)], Missing::Unknown);
     });
     save("forget", &|ui| {
         list(ui, Status::Available, true);

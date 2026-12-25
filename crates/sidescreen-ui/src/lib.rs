@@ -50,14 +50,25 @@ pub struct Mac {
     pub trusted: bool,
 }
 
-/// What is missing while no Mac is available.
+/// What is missing while no Mac is available, as far as the phone can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
-    /// No cable, or no USB debugging.
+    /// USB debugging is switched off on the phone.
+    Debugging,
+    /// The phone notices no cable.
     Cable,
+    /// It could be any of the steps. The phone cannot tell which.
+    Unknown,
     /// The cable works, but the app does not run on the Mac.
     MacApp,
 }
+
+/// Everything the first connection needs, in this order.
+const STEPS: &str = "1. Open SideScreen on the Mac.\n\
+    2. Connect this phone to the Mac with a USB data cable.\n\
+    3. Turn on USB debugging in this phone's developer options, if it is off.\n\
+    4. Tap Allow when this phone asks about USB debugging.\n\
+    5. Wait until your Mac appears here.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Button {
@@ -66,6 +77,8 @@ pub enum Button {
     Options(MacId),
     /// The next Macs in the list.
     More,
+    /// The message has been read.
+    Dismiss,
     /// The numbers are the same.
     Matches,
     /// Stop comparing, connecting or reconnecting.
@@ -83,6 +96,8 @@ pub enum Button {
 pub enum Action {
     /// The user chose this Mac.
     Connect(MacId),
+    /// The user has read the message.
+    Dismiss,
     /// The user confirmed this number.
     Confirm(String),
     /// Stop comparing, connecting or reconnecting.
@@ -109,6 +124,8 @@ pub enum Screen {
 pub enum Tone {
     Info,
     Error,
+    /// About security: cannot be dismissed.
+    Warning,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +191,7 @@ impl Ui {
         Self {
             screen: Screen::Devices,
             macs: Vec::new(),
-            missing: Missing::Cable,
+            missing: Missing::Unknown,
             first: 0,
             message: None,
             pressed: None,
@@ -252,17 +269,29 @@ impl Ui {
         self.dirty = true;
     }
 
-    /// Back to the list, showing why.
-    pub fn show_devices(&mut self, message: Option<(&str, Tone)>) {
+    /// Back to the list.
+    pub fn show_devices(&mut self) {
         if self.screen != Screen::Devices {
             self.go_to(Screen::Devices);
         }
         self.video = None;
         self.picture = false;
-        if let Some((text, tone)) = message {
-            self.announcement = Some(text.into());
-            self.message = Some((text.into(), tone));
+        self.dirty = true;
+    }
+
+    /// What the user should know now. The app decides how long.
+    pub fn set_message(&mut self, message: Option<(&str, Tone)>) {
+        let is_same = match (&self.message, message) {
+            (Some((a, x)), Some((b, y))) => (a.as_str(), *x) == (b, y),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if is_same {
+            return;
         }
+        if let Some((text, _)) = message {
+            self.announcement = Some(text.into());
+        }
+        self.message = message.map(|(text, tone)| (text.into(), tone));
         self.dirty = true;
     }
 
@@ -285,7 +314,6 @@ impl Ui {
     pub fn show_connected(&mut self, host: &str) {
         self.go_to(Screen::Streaming { menu: false });
         self.host = host.into();
-        self.message = None;
         self.video = None;
         self.picture = false;
         self.announcement = Some(format!("Connected to {host}"));
@@ -399,7 +427,8 @@ impl Ui {
     }
 
     fn devices_layout(&self) -> DevicesLayout {
-        DevicesLayout::new(&self.area(), self.macs.len(), self.help_lines())
+        let dismiss = self.message.as_ref().is_some_and(|m| m.1 != Tone::Warning);
+        DevicesLayout::new(&self.area(), self.macs.len(), dismiss)
     }
 
     /// The Macs on screen, each with its place.
@@ -430,6 +459,7 @@ impl Ui {
                     }
                 }
                 out.extend(l.more.map(|r| (Button::More, r)));
+                out.extend(l.dismiss.map(|r| (Button::Dismiss, r)));
                 out
             }
             _ => match (self.card(), self.stream_layout()) {
@@ -488,13 +518,10 @@ impl Ui {
     pub fn press(&mut self, button: Button) -> Option<Action> {
         self.dirty = true;
         match (button, &self.screen) {
-            (Button::Mac(id), Screen::Devices) => {
-                self.message = None;
-                Some(Action::Connect(id))
-            }
+            (Button::Mac(id), Screen::Devices) => Some(Action::Connect(id)),
+            (Button::Dismiss, Screen::Devices) => Some(Action::Dismiss),
             (Button::Options(id), Screen::Devices) => {
                 let name = self.macs.iter().find(|m| m.id == id)?.name.clone();
-                self.message = None;
                 self.go_to(Screen::Forgetting(id));
                 self.announcement = Some(format!("Forget {name}?"));
                 self.host = name;
@@ -610,6 +637,7 @@ impl Ui {
             Screen::Devices => {
                 let l = self.devices_layout();
                 add("SideScreen".into(), l.title);
+                add(self.state_text(), l.subtitle);
                 for (mac, row) in self.visible_macs(&l) {
                     let action = if mac.status == Status::Available { ", button" } else { "" };
                     let (_, state) = status_text(mac);
@@ -621,7 +649,13 @@ impl Ui {
                 if let Some(r) = l.more {
                     add(Button::More.spoken(), r);
                 }
-                add(self.help().0, l.help);
+                if l.empty.is_some() {
+                    add(LOOKING.into(), l.empty.unwrap_or(l.help));
+                }
+                add(self.help().0.replace('\n', " "), l.help);
+                if let Some(r) = l.dismiss {
+                    add(Button::Dismiss.spoken(), r);
+                }
             }
             _ => {
                 if let Some((l, buttons)) = self.card() {
@@ -656,19 +690,35 @@ impl Ui {
         if let Some(m) = &self.message {
             return m.clone();
         }
-        let available = self.macs.iter().any(|m| m.status != Status::Disconnected);
-        let text = match (available, self.missing) {
-            (true, _) => "Tap your Mac to use this phone as its screen.",
-            (false, Missing::MacApp) => "The cable works. Open SideScreen on the Mac; it then stays in the menu bar.",
-            (false, Missing::Cable) => {
-                "Connect the Mac with a USB data cable and allow USB debugging when this phone asks. Your Mac then appears here."
+        let text = match (self.available(), self.missing) {
+            (1.., _) => "Tap your Mac to use this phone as its screen.".into(),
+            (0, Missing::MacApp) => "The cable works, but SideScreen does not answer on the Mac.\nOpen it there. It then stays in the menu bar.".into(),
+            // Next to a list there is less room.
+            (0, missing) if !self.macs.is_empty() => match missing {
+                Missing::Debugging => "USB debugging is off on this phone. Turn it on in the developer options.",
+                Missing::Cable => "This phone notices no USB cable. Connect it to the Mac.",
+                _ => "Open SideScreen on the Mac and connect it with a USB data cable. If this phone asks, tap Allow.",
+            }
+            .into(),
+            (0, missing) => {
+                let lead = match missing {
+                    Missing::Debugging => "USB debugging is off on this phone.",
+                    Missing::Cable => "This phone notices no USB cable.",
+                    _ => "No Mac was found yet. Please check:",
+                };
+                format!("{lead}\n{STEPS}")
             }
         };
-        (text.into(), Tone::Info)
+        (text, Tone::Info)
     }
 
-    fn help_lines(&self) -> usize {
-        4
+    fn available(&self) -> usize {
+        self.macs.iter().filter(|m| m.status != Status::Disconnected).count()
+    }
+
+    /// The connection and the search in one line.
+    fn state_text(&self) -> String {
+        if self.available() > 0 { "Not connected. Mac found." } else { "Not connected. Looking for a Mac." }.into()
     }
 
     fn waiting_text(&self) -> &'static str {
@@ -723,6 +773,7 @@ impl Button {
         match self {
             Button::Mac(_) | Button::Options(_) => "button".into(),
             Button::More => "More Macs, button".into(),
+            Button::Dismiss => "Dismiss this message, button".into(),
             Button::Matches => "Same number, button".into(),
             Button::Cancel => "Cancel, button".into(),
             Button::Forget => "Forget, button".into(),
@@ -733,6 +784,8 @@ impl Button {
         }
     }
 }
+
+const LOOKING: &str = "Looking for your Mac";
 
 /// So that a screen reader says each digit.
 fn spaced(number: &str) -> String {
@@ -758,7 +811,7 @@ mod tests {
     /// Everything `show_devices` is called with, at its longest.
     pub(crate) const MESSAGES: [&str; 12] = [
         "Disconnected.",
-        "Sita's MacBook Pro no longer trusts this phone. Tap its name to ask again.",
+        "Sita's MacBook Pro no longer trusts this phone. Connect again to ask it.",
         "Sita's MacBook Pro is showing its screen on another phone.",
         "The connection to Sita's MacBook Pro broke. Check the cable.",
         "The connection to the Mac is gone. Check the cable.",
@@ -812,7 +865,7 @@ mod tests {
 
     fn with_macs(n: u8) -> Ui {
         let mut u = phone();
-        u.set_macs(macs(n), Missing::Cable);
+        u.set_macs(macs(n), Missing::Unknown);
         u
     }
 
@@ -837,9 +890,9 @@ mod tests {
     fn nothing_is_shown_that_was_not_found() {
         let mut u = phone();
         assert!(u.controls().is_empty());
-        assert!(says(&u, "USB data cable"));
+        assert!(says(&u, "USB data cable") && says(&u, "Looking for a Mac"));
         u.set_macs(Vec::new(), Missing::MacApp);
-        assert!(says(&u, "Open SideScreen on the Mac"));
+        assert!(says(&u, "Open it there"));
     }
 
     #[test]
@@ -852,7 +905,7 @@ mod tests {
             (Status::Disconnected, true, "MacBook, Disconnected"),
         ] {
             let mut u = phone();
-            u.set_macs(vec![Mac { id: [1; 32], name: "MacBook".into(), status, trusted }], Missing::Cable);
+            u.set_macs(vec![Mac { id: [1; 32], name: "MacBook".into(), status, trusted }], Missing::Unknown);
             assert!(u.nodes().iter().any(|n| n.label == text), "{:?}", u.nodes());
         }
     }
@@ -904,18 +957,58 @@ mod tests {
         assert_eq!(tap(&mut u, Button::Forget), Some(Action::Forget([1; 32])));
         assert_eq!(u.screen, Screen::Devices);
         // There is nothing to forget about a Mac that is not trusted.
-        u.set_macs(vec![Mac { trusted: false, ..macs(1).remove(0) }], Missing::Cable);
+        u.set_macs(vec![Mac { trusted: false, ..macs(1).remove(0) }], Missing::Unknown);
         assert_eq!(u.position_of(Button::Options([0; 32])), None);
     }
 
     #[test]
-    fn a_message_stays_until_the_next_action() {
+    fn a_message_stays_until_the_app_takes_it_away() {
         let mut u = with_macs(1);
-        u.show_devices(Some(("Something is wrong.", Tone::Error)));
-        u.set_macs(macs(2), Missing::Cable);
+        u.set_message(Some(("Something is wrong.", Tone::Error)));
+        assert_eq!(u.take_announcement().as_deref(), Some("Something is wrong."));
+        u.set_macs(macs(2), Missing::Unknown);
+        u.set_message(Some(("Something is wrong.", Tone::Error)));
+        assert_eq!(u.take_announcement(), None, "said once");
         assert!(says(&u, "Something is wrong."));
-        tap(&mut u, Button::Mac([0; 32]));
-        assert!(!says(&u, "Something is wrong."));
+        assert_eq!(tap(&mut u, Button::Dismiss), Some(Action::Dismiss));
+        u.set_message(Some(("Something else.", Tone::Error)));
+        assert!(says(&u, "Something else.") && !says(&u, "Something is wrong."));
+        u.set_message(None);
+        assert!(says(&u, "Tap your Mac") && u.position_of(Button::Dismiss).is_none());
+        u.set_message(Some(("Not secure.", Tone::Warning)));
+        assert!(says(&u, "Not secure.") && u.position_of(Button::Dismiss).is_none(), "a warning cannot be dismissed");
+    }
+
+    /// The first screen explains every step, starting with the Mac app, and
+    /// blames the cable only if the phone notices none.
+    #[test]
+    fn without_a_mac_every_step_is_explained_honestly() {
+        for missing in [Missing::Debugging, Missing::Cable, Missing::Unknown] {
+            let mut u = phone();
+            u.set_macs(Vec::new(), missing);
+            let (help, tone) = u.help();
+            assert_eq!(tone, Tone::Info);
+            let steps = ["1. Open SideScreen on the Mac", "2. Connect", "USB data cable", "3. Turn on USB debugging", "4. Tap Allow", "5. Wait until your Mac appears"];
+            let places: Vec<_> = steps.iter().map(|s| help.find(s).unwrap_or_else(|| panic!("{s:?} is missing: {help}"))).collect();
+            assert!(places.is_sorted(), "{help}");
+        }
+        let help = |missing, n: usize| {
+            let mut u = phone();
+            u.set_macs((0..n).map(|i| mac(i as u8, "MacBook", Status::Disconnected)).collect(), missing);
+            u.help().0
+        };
+        for n in [0, 2] {
+            for missing in [Missing::Debugging, Missing::Unknown, Missing::MacApp] {
+                assert!(!help(missing, n).contains("no USB cable"), "{missing:?}");
+            }
+            assert!(help(Missing::Cable, n).contains("notices no USB cable"));
+            assert!(help(Missing::Debugging, n).contains("USB debugging is off"));
+            assert!(help(Missing::MacApp, n).contains("The cable works") && help(Missing::MacApp, n).contains("Open it there"));
+            for missing in [Missing::Debugging, Missing::Cable, Missing::Unknown, Missing::MacApp] {
+                let text = help(missing, n).to_lowercase();
+                assert!(!["wi-fi", "wifi", "wireless", "network"].iter().any(|w| text.contains(w)), "{text}");
+            }
+        }
     }
 
     /// The list can change at any moment, also under the finger.
@@ -924,7 +1017,7 @@ mod tests {
         let mut u = with_macs(2);
         let (x, y) = u.position_of(Button::Mac([0; 32])).unwrap();
         u.touch(Touch::Down, x, y);
-        u.set_macs(vec![mac(7, "Another Mac", Status::Available)], Missing::Cable);
+        u.set_macs(vec![mac(7, "Another Mac", Status::Available)], Missing::Unknown);
         assert_eq!(u.touch(Touch::Up, x, y), None);
     }
 
@@ -932,7 +1025,7 @@ mod tests {
     fn long_lists_have_pages() {
         for (size, metrics) in screens() {
             let mut u = sized(size, metrics);
-            u.set_macs(macs(9), Missing::Cable);
+            u.set_macs(macs(9), Missing::Unknown);
             let mut seen = std::collections::HashSet::new();
             for _ in 0..12 {
                 seen.extend(u.controls().into_iter().filter_map(|(b, _)| if let Button::Mac(id) = b { Some(id[0]) } else { None }));
@@ -983,7 +1076,8 @@ mod tests {
     fn everything_can_be_reached_with_arrow_keys() {
         for (size, metrics) in screens() {
             let mut u = sized(size, metrics);
-            u.set_macs(macs(9), Missing::Cable);
+            u.set_macs(macs(9), Missing::Unknown);
+            u.set_message(Some(("Message.", Tone::Error)));
             let all = u.controls().len();
             let mut seen = std::collections::HashSet::new();
             let mut queue = vec![None];
@@ -1010,12 +1104,14 @@ mod tests {
             let what = format!("{size:?} {metrics:?}");
             let area = Area::new(size, &metrics);
             let mut u = sized(size, metrics);
-            for n in [0, 1, 2, 9] {
-                u.set_macs(macs(n), Missing::Cable);
+            for (n, message) in [0, 1, 2, 9].into_iter().flat_map(|n| [(n, None), (n, Some(("Message.", Tone::Info)))]) {
+                u.set_macs(macs(n), Missing::Unknown);
+                u.set_message(message);
                 let l = u.devices_layout();
                 let mut all: Vec<Rect> = l.rows.iter().map(|r| r.panel).collect();
                 all.extend([l.title, l.subtitle, l.help]);
                 all.extend(l.more);
+                all.extend(l.dismiss);
                 all.extend(l.empty);
                 check(&all, &area, &format!("{n} Macs, {what}"));
                 for r in &l.rows {
@@ -1051,19 +1147,22 @@ mod tests {
     #[test]
     fn a_screen_reader_hears_every_control_and_change() {
         let mut u = phone();
-        u.set_macs(macs(2), Missing::Cable);
+        u.set_macs(macs(2), Missing::Unknown);
         assert_eq!(u.take_announcement().as_deref(), Some("Sita's MacBook Pro 0 is available"));
         assert_eq!(u.take_announcement(), None);
         u.show_number("MacBook", "123456");
         assert!(u.take_announcement().unwrap().contains("1 2 3 4 5 6"));
-        u.show_devices(Some(("Refused.", Tone::Error)));
+        u.show_devices();
+        u.set_message(Some(("Refused.", Tone::Error)));
         assert_eq!(u.take_announcement().as_deref(), Some("Refused."));
         u.show_connected("Test Mac");
         assert_eq!(u.take_announcement().as_deref(), Some("Connected to Test Mac"));
         u.show_reconnecting();
         assert!(u.take_announcement().unwrap().contains("Reconnecting"));
         // Every control has a node in the same place.
-        for u in [u, with_macs(9)] {
+        let mut many = with_macs(9);
+        many.set_message(Some(("Message.", Tone::Error)));
+        for u in [u, many] {
             for (b, r) in u.controls() {
                 assert!(u.nodes().iter().any(|n| n.rect == r), "{b:?}");
             }

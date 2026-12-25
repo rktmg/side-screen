@@ -54,11 +54,62 @@ pub enum Phase {
     Connected,
 }
 
+/// How much a message matters, and with that how long it stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Good to know. Stays until the user does something, or a Mac appears.
+    Info,
+    /// Something does not work. Goes away as soon as it works again.
+    Problem,
+    /// About trust or security. Only what settles the matter takes it away: a new
+    /// attempt by the user, or trust. It cannot be dismissed.
+    Security,
+}
+
 /// Something to tell the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub text: String,
-    pub is_error: bool,
+    pub kind: Kind,
+    /// It is no longer true after that.
+    until: Option<Instant>,
+}
+
+/// What the phone itself knows about the cable. Without a Mac at the other end
+/// that is all there is; everything else would be a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usb {
+    /// USB debugging is switched on in the phone's settings.
+    pub debugging: Option<bool>,
+    /// The phone gets power through a cable, from whatever is at the other end.
+    pub power: Option<bool>,
+}
+
+/// Why there is no Mac, as far as the phone can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// USB debugging is off, so nothing else can work.
+    Debugging,
+    /// There is no cable at all.
+    Cable,
+    /// Nothing came through the cable. SideScreen may not be open on the Mac, it
+    /// may find no adb there, or the question on this phone was not answered with
+    /// Allow. The phone cannot tell these apart, but the Mac's window can.
+    Mac,
+    /// The way to the Mac exists, but SideScreen does not answer there.
+    Answer,
+}
+
+impl Missing {
+    /// `last`: how the last attempt to connect ended.
+    pub fn after(last: Problem, usb: Usb) -> Self {
+        match usb {
+            _ if last == Problem::NoAnswer => Self::Answer,
+            Usb { debugging: Some(false), .. } => Self::Debugging,
+            Usb { power: Some(false), .. } => Self::Cable,
+            _ => Self::Mac,
+        }
+    }
 }
 
 struct Here {
@@ -90,21 +141,56 @@ pub struct Macs {
     /// An attempt at trust is under way.
     asking: bool,
     throttle: Throttle,
+    /// Stays here until it is settled, so that the screen can be left and shown
+    /// again without losing it.
     notice: Option<Notice>,
+    /// The user has read this and does not want to see it again and again.
+    dismissed: Option<String>,
 }
 
 impl Macs {
     pub fn new(trusted: Arc<TrustStore>) -> Self {
-        Self { trusted, here: None, intent: Intent::Nothing, connected: false, may_ask: false, asking: false, throttle: Throttle::default(), notice: None }
+        Self { trusted, here: None, intent: Intent::Nothing, connected: false, may_ask: false, asking: false, throttle: Throttle::default(), notice: None, dismissed: None }
     }
 
-    fn tell(&mut self, text: impl Into<String>, is_error: bool) {
-        self.notice = Some(Notice { text: text.into(), is_error });
+    fn tell(&mut self, text: impl Into<String>, kind: Kind) {
+        let text = text.into();
+        let is = |k| self.notice.as_ref().is_some_and(|n| n.kind == k);
+        // Nothing less important hides a warning, and what the user has dismissed
+        // comes back only after something else has happened.
+        if (is(Kind::Security) && kind != Kind::Security) || self.dismissed.as_ref() == Some(&text) {
+            return;
+        }
+        self.dismissed = None;
+        self.notice = Some(Notice { text, kind, until: None });
     }
 
-    /// The newest message for the user, once.
-    pub fn take_notice(&mut self) -> Option<Notice> {
-        self.notice.take()
+    /// The message that is true now.
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    /// Tell the user something harmless, such as the result of a button.
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.tell(text, Kind::Info);
+    }
+
+    /// The user has read the message. A warning stays.
+    pub fn dismiss(&mut self) {
+        if self.notice.as_ref().is_some_and(|n| n.kind != Kind::Security) {
+            self.dismissed = self.notice.take().map(|n| n.text);
+        }
+    }
+
+    /// Whatever did not work, works now.
+    fn solved(&mut self) {
+        self.dismissed = None;
+        self.notice.take_if(|n| n.kind == Kind::Problem);
+    }
+
+    fn all_is_well(&mut self) {
+        self.dismissed = None;
+        self.notice = None;
     }
 
     pub fn phase(&self) -> Phase {
@@ -156,6 +242,11 @@ impl Macs {
 
     /// A connection to a Mac exists now.
     pub fn found(&mut self, key: PublicKey, host: HostInfo) -> Do {
+        if self.here.as_ref().is_none_or(|h| h.key != key) {
+            // Whatever was said about the time before is over.
+            self.dismissed = None;
+            self.notice.take_if(|n| n.kind != Kind::Security);
+        }
         self.here = Some(Here { key, host, renewed_by: None, started: false });
         self.proceed()
     }
@@ -163,12 +254,16 @@ impl Macs {
     /// The Mac's name or state changed.
     pub fn changed(&mut self, host: HostInfo) -> Do {
         let Some(h) = &mut self.here else { return Do::Nothing };
-        h.host = host;
+        let is_free = std::mem::replace(&mut h.host, host).busy && !h.host.busy;
+        if is_free {
+            self.solved();
+        }
         self.proceed()
     }
 
     /// Both users confirmed the number, and the Mac has been saved.
     pub fn trusted(&mut self) -> Do {
+        self.all_is_well();
         self.proceed()
     }
 
@@ -177,7 +272,7 @@ impl Macs {
         self.asking &= attempted;
         self.stop_asking(now);
         self.intent = Intent::Nothing;
-        self.tell(why, true);
+        self.tell(why, Kind::Security);
     }
 
     /// Whatever ended it: without trust, the next attempt has to wait. Returns
@@ -193,6 +288,7 @@ impl Macs {
 
     /// The picture is coming.
     pub fn streaming(&mut self) {
+        self.all_is_well();
         self.connected = true;
         if let Some(h) = &self.here {
             self.intent = Intent::Connect(h.key);
@@ -221,7 +317,7 @@ impl Macs {
             if !self.asking {
                 h.started = false;
                 self.intent = Intent::Nothing;
-                self.tell(format!("{name} no longer trusts this phone. Tap its name to ask again."), true);
+                self.tell(format!("{name} no longer trusts this phone. Connect again to ask it."), Kind::Security);
             }
             return Do::Nothing; // or the numbers are still being compared
         }
@@ -233,7 +329,7 @@ impl Macs {
             h.started = false;
             if !reconnecting {
                 self.intent = Intent::Nothing;
-                self.tell(format!("{name} is showing its screen on another phone."), true);
+                self.tell(format!("{name} is showing its screen on another phone."), Kind::Problem);
             }
             return Do::Nothing;
         }
@@ -251,8 +347,8 @@ impl Macs {
             // Nothing new while there was no connection anyway.
             Err(f) if self.here.is_none() || matches!(f.problem, Problem::NoCable | Problem::NoAnswer) => {
                 self.here = None;
-                if let (Problem::Other, Intent::Nothing) = (f.problem, self.intent) {
-                    self.tell(f.to_string(), true);
+                if let (Problem::Other | Problem::Insecure, Intent::Nothing) = (f.problem, self.intent) {
+                    self.tell(f.to_string(), kind(f));
                 }
                 return self.tick(now);
             }
@@ -264,17 +360,17 @@ impl Macs {
                 self.intent = Intent::Reconnect(k, now + RECONNECT_FOR);
             }
             (Err(f), Intent::Reconnect(..)) if f.problem == Problem::Lost => {}
-            (Err(f), Intent::Connect(_)) if f.problem == Problem::Lost => {
+            (Err(f), Intent::Connect(_) | Intent::Nothing) if f.problem == Problem::Lost => {
                 self.intent = Intent::Nothing;
-                self.tell(format!("The connection to {name} broke. Check the cable."), true);
+                self.tell(format!("The connection to {name} broke. Check the cable."), Kind::Problem);
             }
             (Err(f), _) => {
                 self.intent = Intent::Nothing;
-                self.tell(f.to_string(), true);
+                self.tell(f.to_string(), kind(f));
             }
             (Ok(()), _) if was_connected || was_asking => {
                 self.intent = Intent::Nothing;
-                self.tell(format!("{name} ended the connection."), was_asking);
+                self.tell(format!("{name} ended the connection."), if was_asking { Kind::Problem } else { Kind::Info });
             }
             (Ok(()), _) => {} // renewed; a tap in the meantime still counts
         }
@@ -291,17 +387,20 @@ impl Macs {
 
     /// Give up what has taken too long.
     pub fn tick(&mut self, now: Instant) {
+        if self.notice.as_ref().and_then(|n| n.until).is_some_and(|t| now >= t) {
+            self.notice = None;
+        }
         if self.here.as_ref().and_then(|h| h.renewed_by).is_some_and(|t| now >= t) {
             self.here = None;
         }
         match self.intent {
             Intent::Reconnect(_, until) if now >= until => {
                 self.intent = Intent::Nothing;
-                self.tell("The connection to the Mac is gone. Check the cable.", true);
+                self.tell("The connection to the Mac is gone. Check the cable.", Kind::Problem);
             }
             Intent::Connect(_) if self.here.is_none() && !self.connected => {
                 self.intent = Intent::Nothing;
-                self.tell("The Mac is not connected any more. Check the cable.", true);
+                self.tell("The Mac is not connected any more. Check the cable.", Kind::Problem);
             }
             _ => {}
         }
@@ -311,21 +410,29 @@ impl Macs {
     pub fn deadline(&self) -> Option<Instant> {
         let renewal = self.here.as_ref().and_then(|h| h.renewed_by);
         let reconnect = if let Intent::Reconnect(_, t) = self.intent { Some(t) } else { None };
-        renewal.into_iter().chain(reconnect).min()
+        let notice = self.notice.as_ref().and_then(|n| n.until);
+        renewal.into_iter().chain(reconnect).chain(notice).min()
     }
 
     // ── What the user does ────────────────────────────────────────────────
 
     /// A tap on a Mac in the list.
     pub fn tap(&mut self, key: &PublicKey, now: Instant) -> Do {
+        self.dismissed = None;
         let mutual = self.trust_is_mutual();
         match &self.here {
             Some(h) if h.key == *key => {
+                // A new attempt: whatever was wrong before is told again if it
+                // still is.
+                self.notice = None;
                 let ready = h.renewed_by.is_none();
                 if !mutual {
                     if let Some(wait) = self.throttle.wait(now) {
                         let seconds = wait.as_secs() + 1;
-                        self.tell(format!("The last attempt did not succeed. Try again in {seconds} seconds."), true);
+                        self.tell(format!("The last attempt did not succeed. Try again in {seconds} seconds."), Kind::Problem);
+                        if let Some(n) = &mut self.notice {
+                            n.until = Some(now + wait);
+                        }
                         return Do::Nothing;
                     }
                 }
@@ -335,7 +442,7 @@ impl Macs {
                 if ready { self.proceed() } else { Do::Nothing }
             }
             _ => {
-                self.tell("This Mac is not connected. Plug in its USB cable.", false);
+                self.tell("This Mac is not connected. Plug in its USB cable.", Kind::Problem);
                 Do::Nothing
             }
         }
@@ -356,9 +463,13 @@ impl Macs {
     /// Remove a Mac from the trusted ones. It asks again next time.
     pub fn forget(&mut self, key: &PublicKey) {
         if let Err(e) = self.trusted.revoke(key) {
-            self.tell(e.to_string(), true);
+            self.tell(e.to_string(), Kind::Security);
         }
     }
+}
+
+fn kind(f: &Failure) -> Kind {
+    if f.problem == Problem::Insecure { Kind::Security } else { Kind::Problem }
 }
 
 #[cfg(test)]
@@ -401,7 +512,7 @@ mod tests {
         let mut m = macs(&[]);
         assert!(m.entries().is_empty());
         m.gone(&fail(Problem::NoCable), Instant::now());
-        assert!(m.entries().is_empty() && m.take_notice().is_none(), "no cable is not an error");
+        assert!(m.entries().is_empty() && m.notice().is_none(), "no cable is not an error");
         m.found(A, host("Ram's MacBook Pro", false));
         assert_eq!(list(&m), [("Ram's MacBook Pro".into(), Status::Available, false)]);
         m.gone(&fail(Problem::Lost), Instant::now());
@@ -416,7 +527,7 @@ mod tests {
         assert_eq!(list(&m)[0], ("Studio renamed".into(), Status::Available, true));
         assert_eq!(list(&m)[1], ("Air".into(), Status::Disconnected, true));
         assert_eq!(m.tap(&A, Instant::now()), Do::Nothing);
-        assert!(m.take_notice().unwrap().text.contains("not connected"));
+        assert!(m.notice().unwrap().text.contains("not connected"));
         assert_eq!(m.phase(), Phase::List);
         m.forget(&A);
         assert_eq!(m.entries().len(), 1);
@@ -446,12 +557,12 @@ mod tests {
         m.tap(&A, now);
         m.trust_failed("The Mac did not allow this phone.", true, now);
         assert_eq!(m.phase(), Phase::List);
-        assert!(m.take_notice().unwrap().is_error);
+        assert_eq!(m.notice().unwrap().kind, Kind::Security);
         m.gone(&Ok(()), now);
-        assert_eq!(m.take_notice(), None, "the reason stays on the screen");
+        assert_eq!(m.notice().unwrap().text, "The Mac did not allow this phone.", "the reason stays on the screen");
         assert_eq!(m.found(A, host("MacBook", false)), Do::Nothing, "nothing is asked without a tap");
         assert_eq!(m.tap(&A, now + 4 * S), Do::Nothing);
-        assert!(m.take_notice().unwrap().text.contains("Try again in 2 seconds"));
+        assert!(m.notice().unwrap().text.contains("Try again in 2 seconds"));
         assert_eq!(m.phase(), Phase::List);
         assert_eq!(m.tap(&A, now + 5 * S), Do::RequestTrust, "can be tried again");
     }
@@ -493,7 +604,7 @@ mod tests {
         assert_eq!(m.tap(&A, now), Do::Nothing);
         assert_eq!(m.found(A, host("MacBook", false)), Do::Nothing);
         assert_eq!(m.phase(), Phase::List);
-        assert!(m.take_notice().unwrap().text.contains("no longer trusts"));
+        assert!(m.notice().unwrap().text.contains("no longer trusts"));
     }
 
     #[test]
@@ -536,7 +647,7 @@ mod tests {
         assert_eq!(m.phase(), Phase::Reconnecting, "another Mac does not end it");
         assert_eq!(m.found(A, host("MacBook", true)), Do::Start);
         m.streaming();
-        assert_eq!((m.phase(), m.take_notice()), (Phase::Connected, None));
+        assert_eq!((m.phase(), m.notice()), (Phase::Connected, None));
     }
 
     #[test]
@@ -556,7 +667,7 @@ mod tests {
         assert_eq!(m.deadline(), Some(now + RECONNECT_FOR));
         m.tick(now + RECONNECT_FOR);
         assert_eq!(m.phase(), Phase::List);
-        assert!(m.take_notice().unwrap().is_error);
+        assert_eq!(m.notice().unwrap().kind, Kind::Problem);
         assert_eq!(m.found(A, host("MacBook", true)), Do::Nothing);
     }
 
@@ -566,7 +677,7 @@ mod tests {
         m.gone(&fail(Problem::Lost), now);
         assert_eq!(m.found(A, host("MacBook", false)), Do::Nothing);
         assert_eq!(m.phase(), Phase::List);
-        assert!(m.take_notice().unwrap().text.contains("no longer trusts"));
+        assert!(m.notice().unwrap().text.contains("no longer trusts"));
         assert_eq!(m.tap(&A, Instant::now()), Do::RequestTrust);
     }
 
@@ -593,7 +704,7 @@ mod tests {
         m.tap(&A, Instant::now());
         m.tick(now + RENEWAL);
         assert_eq!(m.phase(), Phase::List);
-        assert!(m.take_notice().is_some());
+        assert!(m.notice().is_some());
         assert_eq!(list(&m)[0].1, Status::Disconnected);
     }
 
@@ -602,7 +713,7 @@ mod tests {
         let (mut m, now) = connected();
         m.gone(&Ok(()), now);
         assert_eq!(m.phase(), Phase::List);
-        assert!(!m.take_notice().unwrap().is_error);
+        assert_eq!(m.notice().unwrap().kind, Kind::Info);
     }
 
     #[test]
@@ -610,7 +721,7 @@ mod tests {
         let mut m = macs(&[(A, "MacBook")]);
         m.found(A, HostInfo { busy: true, ..host("MacBook", true) });
         assert_eq!(m.tap(&A, Instant::now()), Do::Nothing);
-        assert!(m.take_notice().unwrap().text.contains("another phone"));
+        assert!(m.notice().unwrap().text.contains("another phone"));
         assert_eq!(m.phase(), Phase::List);
         // It became busy between the tap and the request.
         assert_eq!(m.changed(host("MacBook", true)), Do::Nothing);
@@ -625,6 +736,153 @@ mod tests {
     fn an_unusable_mac_app_is_explained() {
         let mut m = macs(&[]);
         m.gone(&fail(Problem::Other), Instant::now());
-        assert_eq!(m.take_notice().unwrap().text, "reason");
+        assert_eq!(m.notice().unwrap().text, "reason");
+    }
+
+    fn text(m: &Macs) -> Option<&str> {
+        m.notice().map(|n| n.text.as_str())
+    }
+
+    #[test]
+    fn a_problem_disappears_once_it_is_solved() {
+        // The cable was pulled while nothing was going on.
+        let (mut m, now) = (macs(&[(A, "MacBook")]), Instant::now());
+        m.found(A, host("MacBook", true));
+        m.gone(&fail(Problem::Lost), now);
+        assert_eq!(text(&m), Some("The connection to MacBook broke. Check the cable."));
+        m.gone(&fail(Problem::NoCable), now + S);
+        assert!(m.notice().is_some(), "still true");
+        m.found(A, host("MacBook", true));
+        assert_eq!(text(&m), None, "the Mac is back");
+
+        // Reconnecting took too long, but later the Mac comes back.
+        let (mut m, now) = connected();
+        m.gone(&fail(Problem::Lost), now);
+        m.tick(now + RECONNECT_FOR);
+        assert!(m.notice().is_some());
+        m.found(A, host("MacBook", true));
+        assert_eq!(text(&m), None);
+
+        // Another phone was using it.
+        let mut m = macs(&[(A, "MacBook")]);
+        m.found(A, HostInfo { busy: true, ..host("MacBook", true) });
+        m.tap(&A, now);
+        assert!(text(&m).unwrap().contains("another phone"));
+        m.changed(host("MacBook", true));
+        assert_eq!(text(&m), None);
+
+        // The user disconnected, and later another Mac is there.
+        let (mut m, now) = connected();
+        m.stop(now);
+        m.say("Disconnected.");
+        m.found(A, host("MacBook", true));
+        assert!(m.notice().is_some(), "the same connection, renewed");
+        m.found(B, host("Other", true));
+        assert_eq!(text(&m), None);
+
+        // Different versions, until one of the apps was updated.
+        let mut m = macs(&[]);
+        m.gone(&fail(Problem::Other), now);
+        m.gone(&fail(Problem::Other), now + S);
+        assert_eq!(text(&m), Some("reason"));
+        m.found(A, host("MacBook", false));
+        assert_eq!(text(&m), None);
+    }
+
+    #[test]
+    fn a_warning_stays_until_the_matter_is_settled() {
+        let refused = || {
+            let (mut m, now) = (macs(&[]), Instant::now());
+            m.found(A, host("MacBook", false));
+            m.tap(&A, now);
+            m.trust_failed("The Mac did not allow this phone.", true, now);
+            m.gone(&Ok(()), now);
+            (m, now)
+        };
+        let (mut m, now) = refused();
+        // Not by itself, not by a lesser message, and not by dismissing it.
+        m.found(A, host("MacBook", false));
+        m.gone(&fail(Problem::Lost), now + S);
+        m.gone(&fail(Problem::NoCable), now + 2 * S);
+        m.found(A, host("MacBook", false));
+        m.tap(&B, now + 3 * S);
+        m.say("Something harmless.");
+        m.dismiss();
+        assert_eq!(text(&m), Some("The Mac did not allow this phone."));
+        // A new attempt, and trust, settle it.
+        assert_eq!(m.tap(&A, now + 6 * S), Do::RequestTrust);
+        assert_eq!(text(&m), None);
+
+        for problem in [Problem::Insecure, Problem::Other] {
+            let mut m = macs(&[]);
+            m.gone(&fail(problem), now);
+            m.found(A, host("MacBook", false));
+            assert_eq!(m.notice().is_some(), problem == Problem::Insecure, "{problem:?}");
+        }
+        let (mut m, _) = refused();
+        m.trusted.trust(A, "MacBook", Admission::random()).unwrap();
+        m.trusted();
+        assert_eq!(text(&m), None);
+    }
+
+    #[test]
+    fn a_new_message_replaces_the_old_one() {
+        let (mut m, now) = (macs(&[]), Instant::now());
+        m.gone(&fail(Problem::Other), now);
+        m.gone(&Err(Failure::new(Problem::Other, "another reason")), now);
+        assert_eq!(text(&m), Some("another reason"));
+        m.gone(&Err(Failure::new(Problem::Insecure, "not secure")), now);
+        assert_eq!(text(&m), Some("not secure"));
+    }
+
+    #[test]
+    fn a_dismissed_message_needs_a_new_event_to_come_back() {
+        let (mut m, now) = (macs(&[]), Instant::now());
+        m.gone(&fail(Problem::Other), now);
+        m.dismiss();
+        // The app tries again every second, with the same result.
+        for i in 1..5 {
+            m.gone(&fail(Problem::Other), now + i * S);
+            assert_eq!(text(&m), None);
+        }
+        m.gone(&Err(Failure::new(Problem::Other, "another reason")), now);
+        assert_eq!(text(&m), Some("another reason"));
+        m.dismiss();
+        m.found(A, host("MacBook", false));
+        m.gone(&fail(Problem::Lost), now);
+        m.gone(&Err(Failure::new(Problem::Other, "another reason")), now);
+        assert_eq!(text(&m), Some("another reason"), "it worked in between");
+    }
+
+    #[test]
+    fn a_message_with_a_time_in_it_ends_with_that_time() {
+        let (mut m, now) = (macs(&[]), Instant::now());
+        m.found(A, host("MacBook", false));
+        m.tap(&A, now);
+        m.trust_failed("Refused.", true, now);
+        m.tap(&A, now + S);
+        assert!(text(&m).unwrap().contains("Try again in 5 seconds"), "{:?}", text(&m));
+        let end = m.deadline().unwrap();
+        assert!(end > now + 4 * S && end <= now + 6 * S);
+        m.tick(end);
+        assert_eq!(text(&m), None);
+        assert_eq!(m.tap(&A, end), Do::RequestTrust);
+    }
+
+    /// The phone says no more than it knows.
+    #[test]
+    fn what_is_missing_is_never_a_guess() {
+        let all = [None, Some(false), Some(true)];
+        for (debugging, power) in all.into_iter().flat_map(|d| all.map(|p| (d, p))) {
+            let usb = Usb { debugging, power };
+            assert_eq!(Missing::after(Problem::NoAnswer, usb), Missing::Answer, "the way to the Mac exists: {usb:?}");
+            let missing = Missing::after(Problem::NoCable, usb);
+            assert_eq!(missing == Missing::Debugging, debugging == Some(false), "{usb:?}");
+            assert_eq!(missing == Missing::Cable, debugging != Some(false) && power == Some(false), "{usb:?}");
+        }
+        // These look the same to the phone: the Mac app is not open, adb is
+        // missing on the Mac, or the question on the phone waits or was refused.
+        let usb = Usb { debugging: Some(true), power: Some(true) };
+        assert_eq!(Missing::after(Problem::NoCable, usb), Missing::Mac);
     }
 }

@@ -13,7 +13,7 @@ use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT};
 use sidescreen_security::trust::Comparison;
 use sidescreen_security::{Identity, Kept, PublicKey, TrustStore};
 use sidescreen_session::client::{self, connect, Cancel, Failure, HostInfo, Me, Problem, Remote};
-use sidescreen_session::discovery::{self, Do, Macs, Phase};
+use sidescreen_session::discovery::{self, Do, Kind, Macs, Phase, Usb};
 use sidescreen_ui::{Action, Back, Canvas, Direction, Font, Mac, Missing, Rect, Screen, Status, Tone, Touch, Ui};
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -73,7 +73,9 @@ struct App {
     me: Arc<Me>,
     trusted: Arc<TrustStore>,
     macs: Macs,
-    missing: Missing,
+    /// How the last connection or attempt ended.
+    last_end: Problem,
+    usb: Usb,
     /// What the number on the screen stands for.
     comparison: Option<Comparison>,
     link: Option<Link>,
@@ -133,7 +135,8 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         me: Arc::new(me),
         macs: Macs::new(Arc::clone(&trusted)),
         trusted,
-        missing: Missing::Cable,
+        last_end: Problem::NoCable,
+        usb: glue.usb(),
         comparison: None,
         link: None,
         look_at: Instant::now(),
@@ -161,10 +164,15 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
             break;
         };
         app.set_environment(glue.environment());
+        app.set_usb(glue.usb());
         if !queue.is_null() {
             app.read_input(queue);
         }
         while let Ok((link, event)) = rx.try_recv() {
+            // Without a Mac, what the phone knows about the cable may help.
+            if matches!(event, Event::Ended(Err(_))) && app.is_visible() {
+                glue.ask_usb();
+            }
             app.on_event(link, event);
         }
         app.look_after_link();
@@ -258,6 +266,13 @@ impl App {
             info!("Display density {} text {} insets {:?} screen reader {}", m.density, m.font_scale, m.insets, new.screen_reader);
             self.environment = new;
             self.ui.set_metrics(m);
+        }
+    }
+
+    fn set_usb(&mut self, new: Usb) {
+        if new != self.usb {
+            info!("USB debugging {:?}, power {:?}", new.debugging, new.power);
+            self.usb = new;
         }
     }
 
@@ -466,10 +481,7 @@ impl App {
             Event::Ended(result) => {
                 self.link = None;
                 self.look_at = Instant::now() + if result.is_ok() { RENEW } else { LOOK_AGAIN };
-                self.missing = match &result {
-                    Err(f) if f.problem == Problem::NoAnswer => Missing::MacApp,
-                    _ => Missing::Cable,
-                };
+                self.last_end = result.as_ref().map_or_else(|f| f.problem, |()| Problem::NoAnswer);
                 self.connection_gone();
                 self.macs.gone(&result, Instant::now());
                 if self.macs.phase() == Phase::Reconnecting {
@@ -504,15 +516,18 @@ impl App {
                 discovery::Status::Disconnected => Status::Disconnected,
             },
         });
-        self.ui.set_macs(macs.collect(), self.missing);
+        self.ui.set_macs(macs.collect(), match discovery::Missing::after(self.last_end, self.usb) {
+            discovery::Missing::Debugging => Missing::Debugging,
+            discovery::Missing::Cable => Missing::Cable,
+            discovery::Missing::Mac => Missing::Unknown,
+            discovery::Missing::Answer => Missing::MacApp,
+        });
 
-        let notice = self.macs.take_notice();
         let phase = self.macs.phase();
         match phase {
             Phase::List => {
-                let notice = notice.as_ref().map(|n| (n.text.as_str(), if n.is_error { Tone::Error } else { Tone::Info }));
-                if notice.is_some() || !matches!(self.ui.screen, Screen::Devices | Screen::Forgetting(_)) {
-                    self.ui.show_devices(notice);
+                if !matches!(self.ui.screen, Screen::Devices | Screen::Forgetting(_)) {
+                    self.ui.show_devices();
                 }
             }
             Phase::Connecting if matches!(self.ui.screen, Screen::Comparing { .. }) => {}
@@ -521,6 +536,14 @@ impl App {
             Phase::Connected if matches!(self.ui.screen, Screen::Streaming { .. }) => {}
             Phase::Connected => self.ui.show_connected(&self.macs.name()),
         }
+        self.ui.set_message(self.macs.notice().map(|n| {
+            let tone = match n.kind {
+                Kind::Info => Tone::Info,
+                Kind::Problem => Tone::Error,
+                Kind::Security => Tone::Warning,
+            };
+            (n.text.as_str(), tone)
+        }));
         let keep_on = matches!(phase, Phase::Connected | Phase::Reconnecting);
         if keep_on != self.screen_kept_on {
             self.screen_kept_on = keep_on;
@@ -540,6 +563,7 @@ impl App {
                 let next = self.macs.tap(&PublicKey(id), Instant::now());
                 self.perform(next);
             }
+            Some(Action::Dismiss) => self.macs.dismiss(),
             Some(Action::Confirm(number)) => {
                 // Only for the number that the user has just looked at.
                 let seen = self.comparison.take().filter(|c| c.number() == number);
@@ -557,7 +581,7 @@ impl App {
             Some(Action::Disconnect) => {
                 info!("Disconnecting");
                 self.close_link();
-                self.ui.show_devices(Some(("Disconnected.", Tone::Info)));
+                self.macs.say("Disconnected.");
             }
             None => {}
         }

@@ -2,7 +2,7 @@
 
 use crate::canvas::{rgb, wrap, Align, Canvas, Color, Rect};
 use crate::layout::{Area, DevicesLayout, StreamLayout};
-use crate::{status_text, Button, Font, Screen, Status, Tone, Ui};
+use crate::{status_text, Button, Font, Screen, Status, Tone, Ui, LOOKING};
 
 const BACKGROUND: Color = rgb(0x0f172a);
 const PANEL: Color = rgb(0x1e293b);
@@ -54,16 +54,19 @@ impl Painter<'_> {
     }
 
     /// Several lines from the top of `r`, or in its middle if they are
-    /// centered; smaller if there is too much text.
+    /// centered; smaller if there is too much text. If it has several parts,
+    /// the first one stands out.
     fn paragraph(&mut self, text: &str, r: Rect, size: f32, align: Align, color: Color) {
         let (px, lines) = fit(self.font, text, r, size * self.text);
         let height = px * 1.38;
         let spare = (r.h - height * lines.len() as f32).max(0.0);
         let top = if align == Align::Center { r.y + spare / 2.0 } else { r.y };
+        let has_parts = text.contains('\n');
         for (i, line) in lines.iter().enumerate() {
             let line_box = Rect::new(r.x, top + i as f32 * height, r.w, height);
-            let x = if align == Align::Center { r.center().0 } else { r.x };
-            self.c.text(self.font, line, x, line_box.center().1 + px * 0.355, px, align, color);
+            let x = if align == Align::Center { r.center().0 } else { r.x + line.indent };
+            let color = if has_parts && line.part == 0 { TEXT } else { color };
+            self.c.text(self.font, &line.text, x, line_box.center().1 + px * 0.355, px, align, color);
         }
     }
 
@@ -96,6 +99,13 @@ impl Painter<'_> {
         }
     }
 
+    /// ×
+    fn cross(&mut self, r: Rect) {
+        let ((x, y), d) = (r.center(), 7.0 * self.scale);
+        self.c.line((x - d, y - d), (x + d, y + d), 2.2 * self.scale, TEXT);
+        self.c.line((x - d, y + d), (x + d, y - d), 2.2 * self.scale, TEXT);
+    }
+
     /// Three dots below each other: more to choose from.
     fn options(&mut self, r: Rect, color: Color) {
         let (x, y) = r.center();
@@ -105,11 +115,33 @@ impl Painter<'_> {
     }
 }
 
+struct Line {
+    text: String,
+    indent: f32,
+    /// Which part of the text it belongs to.
+    part: usize,
+}
+
+/// Every "\n" begins a new part. The text of a numbered one is lined up.
+fn break_lines(font: &mut Font, text: &str, px: f32, width: f32) -> Vec<Line> {
+    let mut out = Vec::new();
+    for (part, text) in text.split('\n').enumerate() {
+        let number = text.split_once(". ").map(|(n, _)| n).filter(|n| n.parse::<u8>().is_ok());
+        let number = number.map_or(String::new(), |n| format!("{n}. "));
+        let indent = font.text_width(&number, px);
+        for (i, line) in wrap(font, &text[number.len()..], px, width - indent).into_iter().enumerate() {
+            let (text, indent) = if i == 0 { (format!("{number}{line}"), 0.0) } else { (line, indent) };
+            out.push(Line { text, indent, part });
+        }
+    }
+    out
+}
+
 /// Text size and lines for a paragraph in `r`. Ends with "…" if not all fits.
-fn fit(font: &mut Font, text: &str, r: Rect, size: f32) -> (f32, Vec<String>) {
+fn fit(font: &mut Font, text: &str, r: Rect, size: f32) -> (f32, Vec<Line>) {
     let mut px = size;
     loop {
-        let mut lines = wrap(font, text, px, r.w);
+        let mut lines = break_lines(font, text, px, r.w);
         let room = ((r.h / (px * 1.38) + 0.05) as usize).max(1);
         if lines.len() <= room {
             return (px, lines);
@@ -117,7 +149,7 @@ fn fit(font: &mut Font, text: &str, r: Rect, size: f32) -> (f32, Vec<String>) {
         if px <= size * SMALLEST_TEXT {
             lines.truncate(room);
             if let Some(last) = lines.last_mut() {
-                *last = shorten(font, &format!("{last}…"), px, r.w);
+                last.text = shorten(font, &format!("{}…", last.text), px, r.w - last.indent);
             }
             return (px, lines);
         }
@@ -230,7 +262,7 @@ impl Ui {
     fn draw_devices(&self, c: &mut Canvas, font: &mut Font, l: &DevicesLayout) {
         let mut p = Painter { c, font, scale: l.scale, text: l.text };
         p.line("SideScreen", l.title, 38.0, Align::Left, TEXT);
-        p.line("Your Mac's screen, over USB", l.subtitle, 19.0, Align::Left, MUTED);
+        p.line(&self.state_text(), l.subtitle, 19.0, Align::Left, MUTED);
 
         for (mac, row) in self.visible_macs(l) {
             let radius = 14.0 * l.scale;
@@ -265,12 +297,17 @@ impl Ui {
             p.c.round_rect_outline(r, 14.0 * l.scale, 1.5 * l.scale, BORDER);
             let pad = 20.0 * l.scale;
             let inside = Rect::new(r.x + pad, r.y, r.w - 2.0 * pad, r.h);
-            let text = "Looking for your Mac";
-            let text_w = p.font.text_width(text, 19.0 * l.text).min(inside.w - 56.0 * l.scale);
-            p.line(text, Rect::new(inside.x, inside.y, text_w + 1.0, inside.h), 19.0, Align::Left, TEXT);
+            let text_w = p.font.text_width(LOOKING, 19.0 * l.text).min(inside.w - 56.0 * l.scale);
+            p.line(LOOKING, Rect::new(inside.x, inside.y, text_w + 1.0, inside.h), 19.0, Align::Left, TEXT);
             p.progress(inside.x + text_w + 14.0 * l.scale, r.center().1 + 2.0 * l.scale, self.dots);
         }
-        p.paragraph(&help, l.help, 18.0, Align::Left, if tone == Tone::Error { ERROR_TEXT } else { MUTED });
+        p.paragraph(&help, l.help, 18.0, Align::Left, if tone == Tone::Info { MUTED } else { ERROR_TEXT });
+        if let Some(r) = l.dismiss {
+            if self.is_pressed(Button::Dismiss) {
+                p.c.round_rect(r, 12.0 * l.scale, PRESSED);
+            }
+            p.cross(r);
+        }
         self.draw_focus(&mut p);
     }
 
@@ -400,26 +437,36 @@ mod tests {
             let mut ui = Ui::new();
             ui.resize(size.0 as usize, size.1 as usize);
             ui.set_metrics(metrics);
-            let mut helps: Vec<String> = crate::tests::MESSAGES.iter().map(|m| m.to_string()).collect();
-            for missing in [Missing::Cable, Missing::MacApp] {
-                ui.set_macs(Vec::new(), missing);
-                helps.push(ui.help().0);
-            }
-            for n in [1, 9] {
-                ui.set_macs(crate::tests::macs(n), Missing::Cable);
-                helps.push(ui.help().0);
+            let helps: Vec<String> = crate::tests::MESSAGES.iter().map(|m| m.to_string()).collect();
+            for n in [0, 1, 9] {
+                let all = [Missing::Debugging, Missing::Cable, Missing::Unknown, Missing::MacApp];
+                let own = all.map(|missing| {
+                    let mut macs = crate::tests::macs(n);
+                    macs.iter_mut().for_each(|m| m.status = Status::Disconnected);
+                    ui.set_macs(macs, missing);
+                    ui.help().0
+                });
+                ui.set_message(None);
                 let l = ui.devices_layout();
+                for text in &own {
+                    let (_, lines) = fit(&mut font, text, l.help, 18.0 * l.text);
+                    assert!(!lines.iter().any(|l| l.text.ends_with('…')), "{text:?} on {size:?} {metrics:?}");
+                }
+                ui.set_message(Some(("With a button beside it.", Tone::Error)));
+                let l = ui.devices_layout();
+                assert!(l.dismiss.is_some());
                 for text in &helps {
                     let (_, lines) = fit(&mut font, text, l.help, 18.0 * l.text);
-                    assert!(!lines.concat().ends_with('…'), "{text:?} on {size:?} {metrics:?}: {lines:?}");
+                    assert!(!lines.iter().any(|l| l.text.ends_with('…')), "{text:?} on {size:?} {metrics:?}");
                 }
             }
+            ui.set_message(None);
             ui.show_number("Sita's MacBook Pro", "123456");
             let mut check = |ui: &Ui| {
                 let (l, _) = ui.card().expect("a dialog");
                 let (_, body) = ui.card_text(&ui.host);
                 let (_, lines) = fit(&mut font, &body, l.body, 18.0 * l.text);
-                assert!(!lines.concat().ends_with('…'), "{body:?} on {size:?} {metrics:?}: {lines:?}");
+                assert!(!lines.iter().any(|l| l.text.ends_with('…')), "{body:?} on {size:?} {metrics:?}");
             };
             check(&ui);
             for other in [Screen::Comparing { number: "1".into(), confirmed: true }, Screen::Connecting, Screen::Forgetting([0; 32])] {

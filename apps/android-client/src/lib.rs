@@ -19,9 +19,11 @@ mod video;
 use ffi::*;
 use sidescreen_base::handover::{Handover, Wake};
 use sidescreen_base::{info, warn};
+use sidescreen_session::discovery::Usb;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use system::Environment;
@@ -52,12 +54,24 @@ impl Wake for Looper {
 struct Glue {
     handover: Handover<Resources, Looper>,
     environment: Mutex<Environment>,
+    usb: Mutex<Usb>,
+    /// The render thread wants to know `usb` as it is now.
+    ask_usb: AtomicBool,
     screen_reader: accessibility::Bridge,
 }
 unsafe impl Send for Glue {}
 unsafe impl Sync for Glue {}
 
 impl Glue {
+    /// What was known last. A newer answer wakes the render thread.
+    pub(crate) fn usb(&self) -> Usb {
+        *self.usb.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    pub(crate) fn ask_usb(&self) {
+        self.ask_usb.store(true, Ordering::Release);
+        self.screen_reader.wake();
+    }
+
     pub(crate) fn environment(&self) -> Environment {
         *self.environment.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -84,6 +98,11 @@ unsafe fn request(activity: *mut ANativeActivity, change: impl FnOnce(&mut Resou
     glue.handover.request(change);
 }
 
+unsafe fn look_at_usb(activity: *mut ANativeActivity) {
+    let usb = unsafe { system::usb(activity) };
+    *unsafe { instance(activity) }.glue.usb.lock().unwrap_or_else(PoisonError::into_inner) = usb;
+}
+
 unsafe extern "C" fn window_created(a: *mut ANativeActivity, w: *mut ANativeWindow) {
     unsafe { request(a, |r| r.window = w) };
 }
@@ -96,11 +115,16 @@ unsafe extern "C" fn window_changed(a: *mut ANativeActivity, _: *mut ANativeWind
 unsafe extern "C" fn configuration_changed(a: *mut ANativeActivity) {
     unsafe { request(a, |_| {}) }; // text size, display size or orientation
 }
-unsafe extern "C" fn screen_reader_wake(_: i32, _: i32, activity: *mut c_void) -> i32 {
+/// The render thread wants something that only this thread can do.
+unsafe extern "C" fn on_wake(_: i32, _: i32, activity: *mut c_void) -> i32 {
     let a = activity.cast();
     let instance = unsafe { instance(a) };
     // Safety: the looper calls this on the UI thread, until `destroy`.
     unsafe { instance.views.borrow_mut().sync(a, &instance.glue.screen_reader) };
+    if instance.glue.ask_usb.swap(false, Ordering::Acquire) {
+        unsafe { look_at_usb(a) };
+        instance.glue.handover.request(|_| {}); // wakes the render thread
+    }
     1
 }
 unsafe extern "C" fn queue_created(a: *mut ANativeActivity, q: *mut AInputQueue) {
@@ -174,12 +198,14 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(activity: *mut ANativeActivity
     let (screen_reader, mut views) = accessibility::channel();
     let mut bars = immersive::Bars::new();
     unsafe {
-        views.start(activity, screen_reader_wake);
+        views.start(activity, on_wake);
         bars.start(activity, bars_tick);
     }
     let glue = Arc::new(Glue {
         handover: Handover::new(NOTHING),
         environment: Mutex::new(unsafe { system::environment(activity) }),
+        usb: Mutex::new(unsafe { system::usb(activity) }),
+        ask_usb: AtomicBool::new(false),
         screen_reader,
     });
     let (for_thread, ptr) = (Arc::clone(&glue), ActivityPtr(activity));

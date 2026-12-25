@@ -73,6 +73,8 @@ pub struct DevicesLayout {
     pub rows: Vec<RowLayout>,
     /// Shows the next Macs, if there are more than fit.
     pub more: Option<Rect>,
+    /// Takes a message away, beside it.
+    pub dismiss: Option<Rect>,
     /// In place of the first Mac while there is none.
     pub empty: Option<Rect>,
 }
@@ -89,20 +91,33 @@ pub struct RowLayout {
 }
 
 const ROW_GAP: f32 = 12.0;
+/// Lines of text below or beside the list, and in place of it: every step
+/// that leads to the first connection.
+const HELP_LINES: f32 = 4.0;
+const GUIDE_LINES: f32 = 10.0;
 
 impl DevicesLayout {
-    /// `count` Macs, with room for `help_lines` lines of text.
-    pub fn new(area: &Area, count: usize, help_lines: usize) -> Self {
+    /// `count` Macs. `dismiss`: the text is a message that can be taken away.
+    pub fn new(area: &Area, count: usize, dismiss: bool) -> Self {
         let f = area.font_scale;
         let (w, h) = area.dp();
         let landscape = w > h && w >= 560.0;
         let margin = if w.min(h) < 380.0 { 16.0 } else { 24.0 };
-        let help_h = 25.0 * f * help_lines as f32;
+        let help_h = 25.0 * f * match (count, dismiss) {
+            (0, _) => GUIDE_LINES,
+            (_, false) => HELP_LINES,
+            (_, true) => HELP_LINES + 1.0, // narrower
+        };
         let row_h = (28.0 + 24.0) * f + 24.0;
         let head_h = 72.0 * f;
         // What must fit below each other: one Mac, and a button for the rest.
         let list_min = row_h + if count > 1 { ROW_GAP + TOUCH_TARGET } else { 0.0 };
-        let needed = if landscape { (head_h + 16.0 + help_h).max(list_min) } else { head_h + 16.0 + list_min + 16.0 + help_h };
+        let needed = if landscape && count == 0 {
+            (head_h + 16.0 + row_h).max(help_h)
+        } else if landscape {
+            (head_h + 16.0 + help_h).max(list_min)
+        } else { head_h + 16.0 + list_min + 16.0 + help_h
+        };
         let fit = (h / (needed + 2.0 * margin)).min(w / 300.0).min(area.largest_scale());
         let k = area.density * fit;
         let (w, h) = (area.rect.w / k, area.rect.h / k);
@@ -113,20 +128,31 @@ impl DevicesLayout {
         // A little air above the title on tall screens.
         let spare = (h - 2.0 * margin - needed).max(0.0);
         let top = margin + (spare / 5.0).min(if landscape { 60.0 } else { 40.0 });
-        let (list_x, list_y, list_w, list_h, help);
+        let (mut list_x, mut list_y, mut list_w, mut list_h);
+        let mut help: (f32, f32, f32);
+        let column = if landscape { inner * 0.42 } else { inner };
         if landscape {
-            let column = inner * 0.42;
             list_x = left + column + 32.0;
             (list_y, list_w) = (top, inner - column - 32.0);
             list_h = h - top - margin;
-            help = px(left, top + head_h + 16.0, column, help_h);
+            help = (left, top + head_h + 16.0, column);
+            if count == 0 {
+                // The steps need the larger side.
+                (help, list_x, list_y, list_w) = ((list_x, list_y, list_w), help.0, help.1, column);
+                list_h -= head_h + 16.0;
+            }
         } else {
             (list_x, list_y, list_w) = (left, top + head_h + 16.0, inner);
             list_h = h - margin - help_h - 16.0 - list_y;
             // Right below the list, not at the far end of the screen.
             let used = (count.max(1) as f32 * (row_h + ROW_GAP) - ROW_GAP).min(list_h);
-            help = px(left, list_y + used + 16.0, inner, help_h);
+            help = (left, list_y + used + 16.0, inner);
         }
+        let dismiss = dismiss.then(|| {
+            help.2 -= TOUCH_TARGET + 8.0;
+            px(help.0 + help.2 + 8.0, help.1 - 11.0, TOUCH_TARGET, TOUCH_TARGET)
+        });
+        let help = px(help.0, help.1, help.2, help_h);
 
         let fitting = ((list_h + ROW_GAP + 0.5) / (row_h + ROW_GAP)) as usize;
         let all = count <= fitting;
@@ -149,11 +175,12 @@ impl DevicesLayout {
         Self {
             scale: k,
             text: k * f,
-            title: px(left, top, if landscape { inner * 0.42 } else { inner }, 46.0 * f),
-            subtitle: px(left, top + 46.0 * f, if landscape { inner * 0.42 } else { inner }, 26.0 * f),
+            title: px(left, top, column, 46.0 * f),
+            subtitle: px(left, top + 46.0 * f, column, 26.0 * f),
             help,
             rows,
             more,
+            dismiss,
             empty: (count == 0).then(|| px(list_x, list_y, list_w, row_h)),
         }
     }

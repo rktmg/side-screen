@@ -39,6 +39,8 @@ pub enum Problem {
     /// A connection that worked broke.
     Lost,
     Cancelled,
+    /// What came through the cable is not the genuine Mac app, or was changed.
+    Insecure,
     /// Anything else, with a message that the user should see.
     Other,
 }
@@ -244,7 +246,7 @@ pub fn connect(addr: SocketAddr, me: &Me, cancel: &Cancel) -> Result<Connection,
 
 fn greet(addr: SocketAddr, me: &Me, cancel: &Cancel) -> Result<Connection, Failure> {
     let fail = |problem, message: &str| Err(Failure::new(problem, message));
-    let other = |e: &dyn std::fmt::Display| Failure::new(Problem::Other, format!("The connection is not secure: {e}"));
+    let other = |e: &dyn std::fmt::Display| Failure::new(Problem::Insecure, format!("The connection is not secure: {e}"));
     // Before connecting: the Mac does not wait long for the first message if many
     // others want to connect.
     let mut handshake = handshake(&me.identity, true);
@@ -403,7 +405,7 @@ enum Next {
 /// The Mac did something that the genuine app never does.
 fn breach(what: &str) -> Failure {
     warn!("breach of the protocol: {what}");
-    Failure::new(Problem::Other, "The connection is not secure. Unplug the cable and try again.")
+    Failure::new(Problem::Insecure, "The connection is not secure. Unplug the cable and try again.")
 }
 
 impl Trust {

@@ -31,6 +31,7 @@ const GET_FIELD_ID: usize = 94;
 const GET_FLOAT_FIELD: usize = 102;
 const GET_STATIC_METHOD_ID: usize = 113;
 const CALL_STATIC_OBJECT_METHOD_A: usize = 116;
+const CALL_STATIC_INT_METHOD_A: usize = 131;
 const NEW_STRING: usize = 163;
 const GET_STRING_LENGTH: usize = 164;
 const GET_STRING_UTF_LENGTH: usize = 168;
@@ -171,6 +172,10 @@ impl Jni {
     pub fn get_int(&self, obj: Object, name: &CStr) -> Option<i32> {
         self.call(CALL_INT_METHOD_A, obj, name, c"()I", &[])
     }
+    /// Like `Intent.getIntExtra(name, otherwise)`.
+    pub fn get_int_by_name(&self, obj: Object, method: &CStr, name: &str, otherwise: i32) -> Option<i32> {
+        self.call(CALL_INT_METHOD_A, obj, method, c"(Ljava/lang/String;I)I", &[object(self.string(name)?), int(otherwise)])
+    }
     pub fn run(&self, obj: Object, name: &CStr, signature: &CStr, args: &[i64]) -> Option<()> {
         self.call(CALL_VOID_METHOD_A, obj, name, signature, args)
     }
@@ -194,6 +199,13 @@ impl Jni {
         let class = self.class(class)?;
         let method = self.member_of(GET_STATIC_METHOD_ID, class, name, signature)?;
         self.not_null(unsafe { self.slot::<Call<Object>>(CALL_STATIC_OBJECT_METHOD_A)(self.env, class, method, args.as_ptr()) })
+    }
+
+    /// `Class.method(args)` for a method that returns an `int`.
+    pub fn get_static_int(&self, class: &CStr, name: &CStr, signature: &CStr, args: &[i64]) -> Option<i32> {
+        let class = self.class(class)?;
+        let method = self.member_of(GET_STATIC_METHOD_ID, class, name, signature)?;
+        self.checked(unsafe { self.slot::<Call<i32>>(CALL_STATIC_INT_METHOD_A)(self.env, class, method, args.as_ptr()) })
     }
 
     fn class(&self, name: &CStr) -> Option<Object> {

@@ -3,6 +3,7 @@
 
 use crate::ffi::ANativeActivity;
 use crate::jni::{int, object, Jni, Object};
+use sidescreen_session::discovery::Usb;
 use sidescreen_ui::Metrics;
 
 /// LAYOUT_STABLE | LAYOUT_HIDE_NAVIGATION | LAYOUT_FULLSCREEN |
@@ -77,6 +78,33 @@ pub unsafe fn environment(activity: *mut ANativeActivity) -> Environment {
         });
     }
     out
+}
+
+/// What Android knows about the cable. `None` for what it does not say.
+///
+/// # Safety
+/// Must be called on the activity's UI thread with a valid activity.
+pub unsafe fn usb(activity: *mut ANativeActivity) -> Usb {
+    let debugging = unsafe {
+        Jni::with(activity, |jni, a| {
+            let resolver = jni.get(a, c"getContentResolver", c"()Landroid/content/ContentResolver;", &[])?;
+            let args = [object(resolver), object(jni.string("adb_enabled")?), int(-1)];
+            let signature = c"(Landroid/content/ContentResolver;Ljava/lang/String;I)I";
+            jni.get_static_int(c"android/provider/Settings$Global", c"getInt", signature, &args)
+        })
+    };
+    let power = unsafe {
+        Jni::with(activity, |jni, a| {
+            // Without a receiver this only returns what was announced last.
+            let action = jni.string("android.intent.action.BATTERY_CHANGED")?;
+            let filter = jni.new_object(c"android/content/IntentFilter", c"(Ljava/lang/String;)V", &[object(action)])?;
+            let signature = c"(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;";
+            let battery = jni.get(a, c"registerReceiver", signature, &[0, object(filter)])?;
+            jni.get_int_by_name(battery, c"getIntExtra", "plugged", -1)
+        })
+    };
+    let known = |v: Option<i32>| v.filter(|v| *v >= 0).map(|v| v != 0);
+    Usb { debugging: known(debugging), power: known(power) }
 }
 
 /// Pixels hidden by the camera: left, top, right, bottom. Android 9 and newer.

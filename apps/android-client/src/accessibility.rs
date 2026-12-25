@@ -85,6 +85,11 @@ impl Bridge {
             w.say = say;
         }
         drop(w);
+        self.wake();
+    }
+
+    /// Have the UI thread look for something to do.
+    pub fn wake(&self) {
         if let Some(mut s) = self.wake.as_ref() {
             let _ = s.write(&[1]); // a full buffer already wakes the thread
         }

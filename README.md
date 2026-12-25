@@ -42,6 +42,11 @@ build, so they must be granted again after every update.
    name.
 3. Tap the name.
 
+While there is no Mac, the phone lists every step that leads to one. It says so
+if USB debugging is off, if it notices no cable, or if the cable works but
+SideScreen is not open on the Mac. Anything else, such as a missing `adb` or a
+refused question about USB debugging, is shown in the Mac's window.
+
 The first time, both screens show a number. If it is the same, tap *Same number*
 on the phone and click *Allow* on the Mac. After that a tap is enough.
 
