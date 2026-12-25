@@ -3,6 +3,7 @@
 
 use crate::ffi::ANativeActivity;
 use crate::jni::{int, object, Jni, Object};
+use sidescreen_core::phone::Rotation;
 use sidescreen_session::discovery::Usb;
 use sidescreen_ui::Metrics;
 
@@ -105,6 +106,20 @@ pub unsafe fn usb(activity: *mut ANativeActivity) -> Usb {
     };
     let known = |v: Option<i32>| v.filter(|v| *v >= 0).map(|v| v != 0);
     Usb { debugging: known(debugging), power: known(power) }
+}
+
+/// `None` if Android refused.
+///
+/// # Safety
+/// Must be called on the activity's UI thread with a valid activity.
+pub unsafe fn set_rotation(activity: *mut ANativeActivity, rotation: Rotation) -> Option<()> {
+    // SCREEN_ORIENTATION_…
+    let wish = match rotation {
+        Rotation::Auto => 10,     // FULL_SENSOR, as in the manifest
+        Rotation::Portrait => 7,  // SENSOR_PORTRAIT
+        Rotation::Landscape => 6, // SENSOR_LANDSCAPE
+    };
+    unsafe { Jni::with(activity, |jni, a| jni.run(a, c"setRequestedOrientation", c"(I)V", &[int(wish)])) }
 }
 
 /// Pixels hidden by the camera: left, top, right, bottom. Android 9 and newer.

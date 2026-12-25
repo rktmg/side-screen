@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sidescreen-core = { path = "../sidescreen-core" }
 
 [dev-dependencies]
 sidescreen-input = { path = "../sidescreen-input" }

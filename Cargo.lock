@@ -7,6 +7,8 @@ name = "sidescreen-android-client"
 version = "0.6.0"
 dependencies = [
  "sidescreen-base",
+ "sidescreen-core",
+ "sidescreen-diagnostics",
  "sidescreen-input",
  "sidescreen-protocol",
  "sidescreen-security",
@@ -119,6 +121,7 @@ dependencies = [
 name = "sidescreen-ui"
 version = "0.6.0"
 dependencies = [
+ "sidescreen-core",
  "sidescreen-input",
 ]
 

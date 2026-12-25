@@ -66,7 +66,7 @@ size_t AMotionEvent_getPointerCount(AInputEvent *e) { (void)e; return 1; }
 int AMotionEvent_getPointerId(AInputEvent *e, size_t i) { (void)e; (void)i; return 0; }
 float AMotionEvent_getX(AInputEvent *e, size_t i) { (void)i; return e->x; }
 float AMotionEvent_getY(AInputEvent *e, size_t i) { (void)i; return e->y; }
-float AMotionEvent_getAxisValue(AInputEvent *e, int a, size_t i) { (void)e; (void)a; (void)i; return 0; }
+float AMotionEvent_getAxisValue(AInputEvent *e, int a, size_t i) { (void)i; return e->action == 8 && a == 9 ? 1 : 0; }
 
 /* ── Window, EGL and OpenGL ──────────────────────────────────────────── */
 static int width = 1080, height = 2400;
@@ -126,6 +126,10 @@ void glDrawArrays(unsigned m, int f, int n) {
     const float *v = vertices; /* left top u v ... right bottom u v */
     int x0 = (v[0] + 1) / 2 * fw + .5f, y0 = (1 - v[1]) / 2 * fh + .5f, x1 = (v[12] + 1) / 2 * fw + .5f, y1 = (1 - v[13]) / 2 * fh + .5f;
     CHECK(x0 >= 0 && y0 >= 0 && x1 <= fw && y1 <= fh && x0 < x1 && y0 < y1);
+    if (program == video_program) { /* the visible part of the picture, in thousandths */
+        static int before[8]; int now[8] = {x0, y0, x1, y1, v[2] * 1000 + .5f, v[3] * 1000 + .5f, v[14] * 1000 + .5f, v[15] * 1000 + .5f};
+        if (memcmp(before, now, sizeof now)) { memcpy(before, now, sizeof now); printf("VIDEO at %d %d %d %d shows %d %d %d %d\n", now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7]); fflush(stdout); }
+    }
     for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
         uint8_t *o = back + ((size_t)y * fw + x) * 3;
         if (program == video_program) { o[0] = 40; o[1] = 90; o[2] = 140; continue; }
@@ -225,7 +229,7 @@ static void *method_id(void *e, void *c, const char *n, const char *s) {
         "getContentResolver()Landroid/content/ContentResolver;", "getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I",
         "<init>(Ljava/lang/String;)V", "getIntExtra(Ljava/lang/String;I)I",
         "registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
-        "getNoBackupFilesDir()Ljava/io/File;", "getAbsolutePath()Ljava/lang/String;",
+        "setRequestedOrientation(I)V", "getNoBackupFilesDir()Ljava/io/File;", "getAbsolutePath()Ljava/lang/String;",
         "getInstance(Ljava/lang/String;)Ljava/security/KeyStore;", "load(Ljava/security/KeyStore$LoadStoreParameter;)V",
         "getKey(Ljava/lang/String;[C)Ljava/security/Key;", "getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;",
         "init(ILjava/security/Key;)V", "init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
@@ -313,6 +317,11 @@ static void call_void(void *e, Obj *o, Id *m, const Val *a) {
         if (!strcmp(bars, "broken")) { throw("java/lang/IllegalStateException"); return; }
         set_bars(a[0].i); if (!strcmp(bars, "insist")) set_bars(bar_flags & ~CLEARABLE);
         return;
+    }
+    if (!strcmp(m->name, "setRequestedOrientation")) {
+        CHECK(!strcmp(o->cls, "Activity") && (a[0].i == 6 || a[0].i == 7 || a[0].i == 10));
+        /* Android then turns the window, if it is not that way already. */
+        printf("ORIENTATION %d\n", a[0].i); fflush(stdout); return;
     }
     if (!strcmp(m->name, "load")) { CHECK(!a[0].l); o->v[0] = 1; return; }
     if (!strcmp(m->name, "updateAAD")) { Obj *b = a[0].l; CHECK(b->n > 0 && b->n < 200); memcpy(o->text, b->bytes, b->n); return; }
@@ -420,7 +429,7 @@ int main(int argc, char **argv) {
             else if (s[0]) { CHECK(strlen(s) < sizeof bars); strcpy(bars, s); }
             printf("BARS flags %d wishes %d looks %d\n", bar_flags, bar_wishes, bar_looks);
         }
-        else if (!strcmp(c, "down") || !strcmp(c, "move") || !strcmp(c, "up") || !strcmp(c, "hover")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, c[0] == 'd' ? 0 : c[0] == 'u' ? 1 : c[0] == 'm' ? 2 : 7, 0, x, y}); }
+        else if (!strcmp(c, "down") || !strcmp(c, "move") || !strcmp(c, "up") || !strcmp(c, "hover") || !strcmp(c, "scroll")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, c[0] == 'd' ? 0 : c[0] == 'u' ? 1 : c[0] == 'm' ? 2 : c[0] == 's' ? 8 : 7, 0, x, y}); }
         else if (!strcmp(c, "tap")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, 0, 0, x, y}); send_event((AInputEvent){2, 1, 0, x, y}); }
         else if (!strcmp(c, "key")) { sscanf(line, "%*s %d", &i[0]); send_event((AInputEvent){1, 0, i[0], 0, 0}); send_event((AInputEvent){1, 1, i[0], 0, 0}); }
         else if (!strcmp(c, "shot")) { sscanf(line, "%*s %399s", s); save(s); }

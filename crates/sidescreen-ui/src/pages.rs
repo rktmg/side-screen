@@ -6,7 +6,8 @@
 
 use crate::canvas::Rect;
 use crate::layout::{Area, TOUCH_TARGET};
-use crate::{Button, Font, MacId, Status, Tone, Ui};
+use crate::{Button, Font, MacId, Missing, Status, Tone, Ui};
+use sidescreen_core::phone::{Rotation, Scaling};
 
 /// The menu and what it leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,6 +15,8 @@ pub enum Page {
     Menu,
     Trusted,
     Help,
+    Settings,
+    Diagnostics,
     About,
 }
 
@@ -23,6 +26,8 @@ impl Page {
             Page::Menu => "Menu",
             Page::Trusted => "Trusted Macs",
             Page::Help => "Help",
+            Page::Settings => "Settings",
+            Page::Diagnostics => "Diagnostics",
             Page::About => "About",
         }
     }
@@ -48,6 +53,18 @@ pub struct About {
     pub phone: String,
 }
 
+/// What the app has measured or was told. `None` if it does not know.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Diagnostics {
+    pub debugging: Option<bool>,
+    pub power: Option<bool>,
+    /// Pictures shown: per second, and since the connection began.
+    pub rate: Option<f32>,
+    pub pictures: Option<u64>,
+    pub last_error: Option<String>,
+    pub last_connection: Option<String>,
+}
+
 /// One part of a page.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Item {
@@ -60,6 +77,8 @@ pub(crate) enum Item {
     /// Leads somewhere else.
     Link { button: Button, title: &'static str, note: String },
     Mac { id: MacId, name: String, lines: Vec<String> },
+    /// One of several; `true` marks the one in use.
+    Choice { title: &'static str, note: &'static str, options: Vec<(Button, &'static str, bool)> },
 }
 
 /// Sizes in dp at normal text size.
@@ -109,8 +128,10 @@ impl Widths {
 pub(crate) struct Place {
     pub item: usize,
     pub rect: Rect,
-    /// The button in it, unless it is one as a whole.
-    pub button: Option<Rect>,
+    /// The part of it that is not a button.
+    pub words: Rect,
+    /// In the order of [`Item::buttons`].
+    pub buttons: Vec<Rect>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,15 +183,27 @@ impl PageLayout {
             if i > starts[leaf] {
                 y += gap(&items[i - 1], &items[i]);
             }
-            let button = match &items[i] {
+            let rect = px(left, y, inner, heights[i]);
+            let beside = |w: f32| px(left, y, inner - w, heights[i]);
+            let (words, buttons) = match &items[i] {
                 Item::Mac { .. } => {
                     let bw = 60.0 + 28.0 * f;
-                    Some(px(left + inner - bw - 12.0, y + (heights[i] - TOUCH_TARGET) / 2.0, bw, TOUCH_TARGET))
+                    (beside(bw + 20.0), vec![px(left + inner - bw - 12.0, y + (heights[i] - TOUCH_TARGET) / 2.0, bw, TOUCH_TARGET)])
                 }
-                Item::Message(_, tone) if *tone != Tone::Warning => Some(px(left + inner - TOUCH_TARGET, y, TOUCH_TARGET, TOUCH_TARGET)),
-                _ => None,
+                Item::Message(_, tone) if *tone != Tone::Warning => {
+                    (beside(TOUCH_TARGET + 8.0), vec![px(left + inner - TOUCH_TARGET, y, TOUCH_TARGET, TOUCH_TARGET)])
+                }
+                Item::Link { .. } => (rect, vec![rect]),
+                Item::Choice { options, .. } => {
+                    let n = options.len() as f32;
+                    let bw = (inner - 8.0 * (n - 1.0)) / n;
+                    let top = y + heights[i] - TOUCH_TARGET;
+                    let buttons = (0..options.len()).map(|b| px(left + b as f32 * (bw + 8.0), top, bw, TOUCH_TARGET)).collect();
+                    (px(left, y, inner, heights[i] - TOUCH_TARGET - 8.0), buttons)
+                }
+                _ => (rect, Vec::new()),
             };
-            places.push(Place { item: i, rect: px(left, y, inner, heights[i]), button });
+            places.push(Place { item: i, rect, words, buttons });
             y += heights[i];
         }
         let footer = (leaves > 1).then(|| {
@@ -192,9 +225,10 @@ impl PageLayout {
 
 fn gap(above: &Item, below: &Item) -> f32 {
     match (above, below) {
-        (_, Item::Heading(_)) => 20.0,
+        (_, Item::Heading(_)) | (Item::Choice { .. }, _) => 20.0,
         (Item::Heading(_), _) => 4.0,
         (Item::Fact(..), Item::Fact(..)) => 6.0,
+        (Item::Link { .. }, Item::Link { .. }) => 8.0,
         _ => GAP,
     }
 }
@@ -247,7 +281,9 @@ impl Item {
                 let [(_, a), (_, b)] = fact_columns(width);
                 lines(name, a).max(lines(value, b))
             }
+            Item::Link { .. } if is_wide(width) => TOUCH_TARGET,
             Item::Link { .. } => 48.0 * f + 14.0,
+            Item::Choice { note, .. } => 28.0 * f + lines(note, width) + 8.0 + TOUCH_TARGET,
             Item::Mac { lines, .. } => (28.0 + 22.0 * lines.len() as f32) * f + 24.0,
         }
     }
@@ -260,18 +296,28 @@ impl Item {
             Item::Fact(name, value) => format!("{name}: {value}"),
             Item::Link { title, note, .. } => format!("{title}, {note}, button"),
             Item::Mac { name, lines, .. } => format!("{name}, {}", lines.join(", ")),
+            Item::Choice { title, note, .. } => format!("{title}. {note}"),
         }
     }
 
-    /// The part as one button, or the button in it, and its spoken name.
-    pub fn button(&self) -> Option<(Button, String)> {
+    /// The part as one button, or the buttons in it, and their spoken names.
+    pub fn buttons(&self) -> Vec<(Button, String)> {
         match self {
-            Item::Link { button, .. } => Some((*button, self.spoken())),
-            Item::Mac { id, name, .. } => Some((Button::Options(*id), format!("Forget {name}, button"))),
-            Item::Message(_, tone) if *tone != Tone::Warning => Some((Button::Dismiss, "Dismiss this message, button".into())),
-            _ => None,
+            Item::Link { button, .. } => vec![(*button, self.spoken())],
+            Item::Mac { id, name, .. } => vec![(Button::Options(*id), format!("Forget {name}, button"))],
+            Item::Message(_, tone) if *tone != Tone::Warning => vec![(Button::Dismiss, "Dismiss this message, button".into())],
+            Item::Choice { title, options, .. } => options
+                .iter()
+                .map(|(button, name, used)| (*button, format!("{title}: {name}{}, button", if *used { ", selected" } else { "" })))
+                .collect(),
+            _ => Vec::new(),
         }
     }
+}
+
+/// Room for a link and its note beside each other, in dp.
+pub(crate) fn is_wide(width: f32) -> bool {
+    width >= 480.0
 }
 
 /// Start and width of a name and its value.
@@ -286,7 +332,7 @@ impl Ui {
         let mut out = Vec::new();
         if let Some((message, tone)) = &self.message {
             // A warning is seen everywhere, anything else where it belongs.
-            if *tone == Tone::Warning || page == Page::Trusted {
+            if *tone == Tone::Warning || matches!(page, Page::Trusted | Page::Settings) {
                 out.push(Item::Message(message.clone(), *tone));
             }
         }
@@ -305,6 +351,9 @@ impl Ui {
                 };
                 out.push(link(Button::Open(Page::Trusted), Page::Trusted.title(), trusted));
                 out.push(link(Button::Open(Page::Help), Page::Help.title(), "Connecting, step by step".into()));
+                let touch = if self.settings.touch { "Rotation, touch, picture size" } else { "Touch is off" };
+                out.push(link(Button::Open(Page::Settings), Page::Settings.title(), touch.into()));
+                out.push(link(Button::Open(Page::Diagnostics), Page::Diagnostics.title(), "What works and what does not".into()));
                 out.push(link(Button::Open(Page::About), Page::About.title(), format!("Version {}", self.about.version)));
             }
             Page::Trusted if self.trusted.is_empty() => {
@@ -332,6 +381,33 @@ impl Ui {
                     out.extend(body.iter().map(|t| text(t)));
                 }
             }
+            Page::Settings => {
+                let s = self.settings;
+                let rotation = |r| (Button::Rotation(r), match r {
+                    Rotation::Auto => "Auto",
+                    Rotation::Portrait => "Portrait",
+                    Rotation::Landscape => "Landscape",
+                }, s.rotation == r);
+                out.push(Item::Choice {
+                    title: "Screen rotation",
+                    note: "Auto follows the way you hold this phone.",
+                    options: [Rotation::Auto, Rotation::Portrait, Rotation::Landscape].map(rotation).into(),
+                });
+                out.push(Item::Choice {
+                    title: "Touch controls the Mac",
+                    note: "When off, the picture goes on, but touches and pointers on it do nothing. A keyboard still works.",
+                    options: vec![(Button::TouchInput(true), "On", s.touch), (Button::TouchInput(false), "Off", !s.touch)],
+                });
+                out.push(Item::Choice {
+                    title: "Picture size",
+                    note: "Fit shows all of the Mac's screen. Fill leaves no black bars, but cuts off edges.",
+                    options: vec![
+                        (Button::Scaling(Scaling::Fit), "Fit", s.scaling == Scaling::Fit),
+                        (Button::Scaling(Scaling::Fill), "Fill", s.scaling == Scaling::Fill),
+                    ],
+                });
+            }
+            Page::Diagnostics => out.extend(self.diagnosis()),
             Page::About => {
                 let about = &self.about;
                 out.push(text("SideScreen shows your Mac's screen on this phone, over USB."));
@@ -348,6 +424,46 @@ impl Ui {
             }
         }
         out
+    }
+}
+
+impl Ui {
+    /// Only what is known; nothing is estimated.
+    fn diagnosis(&self) -> Vec<Item> {
+        let d = &self.diagnostics;
+        let or_not = |v: Option<String>| v.unwrap_or_else(|| "Not available".into());
+        let yes_no = |v: Option<bool>, yes: &str, no: &str| or_not(v.map(|v| if v { yes } else { no }.into()));
+        let found = self.connected || self.available() > 0;
+        let link = match self.missing {
+            _ if found => "Works",
+            Missing::MacApp => "Works, but SideScreen does not answer on the Mac",
+            _ => "No Mac can be reached",
+        };
+        let search = match (self.connected, found) {
+            (true, _) => "Connected",
+            (_, true) => "Mac found",
+            _ => "Looking for a Mac",
+        };
+        let live = |v: Option<String>| or_not(v.filter(|_| self.connected));
+        vec![
+            Item::Text("Measured on this phone, every second while this page is open.".into()),
+            Item::Heading("Connection"),
+            Item::Fact("State", if self.connected { format!("Connected to {}", self.host) } else { "Not connected".into() }),
+            Item::Fact("USB debugging", yes_no(d.debugging, "On", "Off")),
+            Item::Fact("Power by cable", yes_no(d.power, "Yes", "No")),
+            Item::Fact("USB connection", link.into()),
+            Item::Fact("Search", search.into()),
+            Item::Fact("Trusted Macs", self.trusted.len().to_string()),
+            Item::Fact("Last connected", or_not(d.last_connection.clone())),
+            Item::Fact("Last error", d.last_error.clone().unwrap_or_else(|| "None since the start".into())),
+            Item::Heading("Picture"),
+            Item::Fact("Mac's screen", live(self.video.map(|(_, (w, h))| format!("{w} × {h}")))),
+            Item::Fact("Shown per second", live(d.rate.map(|r| format!("{r:.0} pictures")))),
+            Item::Fact("Shown so far", live(d.pictures.map(|n| format!("{n} pictures")))),
+            Item::Heading("App"),
+            Item::Fact("Version", self.about.version.clone()),
+            Item::Fact("Android", self.about.android.clone()),
+        ]
     }
 }
 

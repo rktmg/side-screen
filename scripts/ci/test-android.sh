@@ -175,6 +175,58 @@ adb logcat -d | grep "Trying to reconnect" >/dev/null && pass "a lost connection
 host /tmp/test-mac; wait_video 9-back-again
 [[ $(grep -c STREAMING "$OUT/host.txt") == 3 ]] && pass "reconnected by itself" || fail "did not reconnect by itself"
 
+section "the menu and the settings"
+# What the app says about itself and the phone.
+prop() { adb shell getprop "$1" | tr -d '\r'; }
+export RENDER_ANDROID RENDER_PHONE RENDER_BUILD="${GITHUB_SHA:-}"
+RENDER_ANDROID="$(prop ro.build.version.release) (API $(prop ro.build.version.sdk))"
+RENDER_PHONE="$(prop ro.product.model)"
+RENDER_BUILD="${RENDER_BUILD:0:7}"; : "${RENDER_BUILD:=Local build}"
+back() { for _ in $(seq "$1"); do adb shell input keyevent 4; sleep 1; done; }
+choose() { # a button of the settings, on whichever leaf it is
+    local leaf i
+    for leaf in 1 2 3; do
+        [[ -n "$(at "page-settings-$leaf" "$1")" ]] || continue
+        for ((i = 1; i < leaf; i++)); do tap page-settings-1 next; sleep 0.5; done
+        tap "page-settings-$leaf" "$1"; sleep 1
+        for ((i = 1; i < leaf; i++)); do tap "page-settings-$leaf" previous; sleep 0.5; done
+        return
+    done
+    fail "the settings have no button '$1'"
+}
+becomes() { # portrait or landscape, by a setting and not by turning the phone
+    local _try
+    for _try in 1 2 3 4 5; do
+        settle || return 0 # which has reported why
+        if [[ $1 == "$( ((H > W)) && echo portrait || echo landscape)" ]]; then pass "the setting turns the app to $1"; draw_expected; return 0; fi
+        sleep 2
+    done
+    fail "the setting does not turn the app to $1: it is ${W}x$H"
+}
+open_settings() { back 1; tap menu open-menu; sleep 1; tap page-menu-connected settings; sleep 1; }
+touch_it() { adb shell input tap $((W / 2)) $((H / 2)); adb shell input swipe $((W / 3)) $((H / 3)) $((W / 2)) $((H / 2)) 200; adb shell input keyevent 30; sleep 2; }
+since() { tail -n "+$((BEFORE + 1))" "$OUT/host.txt"; }
+
+if prepare; then
+    back 1; tap menu open-menu; wait_screen 20-menu page-menu-connected
+    tap page-menu-connected settings; wait_screen 21-settings page-settings-1
+    choose portrait; becomes portrait
+    choose touch-off
+    choose landscape; becomes landscape
+    back 2; BEFORE=$(wc -l <"$OUT/host.txt"); touch_it
+    if since | grep -E "Pointer|Scroll" >/dev/null; then fail "touch reaches the Mac although it is off"
+    elif since | grep "Key { key_code: 30" >/dev/null; then pass "touch is off, and keys still work"
+    else fail "with touch off, keys do not work either"; fi
+    open_settings; choose touch-on; choose auto
+    settle && draw_expected && wait_screen 22-settings-again page-settings-1
+    back 1; tap page-menu-connected about; wait_screen 23-about page-about
+    back 1; tap page-menu-connected diagnostics; sleep 3; shot 24-diagnostics
+    back 2; BEFORE=$(wc -l <"$OUT/host.txt"); touch_it
+    since | grep "action: Down" >/dev/null && pass "touch is on again" || fail "touch does not work after it was off"
+    wait_video 25-after-the-settings
+    [[ $(grep -c STREAMING "$OUT/host.txt") == 3 ]] && pass "no page or setting interrupts the connection" || fail "the connection was interrupted by a page or setting"
+fi
+
 adb logcat -d >"$OUT/logcat.txt"
 section "15 cold starts on a busy phone"
 # The app used to hang on a dark screen if its window arrived while its render

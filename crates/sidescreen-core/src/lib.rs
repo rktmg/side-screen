@@ -2,6 +2,7 @@
 
 pub mod instance;
 pub mod login_item;
+pub mod phone;
 
 use sidescreen_json::{required, required_uint, FromJson, SchemaError, ToJson, Value};
 

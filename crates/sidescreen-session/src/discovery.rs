@@ -176,6 +176,17 @@ impl Macs {
         self.tell(text, Kind::Info);
     }
 
+    /// Something about the app itself does not work.
+    pub fn complain(&mut self, text: impl Into<String>) {
+        self.dismissed = None;
+        self.tell(text, Kind::Problem);
+    }
+
+    /// This complaint is settled.
+    pub fn take_back(&mut self, text: &str) {
+        self.notice.take_if(|n| n.text == text);
+    }
+
     /// The user has read the message. A warning stays.
     pub fn dismiss(&mut self) {
         if self.notice.as_ref().is_some_and(|n| n.kind != Kind::Security) {
@@ -864,6 +875,19 @@ mod tests {
         m.gone(&fail(Problem::Lost), now);
         m.gone(&Err(Failure::new(Problem::Other, "another reason")), now);
         assert_eq!(text(&m), Some("another reason"), "it worked in between");
+    }
+
+    #[test]
+    fn a_complaint_can_be_taken_back() {
+        let mut m = macs(&[]);
+        m.complain("Could not save.");
+        m.take_back("Something else.");
+        assert_eq!(text(&m), Some("Could not save."));
+        m.dismiss();
+        m.complain("Could not save.");
+        assert_eq!(text(&m), Some("Could not save."), "it failed again");
+        m.take_back("Could not save.");
+        assert_eq!(text(&m), None);
     }
 
     #[test]

@@ -83,6 +83,9 @@ requests for the screen are refused, and any input from it ends the connection.
 | Mac | `~/Library/Application Support/SideScreen`, readable only by the user (0600) |
 | Phone | the app's `no_backup` directory (0600), sealed by the Android Keystore |
 
+The phone's settings (`settings.json` beside them) hold only the rotation, touch and
+picture size. A damaged file gives the defaults and has no influence on trust.
+
 **Phone.** The key file is encrypted with an AES-256-GCM key that the Keystore made
 and never gives out, on most phones from secure hardware. The Keystore cannot do
 the handshake itself, because X25519 came only with Android 13. So the key is in the

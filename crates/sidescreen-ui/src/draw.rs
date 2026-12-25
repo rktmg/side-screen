@@ -2,7 +2,7 @@
 
 use crate::canvas::{rgb, wrap, Align, Canvas, Color, Rect};
 use crate::layout::{Area, DevicesLayout, RowLayout, StreamLayout};
-use crate::pages::{fact_columns, Item, Page, HEADING, TEXT as TEXT_SIZE};
+use crate::pages::{fact_columns, is_wide, Item, Page, HEADING, TEXT as TEXT_SIZE};
 use crate::{status_text, Button, Font, Screen, Status, Tone, Ui, LOOKING};
 
 const BACKGROUND: Color = rgb(0x0f172a);
@@ -79,6 +79,23 @@ impl Painter<'_> {
         }
         let pad = 8.0 * self.scale;
         self.line(caption, Rect::new(r.x + pad, r.y, r.w - 2.0 * pad, r.h), size, Align::Center, style.text);
+    }
+
+    /// One of several to choose from. The one in use has a check mark, so that
+    /// it does not only differ in color.
+    fn option(&mut self, name: &str, r: Rect, used: bool, pressed: bool) {
+        let s = self.scale;
+        let mark = if used { 20.0 * s } else { 0.0 };
+        self.button("", r, 17.0, if used { &PRIMARY } else { &OUTLINED }, pressed);
+        let room = r.w - mark - 12.0 * s;
+        let width = self.font.text_width(name, 17.0 * self.text).min(room);
+        let x = r.x + (r.w - mark - width) / 2.0;
+        if used {
+            let y = r.center().1;
+            self.c.line((x, y), (x + 4.5 * s, y + 4.5 * s), 2.2 * s, TEXT);
+            self.c.line((x + 4.5 * s, y + 4.5 * s), (x + 13.0 * s, y - 5.0 * s), 2.2 * s, TEXT);
+        }
+        self.line(name, Rect::new(x + mark, r.y, width + 1.0, r.h), 17.0, Align::Left, TEXT);
     }
 
     fn focus_ring(&mut self, r: Rect) {
@@ -373,9 +390,8 @@ impl Ui {
                 Item::Text(t) => p.paragraph(t, r, TEXT_SIZE, Align::Left, MUTED),
                 Item::Message(t, tone) => {
                     let color = if *tone == Tone::Info { TEXT } else { ERROR_TEXT };
-                    let room = place.button.map_or(r.w, |b| b.x - r.x - 8.0 * s);
-                    p.paragraph(t, Rect { w: room, ..r }, TEXT_SIZE, Align::Left, color);
-                    if let Some(b) = place.button {
+                    p.paragraph(t, place.words, TEXT_SIZE, Align::Left, color);
+                    for b in place.buttons.iter().copied() {
                         if self.is_pressed(Button::Dismiss) {
                             p.c.round_rect(b, radius, PRESSED);
                         }
@@ -391,22 +407,37 @@ impl Ui {
                     let pressed = self.is_pressed(*button);
                     p.c.round_rect(r, radius, if pressed { PRESSED } else { PANEL });
                     let top = 7.0 * s / l.text;
-                    p.line(title, inside(16.0, top, 40.0, 26.0), 19.0, Align::Left, TEXT);
+                    let (at, below) = if is_wide(r.w / s + 0.1) {
+                        let half = r.w * 0.45;
+                        (Rect { x: r.x + 16.0 * s, w: half - 24.0 * s, ..r }, Rect { x: r.x + half, w: r.w - half - 40.0 * s, ..r })
+                    } else {
+                        (inside(16.0, top, 40.0, 26.0), inside(16.0, top + 26.0, 40.0, 22.0))
+                    };
+                    p.line(title, at, 19.0, Align::Left, TEXT);
                     let note = readable_text(note, p.font);
-                    p.line(&note, inside(16.0, top + 26.0, 40.0, 22.0), 15.0, Align::Left, if pressed { TEXT } else { MUTED });
+                    p.line(&note, below, 15.0, Align::Left, if pressed { TEXT } else { MUTED });
                     p.arrow((r.x + r.w - 20.0 * s, r.center().1), 1.0, if pressed { TEXT } else { MUTED });
                 }
                 Item::Mac { id, name, lines } => {
                     p.c.round_rect(r, radius, PANEL);
-                    let button = place.button.unwrap_or(r);
-                    let end = (r.x + r.w - button.x) / s + 8.0;
+                    let end = (r.w - place.words.w) / s;
                     let top = 12.0 * s / l.text;
                     let name = readable(name, p.font);
                     p.line(&name, inside(16.0, top, end, 28.0), 20.0, Align::Left, TEXT);
                     for (i, line) in lines.iter().enumerate() {
                         p.line(line, inside(16.0, top + 28.0 + 22.0 * i as f32, end, 22.0), 15.0, Align::Left, MUTED);
                     }
-                    p.button("Forget", button, 17.0, &OUTLINED, self.is_pressed(Button::Options(*id)));
+                    for b in &place.buttons {
+                        p.button("Forget", *b, 17.0, &OUTLINED, self.is_pressed(Button::Options(*id)));
+                    }
+                }
+                Item::Choice { title, note, options } => {
+                    let (w, head) = (place.words, 28.0 * l.text);
+                    p.line(title, Rect { h: head, ..w }, HEADING, Align::Left, TEXT);
+                    p.paragraph(note, Rect { y: w.y + head, h: w.h - head, ..w }, TEXT_SIZE, Align::Left, MUTED);
+                    for ((button, name, used), b) in options.iter().zip(&place.buttons) {
+                        p.option(name, *b, *used, self.is_pressed(*button));
+                    }
                 }
             }
         }
@@ -467,7 +498,12 @@ impl Ui {
         let pressed = self.is_pressed(Button::Menu);
         if let Some(r) = self.hint_box(&layout) {
             p.c.round_rect(r, r.h / 2.0, BACKGROUND.alpha(235));
-            let text = if layout == StreamLayout::Nothing { "Connected. Go back to disconnect." } else { &connected };
+            let text = match (&layout, self.settings.touch) {
+                (StreamLayout::Nothing, true) => "Connected. Go back to disconnect.",
+                (StreamLayout::Nothing, false) => "Touch is off. Go back to disconnect.",
+                (_, false) => "Connected. Touch is off.",
+                _ => &connected,
+            };
             p.state_line(text, Rect::new(r.x + 16.0 * d, r.y, r.w - 32.0 * d, r.h), Align::Center);
         }
         match layout {
@@ -480,7 +516,7 @@ impl Ui {
             }
             StreamLayout::Panel { state, tip, button } => {
                 p.state_line(&connected, state, Align::Center);
-                p.line("Turn the phone sideways for a larger picture.", tip, 16.0, Align::Center, MUTED);
+                p.line(self.tip(), tip, 16.0, Align::Center, MUTED);
                 p.button("Disconnect", button, 21.0, &OUTLINED, pressed);
             }
         }
@@ -575,7 +611,7 @@ mod tests {
             ui.set_message(None);
             ui.set_font(&mut font);
             ui.set_trusted(vec![crate::TrustedMac { id: [1; 32], name: "Sita's MacBook Pro".into(), key: "1a2b3c4d".into(), since: Some("25 Dec 2026".into()) }]);
-            for page in [Page::Menu, Page::Trusted, Page::Help, Page::About] {
+            for page in crate::tests::PAGES {
                 for (leaf, message) in (0..30).flat_map(|leaf| [(leaf, None), (leaf, Some((crate::tests::MESSAGES[10], Tone::Warning)))]) {
                     ui.screen = Screen::Page(page);
                     ui.leaf = leaf;
@@ -585,8 +621,18 @@ mod tests {
                         break;
                     }
                     for p in &l.places {
-                        if let Item::Text(t) | Item::Message(t, _) = &items[p.item] {
-                            let (px, lines) = fit(&mut font, t, p.rect, TEXT_SIZE * l.text);
+                        let Rect { x, y, w, h } = p.words;
+                        let texts = match &items[p.item] {
+                            Item::Text(t) | Item::Message(t, _) => vec![(t.as_str(), p.words)],
+                            Item::Choice { note, .. } => vec![(*note, Rect::new(x, y, w, h - 28.0 * l.text))],
+                            Item::Fact(name, value) => {
+                                let [(_, a), (_, b)] = fact_columns(w / l.scale).map(|(x, w)| (x * l.scale, w * l.scale));
+                                vec![(*name, Rect::new(x, y, a, h)), (value, Rect::new(x, y, b, h))]
+                            }
+                            _ => Vec::new(),
+                        };
+                        for (t, r) in texts {
+                            let (px, lines) = fit(&mut font, t, r, TEXT_SIZE * l.text);
                             assert!(!lines.iter().any(|l| l.text.ends_with('…')) && px > TEXT_SIZE * l.text * 0.9, "{t:?} on {size:?} {metrics:?}");
                         }
                     }

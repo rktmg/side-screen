@@ -102,7 +102,7 @@ test_settle() {
     check "says why" says "readings \(1[01] without an answer\): adb did not answer"
 }
 
-PASSES=17 # checks of test-android.sh that end with PASS
+PASSES=22 # checks of test-android.sh that end with PASS
 ALL=("settle" "nothing" "slow emulator" "tiny window" "bars at first" "bars come back" "stuck window" "lost emulator" "Android 10" "Android 15" "no root" "no way back" "no second start" "connection error")
 (($# == 0)) || ALL=("$@")
 for trouble in "${ALL[@]}"; do

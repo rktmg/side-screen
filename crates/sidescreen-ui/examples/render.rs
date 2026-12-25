@@ -4,7 +4,8 @@
 //!
 //! Also writes `positions.txt` with the middle of the buttons a test taps on.
 //! `RENDER_NUMBER` is the number to compare, `RENDER_MAC` the Mac's name.
-use sidescreen_input::fit_viewport;
+use sidescreen_core::phone::{PhoneSettings, Rotation, Scaling};
+use sidescreen_input::Placement;
 use sidescreen_ui::{About, Button, Canvas, Font, Mac, Metrics, Missing, Page, Rect, Status, Tone, TrustedMac, Ui};
 use std::time::{Duration, Instant};
 
@@ -27,8 +28,10 @@ fn main() {
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
     let (name, number) = (env("RENDER_MAC", "Test Mac"), env("RENDER_NUMBER", "482913"));
     let name = name.as_str();
-    let (vx, vy, vw, vh) = fit_viewport(VIDEO.0, VIDEO.1, w as u32, h as u32).expect("screen size");
-    let video = Rect::new(vx as f32, vy as f32, vw as f32, vh as f32);
+    let place = |fill| {
+        let p = Placement::new(fill, VIDEO.0, VIDEO.1, w as u32, h as u32).expect("screen size");
+        Rect::new(p.x, p.y, p.w, p.h)
+    };
 
     // What the app reports about itself and the phone; the test says what to expect.
     let about = About {
@@ -63,6 +66,15 @@ fn main() {
             ("trusted", Button::Open(Page::Trusted)),
             ("help", Button::Open(Page::Help)),
             ("about", Button::Open(Page::About)),
+            ("settings", Button::Open(Page::Settings)),
+            ("diagnostics", Button::Open(Page::Diagnostics)),
+            ("auto", Button::Rotation(Rotation::Auto)),
+            ("portrait", Button::Rotation(Rotation::Portrait)),
+            ("landscape", Button::Rotation(Rotation::Landscape)),
+            ("touch-on", Button::TouchInput(true)),
+            ("touch-off", Button::TouchInput(false)),
+            ("fit", Button::Scaling(Scaling::Fit)),
+            ("fill", Button::Scaling(Scaling::Fill)),
             ("home", Button::Home),
             ("up", Button::Up),
             ("next", Button::NextLeaf),
@@ -83,7 +95,7 @@ fn main() {
     };
     let streaming = |ui: &mut Ui| {
         ui.show_connected(name);
-        ui.set_video(Some((video, VIDEO)));
+        ui.set_video(Some((place(false), VIDEO)));
         ui.show_picture();
     };
     save("no-mac", &|ui| ui.set_macs(Vec::new(), Missing::Unknown));
@@ -186,6 +198,41 @@ fn main() {
             (0..leaf).for_each(|_| drop(ui.press(Button::NextLeaf)));
         });
     }
+    // Every leaf of the settings, before and after changing all of them.
+    let changed = PhoneSettings { rotation: Rotation::Landscape, touch: false, scaling: Scaling::Fill };
+    for (label, settings) in [("page-settings", PhoneSettings::default()), ("page-settings-changed", changed)] {
+        for leaf in 0..3 {
+            save(&format!("{label}-{}", leaf + 1), &|ui| {
+                ui.set_settings(settings);
+                page(ui, Page::Settings);
+                (0..leaf).for_each(|_| drop(ui.press(Button::NextLeaf)));
+            });
+        }
+    }
+    save("page-settings-not-saved", &|ui| {
+        ui.set_settings(PhoneSettings { scaling: Scaling::Fill, ..PhoneSettings::default() });
+        page(ui, Page::Settings);
+        ui.set_message(Some(("This phone could not save the settings. Is its storage full?", Tone::Error)));
+    });
+    save("page-menu-touch-off", &|ui| {
+        ui.set_settings(changed);
+        page(ui, Page::Menu);
+    });
+    save("page-diagnostics", &|ui| page(ui, Page::Diagnostics));
+    save("streaming-touch-off", &|ui| {
+        ui.set_settings(PhoneSettings { touch: false, ..PhoneSettings::default() });
+        streaming(ui);
+        let now = Instant::now();
+        ui.tick(now);
+        ui.tick(now + Duration::from_secs(5));
+    });
+    save("streaming-fill", &|ui| {
+        streaming(ui);
+        ui.set_video(Some((place(true), VIDEO)));
+        let now = Instant::now();
+        ui.tick(now);
+        ui.tick(now + Duration::from_secs(5));
+    });
     save("page-about", &|ui| page(ui, Page::About));
     std::fs::write(format!("{dir}/positions.txt"), positions).expect("write");
 }

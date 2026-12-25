@@ -60,6 +60,17 @@ Mac, tap the three dots beside it, or open *Menu → Trusted Macs* on the phone.
 The menu also has help for every step, and is there while the phone shows the
 Mac's screen, too.
 
+*Menu → Settings* on the phone:
+
+- **Screen rotation:** Auto, Portrait or Landscape.
+- **Touch controls the Mac:** when off, no touch, pointer or wheel is sent. The
+  picture and a keyboard still work.
+- **Picture size:** Fit shows the whole screen, Fill cuts off edges instead of
+  leaving black bars.
+
+*Menu → Diagnostics* shows what works: USB debugging, the connection, the size of
+the Mac's screen, pictures per second and the last error.
+
 ## Build
 
     bash scripts/check.sh           # lints and tests

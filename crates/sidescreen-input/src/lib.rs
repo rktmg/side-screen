@@ -56,6 +56,46 @@ pub fn fit_viewport(stream_w: u32, stream_h: u32, disp_w: u32, disp_h: u32) -> R
     Ok((offset_x, offset_y, render_w, render_h))
 }
 
+/// Where a picture goes on a screen, and which part of it is seen there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// On the screen, in pixels.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// The visible part of the picture: left, top, right, bottom in 0.0–1.0.
+    pub part: [f32; 4],
+}
+
+impl Placement {
+    /// `fill`: cover the whole screen and cut off what does not fit. Otherwise
+    /// all of the picture is seen, with bars beside it.
+    pub fn new(fill: bool, stream_w: u32, stream_h: u32, disp_w: u32, disp_h: u32) -> Result<Self, InputError> {
+        let (x, y, w, h) = fit_viewport(stream_w, stream_h, disp_w, disp_h)?;
+        if !fill {
+            return Ok(Self { x: x as f32, y: y as f32, w: w as f32, h: h as f32, part: [0.0, 0.0, 1.0, 1.0] });
+        }
+        let (scale_x, scale_y) = (f64::from(disp_w) / f64::from(stream_w), f64::from(disp_h) / f64::from(stream_h));
+        let scale = scale_x.max(scale_y);
+        // How much of the picture is lost on either side.
+        let (dx, dy) = (((1.0 - scale_x / scale) / 2.0) as f32, ((1.0 - scale_y / scale) / 2.0) as f32);
+        Ok(Self { x: 0.0, y: 0.0, w: disp_w as f32, h: disp_h as f32, part: [dx, dy, 1.0 - dx, 1.0 - dy] })
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// The place in the whole picture (0.0–1.0) that is seen at this pixel. A
+    /// pixel beside the picture counts as its nearest visible edge.
+    pub fn to_picture(&self, x: f32, y: f32) -> (f32, f32) {
+        let [left, top, right, bottom] = self.part;
+        let along = |v: f32, start: f32, size: f32, a: f32, b: f32| a + ((v - start) / size).clamp(0.0, 1.0) * (b - a);
+        (along(x, self.x, self.w, left, right), along(y, self.y, self.h, top, bottom))
+    }
+}
+
 /// Map a normalised touch coordinate from Android display space into
 /// Mac virtual display space, accounting for letterboxing.
 ///
@@ -227,6 +267,53 @@ pub fn android_to_macos_vk(android: u32) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn near((ax, ay): (f32, f32), (bx, by): (f32, f32)) -> bool {
+        (ax - bx).abs() < 0.001 && (ay - by).abs() < 0.001
+    }
+
+    #[test]
+    fn fit_shows_everything_and_maps_as_before() {
+        for (w, h) in [(2400, 1080), (1080, 2400), (1920, 1080), (1000, 1000)] {
+            let p = Placement::new(false, 1920, 1080, w, h).unwrap();
+            assert_eq!(p.part, [0.0, 0.0, 1.0, 1.0]);
+            for (nx, ny) in [(0.0, 0.0), (0.3, 0.45), (0.5, 0.5), (0.9, 0.52)] {
+                let old = touch_to_mac_normalized(nx, ny, 1920, 1080, w, h).unwrap();
+                let new = p.to_picture(nx * w as f32, ny * h as f32);
+                assert!(near(old, new), "{old:?} {new:?} on {w}x{h}");
+            }
+            assert_eq!(p.to_picture(-50.0, 99_999.0), (0.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn fill_covers_the_screen_and_cuts_off_equal_edges() {
+        // 20:9 cuts off above and below, upright at the sides, 16:9 nothing.
+        for ((w, h), sides, ends) in [((2400, 1080), 0.0, 0.1), ((1080, 2400), 0.373_437, 0.0), ((1920, 1080), 0.0, 0.0)] {
+            let p = Placement::new(true, 1920, 1080, w, h).unwrap();
+            assert_eq!((p.x, p.y, p.w, p.h), (0.0, 0.0, w as f32, h as f32));
+            assert!(near((p.part[0], p.part[1]), (sides, ends)) && near((p.part[2], p.part[3]), (1.0 - sides, 1.0 - ends)), "{p:?}");
+            // Not stretched: a pixel of the picture is a square on the screen.
+            let (across, down) = (p.w / ((p.part[2] - p.part[0]) * 1920.0), p.h / ((p.part[3] - p.part[1]) * 1080.0));
+            assert!((across / down - 1.0).abs() < 0.001, "{across} {down}");
+        }
+    }
+
+    #[test]
+    fn a_touch_hits_what_is_seen_under_the_finger() {
+        let p = Placement::new(true, 1920, 1080, 2400, 1080).unwrap();
+        assert!(near(p.to_picture(1200.0, 540.0), (0.5, 0.5)));
+        assert!(near(p.to_picture(0.0, 0.0), (0.0, 0.1)), "the cut-off edge cannot be touched");
+        assert!(near(p.to_picture(2400.0, 1080.0), (1.0, 0.9)));
+        assert!(near(p.to_picture(600.0, 270.0), (0.25, 0.3)));
+        let p = Placement::new(true, 1080, 1920, 2400, 1080).unwrap();
+        assert!(near(p.to_picture(1200.0, 0.0), (0.5, 0.5 - 1080.0 / (1920.0 * 2400.0 / 1080.0) / 2.0)));
+        assert!(p.contains(0.0, 0.0) && p.contains(2399.9, 1079.9) && !p.contains(2400.0, 0.0));
+        for fill in [false, true] {
+            assert_eq!(Placement::new(fill, 0, 1, 1, 1), Err(InputError::InvalidDisplay));
+            assert_eq!(Placement::new(fill, 1, 1, 1, 0), Err(InputError::InvalidViewport));
+        }
+    }
 
     #[test]
     fn center_maps() {

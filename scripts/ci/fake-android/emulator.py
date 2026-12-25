@@ -27,6 +27,7 @@ class Phone:
     def __init__(self, directory, phone, app, api, trouble):
         self.directory, self.command, self.api, self.trouble = directory, [phone, app, os.path.join(directory, "phone")], int(api), trouble
         self.size, self.p, self.starts, self.log, self.log_start, self.frames = (1080, 2400), None, 0, [], 0, None
+        self.held_upright, self.wish = True, 10
         self.root, self.gone_until, self.tunnel = False, 0, True
         for d in ("files", "no_backup"):
             os.makedirs(os.path.join(directory, "phone", d))
@@ -41,6 +42,9 @@ class Phone:
     def read(self, pipe, answers):
         for line in pipe:
             line = line.decode(errors="replace").rstrip()
+            if line.startswith("ORIENTATION"):
+                self.wish = int(line.split()[1])
+                threading.Timer(0.3, self.turn).start()  # not here: `do` needs this thread
             m = re.match(r"\[(\w)\w+\] (.*)", line)
             self.say(f"{m[1]} SideScreen: {m[2]}") if m else answers.append(line)
 
@@ -57,6 +61,15 @@ class Phone:
         while time.time() < end and self.running() and "OK " + command.split()[0] not in self.answers[n:]:
             time.sleep(0.01)
         return self.answers[n:]
+
+    def turn(self):
+        """The window as it is held, unless the app wishes otherwise."""
+        short, long = sorted(self.size)
+        upright = {6: False, 7: True}.get(self.wish, self.held_upright)
+        size = (short, long) if upright else (long, short)
+        if size != self.size:
+            self.size = size
+            self.resize()
 
     def resize(self):
         self.do("size %d %d" % self.size)
@@ -200,7 +213,7 @@ class Phone:
         if a[0] in ("kill-server", "install", "wait-for-device", "settings", "true"):
             return ""
         if a[0] == "getprop":
-            return {"sys.boot_completed": "1", "ro.build.version.release": "9", "ro.build.version.sdk": str(self.api)}[a[1]] + "\r\n"
+            return {"sys.boot_completed": "1", "ro.build.version.release": "9", "ro.product.model": "Fake phone", "ro.build.version.sdk": str(self.api)}[a[1]] + "\r\n"
         if a[0] == "pull":
             shutil.copy("/system/fonts/Roboto-Regular.ttf", a[-1])
             return ""
@@ -210,8 +223,8 @@ class Phone:
                 return ""
             return "".join(l + "\n" for l in self.log[self.log_start :] if "-s" not in a or " SideScreen: " in l)
         if text.startswith("emu rotate"):
-            self.size = self.size[::-1]
-            self.resize()
+            self.held_upright = not self.held_upright
+            self.turn()
             return ""
         if text.startswith("am start"):
             self.start()

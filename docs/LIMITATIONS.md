@@ -15,6 +15,12 @@
 - One cable leads to one Mac, so only one Mac can be *Available* at a time. Other
   trusted Macs are listed as *Disconnected*.
 - The phone looks for a Mac only while the app is open.
+- The phone cannot tell a Mac app that is not open from a missing `adb` or from a
+  question about USB debugging that waits or was refused. It then lists every
+  step; the Mac's window names the reason.
+- *Screen rotation* is a wish: Android ignores it in a divided screen, and
+  newer versions may ignore it on tablets.
+- *Pictures per second* counts what the phone has shown, not what the Mac sent.
 - SideScreen starts only an `adb` signed by Google. With another one, for example
   built by yourself or from MacPorts, run `adb start-server` before. A server that
   runs already is used.

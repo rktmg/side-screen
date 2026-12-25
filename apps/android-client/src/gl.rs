@@ -5,6 +5,7 @@
 use crate::ffi::{AHardwareBuffer, ANativeWindow, ANativeWindow_getHeight, ANativeWindow_getWidth};
 use crate::video::Picture;
 use sidescreen_base::{bail, warn, Context, Result};
+use sidescreen_input::Placement;
 use sidescreen_ui::Rect;
 use std::ffi::{c_char, c_void};
 use std::ptr::{null, null_mut};
@@ -223,15 +224,14 @@ impl Renderer {
         }
     }
 
-    /// Draw the video into `area` (x, y, w, h in pixels) and/or the given part
-    /// of the UI picture, then present. Returns false if the window can no longer be drawn to.
+    /// Draw the video at its place and/or the given part of the UI picture, then present. Returns false if the window can no longer be drawn to.
     #[must_use]
-    pub fn draw(&self, video: Option<(&Picture, [f32; 4])>, ui: Option<Rect>) -> bool {
+    pub fn draw(&self, video: Option<(&Picture, Placement)>, ui: Option<Rect>) -> bool {
         unsafe {
             glViewport(0, 0, self.width, self.height);
             glClearColor(0.0, 0.0, 0.0, 1.0);
             glClear(0x4000);
-            let image = video.map_or(null_mut(), |(p, area)| self.draw_video(p, area));
+            let image = video.map_or(null_mut(), |(p, place)| self.draw_video(p, place));
             if let Some(r) = ui {
                 glEnable(GL_BLEND);
                 glBlendFunc(1, 0x0303); // premultiplied alpha
@@ -260,7 +260,7 @@ impl Renderer {
         [x / sw * 2.0 - 1.0, 1.0 - y / sh * 2.0, (x + w) / sw * 2.0 - 1.0, 1.0 - (y + h) / sh * 2.0]
     }
 
-    unsafe fn draw_video(&self, picture: &Picture, [x, y, w, h]: [f32; 4]) -> Egl {
+    unsafe fn draw_video(&self, picture: &Picture, place: Placement) -> Egl {
         let Some((buffer, uv)) = picture.buffer() else {
             return null_mut();
         };
@@ -275,7 +275,11 @@ impl Renderer {
             glUseProgram(self.video_program);
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, self.video_texture);
             (self.target_texture)(GL_TEXTURE_EXTERNAL_OES, image);
-            quad(self.clip(x, y, w, h), uv);
+            // The part of the picture that is seen, within the buffer.
+            let [left, top, right, bottom] = uv;
+            let (w, h) = (right - left, bottom - top);
+            let [a, b, c, d] = place.part;
+            quad(self.clip(place.x, place.y, place.w, place.h), [left + a * w, top + b * h, left + c * w, top + d * h]);
             image
         }
     }

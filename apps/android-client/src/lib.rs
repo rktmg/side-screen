@@ -19,8 +19,9 @@ mod video;
 use ffi::*;
 use sidescreen_base::handover::{Handover, Wake};
 use sidescreen_base::{info, warn};
+use sidescreen_core::phone::Rotation;
 use sidescreen_session::discovery::Usb;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +58,8 @@ struct Glue {
     usb: Mutex<Usb>,
     /// The render thread wants to know `usb` as it is now.
     ask_usb: AtomicBool,
+    /// How the user wants the screen to turn.
+    rotation: Mutex<Rotation>,
     screen_reader: accessibility::Bridge,
 }
 unsafe impl Send for Glue {}
@@ -72,6 +75,13 @@ impl Glue {
         self.screen_reader.wake();
     }
 
+    pub(crate) fn set_rotation(&self, new: Rotation) {
+        let old = std::mem::replace(&mut *self.rotation.lock().unwrap_or_else(PoisonError::into_inner), new);
+        if old != new {
+            self.screen_reader.wake();
+        }
+    }
+
     pub(crate) fn environment(&self) -> Environment {
         *self.environment.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -83,6 +93,8 @@ struct Instance {
     views: RefCell<accessibility::Views>,
     /// Used on the UI thread only.
     bars: RefCell<immersive::Bars>,
+    /// What Android was asked for last. Used on the UI thread only.
+    rotation: Cell<Rotation>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -121,6 +133,13 @@ unsafe extern "C" fn on_wake(_: i32, _: i32, activity: *mut c_void) -> i32 {
     let instance = unsafe { instance(a) };
     // Safety: the looper calls this on the UI thread, until `destroy`.
     unsafe { instance.views.borrow_mut().sync(a, &instance.glue.screen_reader) };
+    let rotation = *instance.glue.rotation.lock().unwrap_or_else(PoisonError::into_inner);
+    if instance.rotation.replace(rotation) != rotation {
+        info!("Screen rotation: {rotation:?}");
+        if unsafe { system::set_rotation(a, rotation) }.is_none() {
+            warn!("Android refused to turn the screen");
+        }
+    }
     if instance.glue.ask_usb.swap(false, Ordering::Acquire) {
         unsafe { look_at_usb(a) };
         instance.glue.handover.request(|_| {}); // wakes the render thread
@@ -206,6 +225,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(activity: *mut ANativeActivity
         environment: Mutex::new(unsafe { system::environment(activity) }),
         usb: Mutex::new(unsafe { system::usb(activity) }),
         ask_usb: AtomicBool::new(false),
+        rotation: Mutex::default(),
         screen_reader,
     });
     let (for_thread, ptr) = (Arc::clone(&glue), ActivityPtr(activity));
@@ -225,5 +245,5 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(activity: *mut ANativeActivity
         warn!("cannot start the UI thread: {e}");
         glue.handover.finish();
     }
-    unsafe { (*activity).instance = Box::into_raw(Box::new(Instance { glue, views: RefCell::new(views), bars: RefCell::new(bars), thread: thread.ok() })).cast() };
+    unsafe { (*activity).instance = Box::into_raw(Box::new(Instance { glue, views: RefCell::new(views), bars: RefCell::new(bars), rotation: Cell::default(), thread: thread.ok() })).cast() };
 }

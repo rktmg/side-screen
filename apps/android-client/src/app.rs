@@ -8,16 +8,18 @@ use crate::system::Environment;
 use crate::{Glue, Looper, Resources};
 use sidescreen_base::handover::Wake;
 use sidescreen_base::{info, warn, Error};
-use sidescreen_input::fit_viewport;
+use sidescreen_core::phone::{PhoneSettings, Scaling};
+use sidescreen_diagnostics::FrameMeter;
+use sidescreen_input::Placement;
 use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT};
 use sidescreen_security::trust::Comparison;
 use sidescreen_security::{Identity, Kept, PublicKey, TrustStore};
 use sidescreen_session::client::{self, connect, Cancel, Failure, HostInfo, Me, Problem, Remote};
 use sidescreen_session::discovery::{self, Do, Kind, Macs, Phase, Usb};
-use sidescreen_ui::{About, Action, Back, Canvas, Direction, Font, Mac, Missing, Rect, Screen, Status, Tone, Touch, TrustedMac, Ui};
+use sidescreen_ui::{About, Action, Back, Canvas, Diagnostics, Direction, Font, Mac, Missing, Page, Rect, Screen, Status, Tone, Touch, TrustedMac, Ui};
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -32,6 +34,10 @@ const RENEW: Duration = Duration::from_millis(300);
 /// Pictures to draw after a resize. Graphics drivers may already hold a buffer
 /// of the old size, so the first picture can still come out wrong.
 const DRAWS_AFTER_RESIZE: u32 = 3;
+
+/// How often the values on the diagnostics page are read again.
+const DIAGNOSE_EVERY: Duration = Duration::from_secs(1);
+const NOT_SAVED: &str = "This phone could not save the settings. Is its storage full?";
 
 const KEY_BACK: i32 = 4;
 const KEY_ESCAPE: i32 = 111;
@@ -70,6 +76,8 @@ struct App {
     extra_draws: u32,
     canvas: Canvas,
     environment: Environment,
+    settings: PhoneSettings,
+    settings_file: Option<PathBuf>,
     me: Arc<Me>,
     trusted: Arc<TrustStore>,
     macs: Macs,
@@ -86,6 +94,13 @@ struct App {
     tx: Sender<(u64, Event)>,
     screen_kept_on: bool,
     source: Option<Arc<FrameSource>>,
+    /// The pictures of this connection.
+    meter: FrameMeter,
+    /// For the user, with the time.
+    last_error: Option<String>,
+    last_connection: Option<String>,
+    /// While the diagnostics are on the screen: when to read them again.
+    diagnose_at: Option<Instant>,
     /// Newest picture first. The older one is kept for one more frame because
     /// the GPU may still be reading it.
     pictures: [Option<Picture>; 2],
@@ -119,7 +134,10 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
     // requested while the font was still loading.
     glue.handover.attach(Looper(looper));
 
-    let (me, trusted) = open_identity(activity);
+    let directory = own_directory(activity);
+    let (me, trusted) = open_identity(activity, directory.as_deref());
+    let settings_file = directory.map(|d| d.join("settings.json"));
+    let settings = open_settings(settings_file.as_deref());
     let (tx, rx) = mpsc::channel();
     let mut app = App {
         activity,
@@ -132,6 +150,8 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         extra_draws: 0,
         canvas: Canvas::new(0, 0),
         environment: Environment::default(),
+        settings,
+        settings_file,
         me: Arc::new(me),
         macs: Macs::new(Arc::clone(&trusted)),
         trusted,
@@ -144,6 +164,10 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         tx,
         screen_kept_on: false,
         source: None,
+        meter: FrameMeter::default(),
+        last_error: None,
+        last_connection: None,
+        diagnose_at: None,
         pictures: [None, None],
         ui_wakes_at: None,
         touching_video: None,
@@ -153,9 +177,10 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
 
     app.ui.set_font(&mut app.font);
     app.ui.set_about(about());
+    app.ui.set_settings(settings);
 
     loop {
-        let deadline = [app.ui_wakes_at, app.retry_window_at, app.next_look(), app.macs.deadline()].into_iter().flatten().min();
+        let deadline = [app.ui_wakes_at, app.retry_window_at, app.next_look(), app.macs.deadline(), app.diagnose_at].into_iter().flatten().min();
         let timeout = match deadline {
             _ if app.extra_draws > 0 && app.renderer.is_some() => 16,
             Some(t) => t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1,
@@ -179,6 +204,8 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
             app.on_event(link, event);
         }
         app.look_after_link();
+        glue.set_rotation(app.settings.rotation);
+        app.diagnose(glue);
         if app.retry_window_at.is_some_and(|t| Instant::now() >= t) {
             app.open_window();
         }
@@ -193,7 +220,34 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
 /// This phone's key and the Macs it trusts, from the app's private directory.
 /// If they cannot be read or kept now, everything works, but the Mac asks again
 /// after the next start. The files are not touched then.
-fn open_identity(activity: *mut ANativeActivity) -> (Me, Arc<TrustStore>) {
+fn open_identity(activity: *mut ANativeActivity, directory: Option<&Path>) -> (Me, Arc<TrustStore>) {
+    let (identity, trusted) = match directory {
+        Some(d) => match Identity::load_or_create_in(&d.join("identity.json"), &Keystore(activity)) {
+            (identity, Kept::Temporary) => (identity, TrustStore::in_memory()),
+            (identity, _) => {
+                let trusted = TrustStore::open(&d.join("trusted.json"), &identity);
+                (identity, trusted)
+            }
+        },
+        None => (Identity::generate(), TrustStore::in_memory()),
+    };
+    let trusted = Arc::new(trusted);
+    info!("This phone is {}, trusted Macs: {}", identity.public(), trusted.list().len());
+    (Me { identity, name: device_name(), app_version: env!("CARGO_PKG_VERSION").into(), trusted: Arc::clone(&trusted) }, trusted)
+}
+
+/// Never a reason not to start: what cannot be read is replaced by a default.
+fn open_settings(file: Option<&Path>) -> PhoneSettings {
+    let settings = file.map_or_else(|| Ok(PhoneSettings::default()), PhoneSettings::load).unwrap_or_else(|e| {
+        warn!("the settings are damaged, using the defaults: {e}");
+        PhoneSettings::default()
+    });
+    info!("{settings:?}");
+    settings
+}
+
+/// The app's private directory, which is never backed up or copied.
+fn own_directory(activity: *mut ANativeActivity) -> Option<PathBuf> {
     // Safety: the activity outlives this thread, and the path never changes.
     let files = unsafe {
         let p = (*activity).internal_data_path;
@@ -208,19 +262,7 @@ fn open_identity(activity: *mut ANativeActivity) -> (Me, Arc<TrustStore>) {
             }
         }
     }
-    let (identity, trusted) = match no_backup.or(files) {
-        Some(d) => match Identity::load_or_create_in(&d.join("identity.json"), &Keystore(activity)) {
-            (identity, Kept::Temporary) => (identity, TrustStore::in_memory()),
-            (identity, _) => {
-                let trusted = TrustStore::open(&d.join("trusted.json"), &identity);
-                (identity, trusted)
-            }
-        },
-        None => (Identity::generate(), TrustStore::in_memory()),
-    };
-    let trusted = Arc::new(trusted);
-    info!("This phone is {}, trusted Macs: {}", identity.public(), trusted.list().len());
-    (Me { identity, name: device_name(), app_version: env!("CARGO_PKG_VERSION").into(), trusted: Arc::clone(&trusted) }, trusted)
+    no_backup.or(files)
 }
 
 impl App {
@@ -300,11 +342,11 @@ impl App {
 
     // ── Rendering ─────────────────────────────────────────────────────────
 
-    /// Where the video goes on screen: (x, y, w, h).
-    fn video_area(&self) -> Option<[f32; 4]> {
+    /// Where the video goes on screen.
+    fn video_place(&self) -> Option<Placement> {
         let (s, r) = (self.source.as_ref()?, self.renderer.as_ref()?);
-        let (x, y, w, h) = fit_viewport(s.width, s.height, r.width as u32, r.height as u32).ok()?;
-        Some([x as f32, y as f32, w as f32, h as f32])
+        let fill = self.settings.scaling == Scaling::Fill;
+        Placement::new(fill, s.width, s.height, r.width as u32, r.height as u32).ok()
     }
 
     fn render(&mut self) {
@@ -314,6 +356,9 @@ impl App {
         if let Some(p) = new_picture {
             let previous = self.pictures[0].replace(p);
             self.pictures[1] = previous;
+            if self.renderer.is_some() {
+                self.meter.picture(); // seen, not only decoded
+            }
             self.ui.show_picture();
         }
 
@@ -323,9 +368,9 @@ impl App {
             }
             self.resize();
         }
-        let area = self.video_area();
+        let place = self.video_place();
         let picture_size = self.source.as_ref().map(|s| (s.width, s.height));
-        self.ui.set_video(area.zip(picture_size).map(|([x, y, w, h], size)| (Rect::new(x, y, w, h), size)));
+        self.ui.set_video(place.zip(picture_size).map(|(p, size)| (Rect::new(p.x, p.y, p.w, p.h), size)));
         let Some(renderer) = &self.renderer else { return };
 
         let overlay = self.ui.overlay();
@@ -338,11 +383,63 @@ impl App {
         }
         if redraw || self.extra_draws > 0 {
             self.extra_draws = self.extra_draws.saturating_sub(1);
-            let video = self.pictures[0].as_ref().zip(area);
+            let video = self.pictures[0].as_ref().zip(place);
             if !renderer.draw(video, overlay) {
                 self.renderer = None;
                 self.retry_window_at = Some(Instant::now() + WINDOW_RETRY);
             }
+        }
+    }
+
+    /// Read the values on the diagnostics page, while it is seen.
+    fn diagnose(&mut self, glue: &Glue) {
+        if self.ui.screen != Screen::Page(Page::Diagnostics) || self.renderer.is_none() {
+            self.diagnose_at = None;
+            return;
+        }
+        let now = Instant::now();
+        if self.diagnose_at.is_some_and(|t| now < t) {
+            return;
+        }
+        self.diagnose_at = Some(now + DIAGNOSE_EVERY);
+        glue.ask_usb();
+        let is_live = self.source.is_some();
+        self.ui.set_diagnostics(Diagnostics {
+            debugging: self.usb.debugging,
+            power: self.usb.power,
+            rate: self.meter.rate(now).filter(|_| is_live),
+            pictures: is_live.then(|| self.meter.pictures()),
+            last_error: self.last_error.clone(),
+            last_connection: self.last_connection.clone(),
+        });
+    }
+
+    /// Use new settings at once, and keep them.
+    fn set_settings(&mut self, new: PhoneSettings) {
+        info!("{new:?}");
+        if !new.touch {
+            self.release_video_touch(); // while that may still be sent
+        }
+        self.settings = new;
+        self.extra_draws = DRAWS_AFTER_RESIZE; // the picture may move
+        let saved = self.settings_file.as_ref().map(|f| new.save(f));
+        match saved {
+            Some(Ok(())) => self.macs.take_back(NOT_SAVED),
+            other => {
+                warn!("the settings are not saved: {other:?}");
+                self.macs.complain(NOT_SAVED);
+            }
+        }
+    }
+
+    /// The only way for input to the Mac. Touches and pointers end here if the
+    /// user has switched them off.
+    fn send_to_mac(&self, event: InputEvent) {
+        if !self.settings.touch && matches!(event, InputEvent::Pointer { .. } | InputEvent::Scroll { .. }) {
+            return;
+        }
+        if let Some(remote) = self.remote() {
+            remote.send_input(event);
         }
     }
 
@@ -429,6 +526,7 @@ impl App {
         self.comparison = None;
         self.pictures = [None, None];
         self.source = None;
+        self.meter = FrameMeter::default();
         self.touching_video = None;
         self.touching_ui = false;
     }
@@ -475,6 +573,7 @@ impl App {
             }
             Event::News(client::Event::Streaming) => {
                 self.macs.streaming();
+                self.last_connection = local_day(now_since_1970()).zip(local_clock()).map(|(day, time)| format!("{day}, {time}"));
                 Do::Nothing
             }
             Event::Video(source) => {
@@ -484,6 +583,11 @@ impl App {
             Event::Ended(result) => {
                 self.link = None;
                 self.look_at = Instant::now() + if result.is_ok() { RENEW } else { LOOK_AGAIN };
+                if let Err(f) = &result {
+                    if !matches!(f.problem, Problem::NoCable | Problem::NoAnswer | Problem::Cancelled) {
+                        self.last_error = Some(local_clock().map_or_else(|| f.to_string(), |t| format!("{f} ({t})")));
+                    }
+                }
                 self.last_end = result.as_ref().map_or_else(|f| f.problem, |()| Problem::NoAnswer);
                 self.connection_gone();
                 self.macs.gone(&result, Instant::now());
@@ -600,6 +704,7 @@ impl App {
                 self.close_link();
                 self.macs.say("Disconnected.");
             }
+            Some(Action::Set(settings)) => self.set_settings(settings),
             None => {}
         }
     }
@@ -641,8 +746,8 @@ impl App {
             return false;
         }
         if to_mac {
-            if let (Some(r), 0 | 1) = (self.remote(), action) {
-                r.send_input(InputEvent::Key { key_code: key as u32, pressed: down });
+            if matches!(action, 0 | 1) {
+                self.send_to_mac(InputEvent::Key { key_code: key as u32, pressed: down });
             }
             return true;
         }
@@ -669,8 +774,8 @@ impl App {
 
     /// Let go of the Mac's mouse button if a dialog interrupts a touch.
     fn release_video_touch(&mut self) {
-        if let (Some((x, y)), Some(remote)) = (self.touching_video.take(), self.remote()) {
-            remote.send_input(InputEvent::Pointer { x, y, action: PointerAction::Cancel, pointer_id: 0 });
+        if let Some((x, y)) = self.touching_video.take() {
+            self.send_to_mac(InputEvent::Pointer { x, y, action: PointerAction::Cancel, pointer_id: 0 });
         }
     }
 
@@ -685,7 +790,7 @@ impl App {
             // While a screen reader is on, one finger explores: it "hovers".
             7 | 9 => {
                 if self.environment.screen_reader {
-                    self.hover = self.ui.nodes().iter().position(|n| n.rect.contains(x, y));
+                    self.hover = self.ui.nodes().iter().rposition(|n| n.rect.contains(x, y));
                 }
                 return;
             }
@@ -704,12 +809,12 @@ impl App {
             self.touch_ui(action, point(0));
             return true;
         }
-        let Some([vx, vy, vw, vh]) = self.video_area() else {
+        let Some(place) = self.video_place() else {
             return true;
         };
         let on_video = {
             let (x, y) = point(0);
-            x >= vx && x < vx + vw && y >= vy && y < vy + vh
+            place.contains(x, y)
         };
         // A gesture belongs to the side it started on.
         if action == 0 {
@@ -722,16 +827,16 @@ impl App {
             return true;
         }
 
-        let Some(remote) = self.remote().cloned() else {
+        if self.remote().is_none() {
             return true;
-        };
+        }
         let relative = |i| {
             let (x, y) = point(i);
-            (((x - vx) / vw).clamp(0.0, 1.0), ((y - vy) / vh).clamp(0.0, 1.0))
+            place.to_picture(x, y)
         };
-        let send = |i: usize, action: PointerAction| {
+        let send = |app: &Self, i: usize, action: PointerAction| {
             let (x, y) = relative(i);
-            remote.send_input(InputEvent::Pointer {
+            app.send_to_mac(InputEvent::Pointer {
                 x,
                 y,
                 action,
@@ -742,20 +847,20 @@ impl App {
         match action {
             0 => {
                 self.touching_video = Some(relative(0));
-                send(0, PointerAction::Down);
+                send(self, 0, PointerAction::Down);
             }
-            1 if self.touching_video.take().is_some() => send(0, PointerAction::Up),
+            1 if self.touching_video.take().is_some() => send(self, 0, PointerAction::Up),
             2 if self.touching_video.is_some() => {
                 self.touching_video = Some(relative(0));
-                (0..count).for_each(|i| send(i, PointerAction::Move));
+                (0..count).for_each(|i| send(self, i, PointerAction::Move));
             }
-            3 if self.touching_video.take().is_some() => send(0, PointerAction::Cancel),
-            5 if self.touching_video.is_some() && index < count => send(index, PointerAction::Down),
-            6 if self.touching_video.is_some() && index < count => send(index, PointerAction::Up),
-            7 => send(0, PointerAction::Move), // mouse or stylus hovering
+            3 if self.touching_video.take().is_some() => send(self, 0, PointerAction::Cancel),
+            5 if self.touching_video.is_some() && index < count => send(self, index, PointerAction::Down),
+            6 if self.touching_video.is_some() && index < count => send(self, index, PointerAction::Up),
+            7 => send(self, 0, PointerAction::Move), // mouse or stylus hovering
             8 => {
                 let axis = |a| unsafe { AMotionEvent_getAxisValue(event, a, 0) };
-                remote.send_input(InputEvent::Scroll { delta_x: axis(10), delta_y: axis(9) });
+                self.send_to_mac(InputEvent::Scroll { delta_x: axis(10), delta_y: axis(9) });
             }
             _ => {}
         }
@@ -794,6 +899,16 @@ fn local_time(seconds: u64) -> Option<Tm> {
     let seconds = i64::try_from(seconds).ok().filter(|s| *s > 1_500_000_000)?;
     let mut tm = Tm::default();
     (!unsafe { localtime_r(&seconds, &mut tm) }.is_null()).then_some(tm)
+}
+
+fn now_since_1970() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The time of day, like 14:05.
+fn local_clock() -> Option<String> {
+    let tm = local_time(now_since_1970())?;
+    Some(format!("{}:{:02}", tm.hour, tm.minute))
 }
 
 fn local_day(seconds: u64) -> Option<String> {

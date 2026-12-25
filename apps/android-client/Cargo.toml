@@ -10,6 +10,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 sidescreen-base     = { path = "../../crates/sidescreen-base" }
+sidescreen-core     = { path = "../../crates/sidescreen-core" }
+sidescreen-diagnostics = { path = "../../crates/sidescreen-diagnostics" }
 sidescreen-input    = { path = "../../crates/sidescreen-input" }
 sidescreen-protocol = { path = "../../crates/sidescreen-protocol" }
 sidescreen-security = { path = "../../crates/sidescreen-security" }

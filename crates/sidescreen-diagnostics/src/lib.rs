@@ -1,5 +1,6 @@
 //! Real-time diagnostics counters. All fields are atomics — no locking needed.
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Diagnostics {
@@ -51,9 +52,62 @@ impl Diagnostics {
     }
 }
 
+/// Counts the pictures that are shown, and how many per second.
+#[derive(Debug, Default)]
+pub struct FrameMeter {
+    pictures: u64,
+    /// The last look at the clock, and the count then.
+    sampled: Option<(Instant, u64)>,
+    rate: Option<f32>,
+}
+
+impl FrameMeter {
+    /// Shorter measurements say little.
+    const SHORTEST: Duration = Duration::from_millis(900);
+    /// Nobody has looked for so long that an average would hide what is now.
+    const LONGEST: Duration = Duration::from_secs(5);
+
+    pub fn picture(&mut self) {
+        self.pictures += 1;
+    }
+
+    pub fn pictures(&self) -> u64 {
+        self.pictures
+    }
+
+    /// Pictures per second since the last look. `None` until it was measured.
+    pub fn rate(&mut self, now: Instant) -> Option<f32> {
+        let Some((then, count)) = self.sampled else {
+            self.sampled = Some((now, self.pictures));
+            return None;
+        };
+        let passed = now.saturating_duration_since(then);
+        if passed >= Self::SHORTEST {
+            self.rate = (passed <= Self::LONGEST).then(|| (self.pictures - count) as f32 / passed.as_secs_f32());
+            self.sampled = Some((now, self.pictures));
+        }
+        self.rate
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_rate_is_measured_or_not_given() {
+        let (mut m, start) = (FrameMeter::default(), Instant::now());
+        let ms = Duration::from_millis;
+        assert_eq!(m.rate(start), None);
+        (0..30).for_each(|_| m.picture());
+        assert_eq!(m.rate(start + ms(500)), None, "too early to tell");
+        assert_eq!(m.rate(start + ms(1000)), Some(30.0));
+        assert_eq!(m.rate(start + ms(1100)), Some(30.0), "the last measurement");
+        assert_eq!(m.rate(start + ms(2000)), Some(0.0), "a still picture");
+        (0..10).for_each(|_| m.picture());
+        assert_eq!(m.rate(start + ms(60_000)), None, "an average of a minute says nothing about now");
+        (0..20).for_each(|_| m.picture());
+        assert_eq!((m.rate(start + ms(62_000)), m.pictures()), (Some(10.0), 60));
+    }
     #[test]
     fn counters_increment() {
         let d = Diagnostics::default();

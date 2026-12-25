@@ -10,6 +10,7 @@ import atexit, json, os, re, shutil, signal, socket, subprocess, sys, threading,
 
 FAKE, APP, REPLAY, RENDER, FONT, OUT = sys.argv[1:]
 DATA = os.path.join(OUT, "data")
+VERSION = re.search(r'^version = "(.*)"', open("Cargo.toml").read(), re.M).group(1)
 failures = 0
 children = []  # ended with this test, however it ends
 atexit.register(lambda: [p.kill() for p in children if p.poll() is None])
@@ -379,6 +380,209 @@ def pages(name, **device):
     phone.do("key 4")
     phone.shows("available")
     mac.kill()
+    phone.end()
+
+
+def settings():
+    """Every setting does what it says, at once, and after a restart."""
+    name = "settings"
+    phone, mac = Phone(name), Mac(name)
+    file = os.path.join(phone.private, "no_backup", "settings.json")
+    result(phone.says("PhoneSettings { rotation: Auto, touch: true, scaling: Fit }"), f"{name}: the first start uses the defaults")
+    result(not os.path.exists(file), f"{name}: and saves nothing")
+    result(not any(l.startswith("ORIENTATION") for l in phone.log), f"{name}: nor asks Android to turn")
+    get_to_know(phone, mac)
+    phone.shows("streaming")
+    streams = lambda: sum("STREAMING" in l for l in mac.lines)
+    pointers = lambda n: [l for l in mac.lines[n:] if "Pointer" in l or "Scroll" in l]
+    seen = lambda: [l for l in phone.log if l.startswith("VIDEO")][-1]
+    frames = lambda: int(next(l for l in phone.do("frames") if l.startswith("FRAMES")).split()[1])
+
+    def open_settings():
+        phone.do("key 4")
+        phone.tap("menu", "open-menu")
+        phone.tap("page-menu-connected", "settings")
+
+    def back_to_the_picture():
+        phone.do("key 4")
+        phone.do("key 4")
+
+    def choose(button):
+        """On whichever leaf the button is."""
+        for leaf in (1, 2, 3):
+            if (f"page-settings-{leaf}", button) in phone.at:
+                for _ in range(leaf - 1):
+                    phone.tap("page-settings-1", "next")
+                phone.tap(f"page-settings-{leaf}", button)
+                for _ in range(leaf - 1):
+                    phone.tap(f"page-settings-{leaf}", "previous")
+                return
+        result(False, f"{name}: no button '{button}'")
+
+    # Rotation, while the Mac's screen is shown.
+    open_settings()
+    phone.shows("page-settings-1", save="settings-page")
+    choose("portrait")
+    result(phone.says("ORIENTATION 7"), f"{name}: Portrait asks Android for it")
+    choose("landscape")
+    result(phone.says("ORIENTATION 6"), f"{name}: Landscape, too")
+    phone.size(phone.h, phone.w)  # as Android then does
+
+    # Touch off: nothing of it reaches the Mac, whatever kind it is.
+    choose("touch-off")
+    choose("fill")
+    phone.shows("page-settings-changed-1", save="settings-page-changed")
+    result(json.load(open(file)) == {"rotation": "landscape", "touch": False, "scaling": "fill"}, f"{name}: all of it is saved")
+    phone.do("key 4")
+    phone.do("key 4")
+    phone.shows("streaming-fill", save="settings-fill")
+    result(seen() == f"VIDEO at 0 0 {phone.w} {phone.h} shows 0 100 1000 900", f"{name}: Fill covers the window and cuts off two edges ({seen()})")
+
+    def every_touch():
+        x, y = phone.w / 2, phone.h / 2
+        for command in (f"tap {x} {y}", f"down {x} {y}", f"move {x + 90} {y}", f"up {x + 90} {y}", f"hover {x} {y}", f"scroll {x} {y}", "tap 3 3"):
+            phone.do(command)
+
+    n, shown = len(mac.lines), frames()
+    every_touch()
+    phone.do("key 29")
+    result(wait(lambda: any("Key { key_code: 29" in l for l in mac.lines[n:]), 5), f"{name}: with touch off, a keyboard still works")
+    result(not pointers(n), f"{name}: with touch off, no touch, pointer or wheel reaches the Mac")
+    result(wait(lambda: frames() > shown + 10, 5), f"{name}: the picture goes on")
+    phone.do(f"down {phone.w / 2} {phone.h / 2}")
+    phone.do("key 4")
+    time.sleep(0.5)
+    result(not pointers(n), f"{name}: not even the end of a touch")
+    phone.do(f"up {phone.w / 2} {phone.h / 2}")
+    phone.do("key 4")
+
+    # On again: the same connection, and what is under the finger is hit.
+    open_settings()
+    choose("touch-on")
+    back_to_the_picture()
+    n = len(mac.lines)
+    every_touch()
+    result(wait(lambda: any("Scroll" in l for l in pointers(n)) and sum("Down" in l for l in pointers(n)) == 3, 5), f"{name}: with touch on, everything arrives")
+    down = [re.search(r"x: ([\d.]+), y: ([\d.]+)", l).groups() for l in pointers(n) if "Down" in l]
+    near = lambda p, x, y: abs(float(p[0]) - x) < 0.005 and abs(float(p[1]) - y) < 0.005
+    result(len(down) == 3 and near(down[0], 0.5, 0.5), f"{name}: Fill: the middle is the middle ({down})")
+    result(len(down) == 3 and near(down[2], 0.001, 0.102), f"{name}: Fill: the corner is the first point that is not cut off")
+    open_settings()
+    choose("fit")
+    back_to_the_picture()
+    phone.shows("streaming-later")
+    result(seen() == "VIDEO at 240 0 2160 1080 shows 0 0 1000 1000", f"{name}: Fit shows all of it ({seen()})")
+    n = len(mac.lines)
+    phone.do("tap 243 3")
+    result(wait(lambda: any("Down" in l for l in pointers(n)), 5), f"{name}: Fit: touch arrives")
+    result(near(re.search(r"x: ([\d.]+), y: ([\d.]+)", pointers(n)[0]).groups(), 0.0016, 0.0028), f"{name}: Fit: the corner is the corner")
+    n = len(mac.lines)
+    phone.do("tap 100 500")
+    time.sleep(0.5)
+    result(not pointers(n), f"{name}: Fit: the black bar is not the Mac")
+    result(streams() == 1, f"{name}: no setting has interrupted the connection")
+
+    # In the background and back, then a restart.
+    open_settings()
+    choose("touch-off")
+    back_to_the_picture()
+    phone.do("hide")
+    phone.do("show")
+    n = len(mac.lines)
+    every_touch()
+    time.sleep(0.5)
+    result(not pointers(n), f"{name}: touch stays off after leaving the app")
+    phone.end()
+    phone = Phone(name, w=2400, h=1080)
+    result(phone.says("PhoneSettings { rotation: Landscape, touch: false, scaling: Fit }"), f"{name}: kept over a restart")
+    result(phone.says("ORIENTATION 6"), f"{name}: the rotation, too, from the start")
+    phone.shows("available", 12)
+    phone.tap("available", "mac")
+    phone.shows("streaming-touch-off", 12, save="settings-touch-off")
+    n = len(mac.lines)
+    every_touch()
+    time.sleep(0.5)
+    result(not pointers(n), f"{name}: touch is still off")
+    phone.do("key 4")
+    phone.do("key 4")
+    phone.end()
+
+    # A damaged file, and values from another version.
+    trusted = open(os.path.join(phone.private, "no_backup", "trusted.json")).read()
+    for text, expected in [
+        ('{"rotation": "portr', "PhoneSettings { rotation: Auto, touch: true, scaling: Fit }"),
+        ("\0\1\2", "PhoneSettings { rotation: Auto, touch: true, scaling: Fit }"),
+        ('{"rotation": "diagonal", "touch": false, "scaling": 3}', "PhoneSettings { rotation: Auto, touch: false, scaling: Fit }"),
+    ]:
+        open(file, "w").write(text)
+        phone = Phone(name)
+        result(phone.says(expected), f"{name}: {text!r} gives safe values")
+        phone.shows("available", 12)
+        phone.end()
+    result(open(os.path.join(phone.private, "no_backup", "trusted.json")).read() == trusted, f"{name}: none of it touches the trusted Macs")
+
+    # Settings that cannot be saved are used, but the user is told.
+    os.remove(file)
+    os.mkdir(file)
+    phone = Phone(name)
+    phone.shows("available", 12)
+    phone.tap("available", "open-menu")
+    phone.tap("page-menu", "settings")
+    choose("fill")
+    phone.shows("page-settings-not-saved", save="settings-not-saved")
+    os.rmdir(file)
+    phone.tap("page-settings-not-saved", "fit")
+    phone.shows("page-settings-1")
+    result(json.load(open(file))["scaling"] == "fit", f"{name}: saved once that works again")
+    phone.end()
+    mac.kill()
+
+
+def diagnostics():
+    """Read out by a screen reader, so that every value can be checked."""
+    name = "diagnostics"
+    phone = Phone(name, reader=1, api=29)
+    lines = lambda: [l.split(" ", 5)[5] for l in phone.do("views") if l.startswith("VIEW")]
+    has = lambda *facts: wait(lambda: set(facts) <= set(lines()), 5)
+    phone.tap("no-mac", "open-menu")
+    phone.tap("page-menu", "diagnostics")
+    result(has("State: Not connected", "USB debugging: On", "Power by cable: Yes", "USB connection: No Mac can be reached", "Search: Looking for a Mac", "Trusted Macs: 0"), f"{name}: without a Mac")
+    result(has("Last connected: Not available", "Last error: None since the start", "Mac's screen: Not available", "Shown per second: Not available", "Shown so far: Not available"), f"{name}: what is not known is not made up")
+    result(has("Version: " + VERSION, "Android: 9 (API 29)"), f"{name}: the app and Android")
+    phone.do("usb 0 0")
+    result(has("USB debugging: Off", "Power by cable: No"), f"{name}: a change is seen by itself")
+    phone.do("usb -1 -1")
+    result(has("USB debugging: Not available", "Power by cable: Not available"), f"{name}: also that Android no longer says")
+    phone.do("usb 1 2")
+    mac = Mac(name)
+    result(has("USB connection: Works", "Search: Mac found", "State: Not connected"), f"{name}: a Mac appears")
+    phone.do("key 4")
+    phone.do("key 4")
+    get_to_know(phone, mac)
+    phone.shows("streaming")
+    phone.do("key 4")
+    phone.tap("menu", "open-menu")
+    phone.tap("page-menu-connected", "diagnostics")
+    result(has("State: Connected to Test Mac", "Mac's screen: 1920 × 1080", "Trusted Macs: 1", "Search: Connected"), f"{name}: during a connection")
+    value = lambda what: next((l.split(": ")[1].split()[0] for l in lines() if l.startswith(what)), "?")
+    result(wait(lambda: value("Shown per second").isdigit(), 5), f"{name}: the rate is measured")
+    time.sleep(1.5)
+    before, start = int(value("Shown so far")), time.time()
+    time.sleep(3)
+    counted, rate = (int(value("Shown so far")) - before) / (time.time() - start), int(value("Shown per second"))
+    result(rate > 0 and abs(counted - rate) <= max(12, rate * 0.5), f"{name}: the rate ({rate}) agrees with the count ({counted:.1f} per second)")
+    day = time.strftime("%d %b %Y").lstrip("0")
+    result(any(l.startswith(f"Last connected: {day}, ") for l in lines()), f"{name}: the time of the connection")
+    everything = " ".join(lines())
+    key = json.load(open(os.path.join(phone.private, "no_backup", "trusted.json")))["devices"][0]
+    result(not any(secret[:8] in everything for secret in (key["public_key"], key["admission"])), f"{name}: no keys or secrets")
+    mac.kill()
+    phone.shows("reconnecting")
+    phone.tap("reconnecting", "cancel")
+    phone.tap("disconnected", "open-menu")
+    phone.tap("page-menu", "diagnostics")
+    result(wait(lambda: any(l.startswith("Last error: Connection lost") for l in lines()), 5), f"{name}: the last error is kept")
+    result(has("Shown per second: Not available", "Mac's screen: Not available"), f"{name}: old values of the picture are gone")
     phone.end()
 
 
@@ -775,6 +979,8 @@ whole_visit("landscape", w=2400, h=1080)
 whole_visit("small-large-text", w=720, h=1280, density=2.0, font=1.3, cutout=(0, 48, 0, 0))
 pages("pages", w=1080, h=2400)
 pages("pages-large-text", w=720, h=1280, density=2.0, font=1.3)
+settings()
+diagnostics()
 refusals()
 guidance()
 storage()
