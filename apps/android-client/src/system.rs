@@ -122,7 +122,7 @@ pub unsafe fn set_rotation(activity: *mut ANativeActivity, rotation: Rotation) -
     unsafe { Jni::with(activity, |jni, a| jni.run(a, c"setRequestedOrientation", c"(I)V", &[int(wish)])) }
 }
 
-/// Pixels hidden by the camera: left, top, right, bottom. Android 9 and newer.
+/// Pixels hidden by the camera: left, top, right, bottom.
 fn cutout(jni: &Jni, activity: Object) -> Option<[f32; 4]> {
     let view = decor_view(jni, activity)?;
     let insets = jni.get(view, c"getRootWindowInsets", c"()Landroid/view/WindowInsets;", &[])?;

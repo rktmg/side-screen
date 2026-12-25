@@ -122,7 +122,7 @@ class Phone:
         command = [RENDER, FONT, self.expected, *map(str, (self.w, self.h, density, font, *cutout))]
         known = {
             "RENDER_BUILD": os.environ.get("GITHUB_SHA", "")[:7] or "Local build",
-            "RENDER_ANDROID": f"{8 if self.api < 28 else 9} (API {self.api})",
+            "RENDER_ANDROID": f"{ {28: 9, 29: 10, 35: 15}[self.api] } (API {self.api})",
             "RENDER_PHONE": "Fake phone",
             **self.known,
         }
@@ -548,7 +548,7 @@ def diagnostics():
     phone.tap("page-menu", "diagnostics")
     result(has("State: Not connected", "USB debugging: On", "Power by cable: Yes", "USB connection: No Mac can be reached", "Search: Looking for a Mac", "Trusted Macs: 0"), f"{name}: without a Mac")
     result(has("Last connected: Not available", "Last error: None since the start", "Mac's screen: Not available", "Shown per second: Not available", "Shown so far: Not available"), f"{name}: what is not known is not made up")
-    result(has("Version: " + VERSION, "Android: 9 (API 29)"), f"{name}: the app and Android")
+    result(has("Version: " + VERSION, "Android: 10 (API 29)"), f"{name}: the app and Android")
     phone.do("usb 0 0")
     result(has("USB debugging: Off", "Power by cable: No"), f"{name}: a change is seen by itself")
     phone.do("usb -1 -1")
@@ -963,9 +963,9 @@ def screen_reader():
     mac.kill()
     result(phone.says("SAYS Connection lost. Reconnecting."), f"{name}: a lost connection is read out")
     phone.end()
-    phone = Phone("no-reader", api=26)
+    phone = Phone("no-reader")
     phone.shows("no-mac")
-    result(not [l for l in phone.do("views") if l.startswith("VIEW")], "without a screen reader no views are made (also on Android 8)")
+    result(not [l for l in phone.do("views") if l.startswith("VIEW")], "without a screen reader no views are made")
     phone.end()
 
 

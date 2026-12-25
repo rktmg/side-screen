@@ -20,7 +20,7 @@ echo "build-tools: $TOOLS"; echo "platform:    $JAR"; echo "NDK:         $NDK"
 VERSION="$(sed -n '/workspace.package/,/^$/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
 IFS=. read -r MAJOR MINOR PATCH <<<"$VERSION"
 CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
-MIN_SDK=26
+MIN_SDK=28 # Android 9
 TARGET_SDK=35
 
 OUT="$PWD/target/apk"
@@ -62,4 +62,9 @@ KS_PASS="$ANDROID_KEYSTORE_PASSWORD" "$TOOLS/apksigner" sign \
 rm -f dist/android/SideScreen.apk.idsig
 "$TOOLS/apksigner" verify --verbose dist/android/SideScreen.apk | head -5
 "$TOOLS/zipalign" -c -P 16 4 dist/android/SideScreen.apk
+# What Android will read, not what this script meant.
+BADGING="$("$TOOLS/aapt2" dump badging dist/android/SideScreen.apk)"
+for want in "package: name='com.sidescreen.client' versionCode='$CODE' versionName='$VERSION'" "(minS|s)dkVersion:'$MIN_SDK'" "targetSdkVersion:'$TARGET_SDK'"; do
+    grep -E "^$want" <<<"$BADGING" || { echo "ERROR: the APK does not say $want" >&2; exit 1; }
+done
 ls -l dist/android/SideScreen.apk

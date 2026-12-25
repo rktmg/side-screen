@@ -213,7 +213,7 @@ class Phone:
         if a[0] in ("kill-server", "install", "wait-for-device", "settings", "true"):
             return ""
         if a[0] == "getprop":
-            return {"sys.boot_completed": "1", "ro.build.version.release": "9", "ro.product.model": "Fake phone", "ro.build.version.sdk": str(self.api)}[a[1]] + "\r\n"
+            return {"sys.boot_completed": "1", "ro.build.version.release": {28: "9", 29: "10", 35: "15"}[self.api], "ro.product.model": "Fake phone", "ro.build.version.sdk": str(self.api)}[a[1]] + "\r\n"
         if a[0] == "pull":
             shutil.copy("/system/fonts/Roboto-Regular.ttf", a[-1])
             return ""

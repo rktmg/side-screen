@@ -15,7 +15,7 @@ Use an Android phone as a second screen for a Mac, over a USB cable.
 | | |
 |---|---|
 | Mac | macOS 11 or newer, Intel or Apple silicon |
-| Phone | Android 8.0 or newer, 64-bit |
+| Phone | Android 9 (API 28) or newer, 64-bit |
 | On the Mac | Google's `adb`: `brew install android-platform-tools`, or Android Studio |
 | Cable | A USB cable that carries data |
 

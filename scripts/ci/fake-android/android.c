@@ -215,7 +215,6 @@ static void drop_global(void *e, void *o) { (void)e; (void)o; globals--; }
 static void *class_of(void *e, void *o) { (void)e; JAVA; CHECK(o); return o; }
 static void *method_id(void *e, void *c, const char *n, const char *s) {
     (void)e; (void)c; JAVA;
-    if (!strcmp(n, "getDisplayCutout") && api < 28) return throw("java/lang/NoSuchMethodError");
     static const char *known[] = {
         "getWindow()Landroid/view/Window;", "getDecorView()Landroid/view/View;", "setSystemUiVisibility(I)V", "getSystemUiVisibility()I",
         "getResources()Landroid/content/res/Resources;", "getDisplayMetrics()Landroid/util/DisplayMetrics;",
@@ -384,7 +383,7 @@ void ANativeActivity_finish(void *a) { (void)a; printf("FINISH\n"); fflush(stdou
 void ANativeActivity_setWindowFlags(void *a, unsigned add, unsigned rem) { (void)a; (void)rem; printf("KEEP SCREEN ON %d\n", add != 0); fflush(stdout); }
 int __system_property_get(const char *n, char *v) {
     if (!strcmp(n, "ro.product.model")) return sprintf(v, "Fake phone");
-    if (!strcmp(n, "ro.build.version.release")) return sprintf(v, "%d", api < 28 ? 8 : 9);
+    if (!strcmp(n, "ro.build.version.release")) return sprintf(v, "%d", api == 28 ? 9 : api == 29 ? 10 : 15);
     CHECK(!strcmp(n, "ro.build.version.sdk")); return sprintf(v, "%d", api);
 }
 
@@ -414,7 +413,7 @@ int main(int argc, char **argv) {
         } else if (!strcmp(c, "settings")) {
             sscanf(line, "%*s %f %f %d %d %d %d %d", &density, &font_scale, &cut[0], &cut[1], &cut[2], &cut[3], &reader_on);
             if (started) cb.configuration(&a);
-        } else if (!strcmp(c, "api")) sscanf(line, "%*s %d", &api);
+        } else if (!strcmp(c, "api")) { sscanf(line, "%*s %d", &api); CHECK(api == 28 || api == 29 || api == 35); }
         else if (!strcmp(c, "usb")) sscanf(line, "%*s %d %d", &debugging, &plugged);
         else if (!strcmp(c, "keystore")) sscanf(line, "%*s %15s", keystore);
         else if (!strcmp(c, "start")) { create(&a, NULL, 0); if (cb.resume) cb.resume(&a); cb.queue_created(&a, &queue); cb.window_created(&a, &window_object); cb.focus(&a, 1); started = 1; }
