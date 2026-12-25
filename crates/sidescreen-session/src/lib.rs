@@ -5,7 +5,7 @@
 //! Mac   -> phone HelloAck{e, ee, s, es}              Noise XX, see
 //! phone -> Mac   Handshake{s, se, DeviceInfo}        sidescreen-security
 //!                                                    everything below is sealed
-//! Mac   -> phone HostInfo{name, trusted, busy}       the phone lists the Mac
+//! Mac   -> phone HostInfo{name, trusted, busy, limits}  the phone lists the Mac
 //!
 //! only the first time, when the user asks for it:
 //! phone -> Mac   TrustRequest
@@ -16,6 +16,7 @@
 //!                once per connection, in this order; anything else ends it
 //!
 //! when the user taps the Mac's name:
+//! phone -> Mac   StreamLimit                        how large, also later
 //! phone -> Mac   StartStream
 //! Mac   -> phone VideoConfig, StreamStarted, CodecConfig, VideoFrame...
 //! phone -> Mac   InputEvent / Ping / StreamReset / Goodbye

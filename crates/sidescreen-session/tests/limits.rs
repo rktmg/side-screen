@@ -86,7 +86,7 @@ fn a_mac_that_sends_too_much_is_left() {
         let mac = std::thread::spawn(move || {
             let mut mac = ByHand::mac(&l);
             for i in 0..5000 {
-                let host = HostInfo { name: format!("Mac {i}"), trusted: false, busy: false };
+                let host = HostInfo { name: format!("Mac {i}"), trusted: false, busy: false, limits: false };
                 let payload = if kind == Kind::HostInfo { json_payload(&host).unwrap() } else { Vec::new() };
                 let wire = mac.sealed(kind, &payload);
                 if mac.stream.write_all(&wire).is_err() { return; }

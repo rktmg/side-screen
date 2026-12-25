@@ -6,7 +6,7 @@ use common::*;
 use sidescreen_base::Result;
 use sidescreen_protocol::{
     json_payload, parse_json, read_frame, write_frame, DeviceInfo, Hello, HelloAck, InputEvent, MessageKind,
-    PointerAction, VideoConfig, PROTOCOL_VERSION,
+    PointerAction, StreamLimit, VideoConfig, PROTOCOL_VERSION,
 };
 use sidescreen_security::{handshake, seal, Identity, Secured, SessionKeys, TrustStore};
 use sidescreen_session::client::{connect, Cancel, Event, Me, Problem, VideoSink};
@@ -301,7 +301,7 @@ struct ResizingMac(std::sync::Mutex<Vec<(u32, u32)>>, mpsc::Sender<InputEvent>);
 impl Platform for ResizingMac {
     fn host_name(&self) -> String { "Test Mac".into() }
     fn input(&self) -> Box<dyn InputSink> { Box::new(FakeInput(self.1.clone(), Arc::default())) }
-    fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
+    fn start(&self, out: VideoOutput, _: StreamLimit) -> Result<Box<dyn VideoStream>> {
         let mut sizes = self.0.lock().unwrap();
         let (width, height) = sizes[0];
         let last = sizes.len() == 1;
@@ -451,4 +451,130 @@ fn a_pulled_cable_is_reported_as_lost_and_the_phone_gets_back_in() {
         });
         conn.run(&mut Sink::new(100, &count), &mut ignore).unwrap();
     });
+}
+
+// ── The picture size that the phone asks for ──────────────────────────────
+
+/// A Mac with a 2560x1600 screen.
+struct RetinaMac(Arc<AtomicUsize>);
+
+impl Platform for RetinaMac {
+    fn host_name(&self) -> String { "Test Mac".into() }
+    fn input(&self) -> Box<dyn InputSink> { Box::new(FakeInput(mpsc::channel().0, Arc::default())) }
+    fn start(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        let (width, height) = sidescreen_display::fit_stream_size(2560, 1600, limit.width, limit.height);
+        let format = VideoFormat { width, height, ..FORMAT };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            for n in 0u64.. {
+                while out.congested() && !stopped.load(Ordering::Acquire) { std::thread::yield_now(); }
+                if stopped.load(Ordering::Acquire) { return; }
+                // Parameters and a keyframe again and again, for a phone that lost the thread.
+                if n % 10 == 0 { out.codec_config(CodecConfig { codec: Codec::H264, data: PARAMS.to_vec() }); }
+                out.frame(EncodedFrame { timestamp_micros: n, sequence: n, keyframe: n % 10 == 0, format, bytes: vec![1; 500] });
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Ok(Box::new(SizedVideo(format, stop)))
+    }
+}
+
+fn retina() -> (std::net::SocketAddr, Me, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let security = Arc::new(Security::new(Identity::generate(), TrustStore::in_memory()));
+    let me = trusted(&security, "p");
+    let starts = Arc::new(AtomicUsize::new(0));
+    serve_on(listener, RetinaMac(Arc::clone(&starts)), security, Arc::default(), Restart::default());
+    (addr, me, starts)
+}
+
+/// Remembers each size; `too_large` pictures cannot be played.
+struct Sizes {
+    seen: Vec<(u32, u32)>,
+    frames: usize,
+    next: Vec<StreamLimit>,
+    remote: sidescreen_session::client::Remote,
+    too_large: Option<(&'static str, u32)>,
+}
+impl VideoSink for Sizes {
+    fn configure(&mut self, c: &VideoConfig, _: Codec, _: &[u8]) -> Result<()> {
+        if matches!(self.too_large, Some(("configure", w)) if c.width > w) { sidescreen_base::bail!("error -1010"); }
+        if self.seen.last() != Some(&(c.width, c.height)) {
+            self.seen.push((c.width, c.height));
+            self.frames = 0;
+        }
+        Ok(())
+    }
+    fn decode(&mut self, _: &[u8], _: u64, _: bool) -> Result<()> {
+        if matches!((self.too_large, self.seen.last()), (Some(("decode", w)), Some(s)) if s.0 > w) { sidescreen_base::bail!("decoder error"); }
+        self.frames += 1;
+        if self.frames == 40 {
+            if self.next.is_empty() { self.remote.disconnect(); } else { self.remote.limit(self.next.remove(0)); }
+        }
+        Ok(())
+    }
+}
+
+const HD: StreamLimit = StreamLimit { width: 1280, height: 720 };
+const FULL_HD: StreamLimit = StreamLimit { width: 1920, height: 1080 };
+const QHD: StreamLimit = StreamLimit { width: 2560, height: 1440 };
+
+#[test]
+fn the_phone_chooses_the_picture_size_before_and_during_the_stream() {
+    let (addr, me, starts) = retina();
+    let conn = dial(addr, &me).unwrap();
+    assert!(conn.host.limits, "the Mac says that it can");
+    conn.remote.limit(HD);
+    conn.remote.start();
+    let mut sink = Sizes { seen: Vec::new(), frames: 0, next: vec![QHD, FULL_HD], remote: conn.remote.clone(), too_large: None };
+    let mut streaming = 0;
+    conn.run(&mut sink, &mut |e| streaming += usize::from(e == Event::Streaming)).unwrap();
+    // Always in the shape of the Mac's screen.
+    assert_eq!(sink.seen, [(1152, 720), (2304, 1440), (1728, 1080)]);
+    assert_eq!((streaming, starts.load(Ordering::Acquire)), (1, 3), "one connection, no needless start");
+}
+
+#[test]
+fn without_a_wish_the_size_is_as_it_always_was() {
+    let (addr, me, starts) = retina();
+    let conn = dial_and_start(addr, &me);
+    // The limit in use changes nothing.
+    let mut sink = Sizes { seen: Vec::new(), frames: 0, next: vec![FULL_HD], remote: conn.remote.clone(), too_large: None };
+    let remote = conn.remote.clone();
+    std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(600)); remote.disconnect(); });
+    conn.run(&mut sink, &mut ignore).unwrap();
+    assert_eq!((sink.seen, starts.load(Ordering::Acquire)), (vec![(1728, 1080)], 1));
+}
+
+#[test]
+fn a_picture_that_is_too_large_for_the_phone_is_reported_as_that() {
+    for how in ["configure", "decode"] {
+        let (addr, me, _) = retina();
+        let conn = dial(addr, &me).unwrap();
+        conn.remote.limit(QHD);
+        conn.remote.start();
+        let mut sink = Sizes { seen: Vec::new(), frames: 0, next: Vec::new(), remote: conn.remote.clone(), too_large: Some((how, 1920)) };
+        let end = conn.run(&mut sink, &mut ignore).unwrap_err();
+        assert_eq!(end.problem, Problem::Picture, "{how}: {end}");
+    }
+}
+
+/// Before the stream and during it, for a phone that is trusted or not.
+#[test]
+fn a_size_that_no_app_asks_for_ends_the_connection() {
+    for payload in [vec![], vec![0; 8], vec![0xff; 8], vec![1; 9]] {
+        let host = start_host(100);
+        let mut phone = ByHand::phone(host.addr, &trusted(&host.security, "p"));
+        phone.send(MessageKind::StreamLimit, &payload);
+        while phone.next().is_some_and(|(k, _)| k != MessageKind::Goodbye) {}
+        let mut phone = ByHand::phone(host.addr, &trusted(&host.security, "q"));
+        phone.send(MessageKind::StartStream, &[]);
+        phone.wait_for(MessageKind::StreamStarted);
+        phone.send(MessageKind::StreamLimit, &payload);
+        while phone.next().is_some_and(|(k, _)| k != MessageKind::Goodbye) {}
+        wait_idle(&host);
+    }
 }

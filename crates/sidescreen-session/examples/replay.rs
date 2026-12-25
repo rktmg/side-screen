@@ -3,11 +3,13 @@
 //! `replay <data directory> <file.h264> <width> <height> <fps> [--ask]`
 //!
 //! Prints the number it would show for a new phone and confirms it by itself,
+//! The file has one size, so the limit that the phone asks for is only printed.
+//!
 //! or with `--ask` when `yes` or `no` arrives on standard input.
 
 use sidescreen_base::Result;
 use sidescreen_diagnostics::Diagnostics;
-use sidescreen_protocol::{InputEvent, DEFAULT_PORT};
+use sidescreen_protocol::{InputEvent, StreamLimit, DEFAULT_PORT};
 use sidescreen_security::{Identity, TrustStore};
 use sidescreen_session::host::{bind, serve, ActiveDevice, InputSink, Platform, Restart, Security, VideoOutput, VideoStream};
 use sidescreen_video::{split_annexb, Codec, CodecConfig, EncodedFrame, VideoFormat};
@@ -43,8 +45,9 @@ impl InputSink for Print {
 impl Platform for FileMac {
     fn host_name(&self) -> String { "Test Mac".into() }
     fn input(&self) -> Box<dyn InputSink> { Box::new(Print) }
-    fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
+    fn start(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>> {
         println!("STREAMING");
+        println!("LIMIT {}x{}", limit.width, limit.height);
         let stop = Arc::new(AtomicBool::new(false));
         let (units, format, stopped) = (Arc::clone(&self.units), self.format, Arc::clone(&stop));
         out.codec_config(CodecConfig { codec: Codec::H264, data: self.params.clone() });

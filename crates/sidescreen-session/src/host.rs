@@ -12,7 +12,7 @@ use sidescreen_base::{bail, info, warn, Context, Error, Result};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{
     codec_config_payload, json_payload, parse_json, read_frame_limited, split_video_payload, write_frame,
-    DeviceInfo, Hello, HelloAck, HostInfo, InputEvent, MessageKind, ProtocolErrorMessage, TrustAnswer, VideoConfig,
+    DeviceInfo, Hello, HelloAck, HostInfo, InputEvent, MessageKind, ProtocolErrorMessage, StreamLimit, TrustAnswer, VideoConfig,
     VideoFrameHeader, PROTOCOL_VERSION,
 };
 use sidescreen_security::trust::{commitment, Comparison, Nonce, Side, PASSES};
@@ -54,8 +54,9 @@ pub trait VideoStream {
 pub trait Platform: Send + Sync + 'static {
     fn host_name(&self) -> String;
     /// Start streaming. Encoded output goes to `out`. Called again after
-    /// [`Restart::request`], e.g. to switch to another display.
-    fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>>;
+    /// [`Restart::request`], e.g. to switch to another display. The picture must
+    /// not be larger than `limit`.
+    fn start(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>>;
     /// Input for one session. It must follow display changes by itself.
     fn input(&self) -> Box<dyn InputSink>;
 }
@@ -127,6 +128,8 @@ enum Event {
     /// The phone wants the screen. The reading side waits for the answer: the
     /// receiver of its input, or `None` to go on waiting.
     Start(mpsc::Sender<Option<Box<dyn InputSink>>>),
+    /// Before or while streaming.
+    Limit(StreamLimit),
     // While streaming
     Restart,
     CodecConfig(CodecConfig),
@@ -379,6 +382,7 @@ fn read_messages(mut receiver: Receiver, tx: &Queue<Event>, pass: &Pass) -> Resu
             MessageKind::TrustRequest => Event::TrustRequest,
             MessageKind::TrustNonce => Event::TrustNonce(payload),
             MessageKind::TrustAnswer => Event::PhoneAnswer(parse_json(&payload)?),
+            MessageKind::StreamLimit => limit(&payload)?,
             MessageKind::StartStream => {
                 let (answer, wait) = mpsc::channel();
                 if tx.send_from_peer(Event::Start(answer)).is_err() {
@@ -403,6 +407,10 @@ fn read_messages(mut receiver: Receiver, tx: &Queue<Event>, pass: &Pass) -> Resu
     }
 }
 
+fn limit(payload: &[u8]) -> Result<Event> {
+    Ok(Event::Limit(StreamLimit::decode(payload).context("a picture size that no app asks for")?))
+}
+
 /// The Mac's side of getting to know a phone, see `sidescreen_security::trust`.
 /// It only ever moves forward, so there is one attempt per connection. An
 /// attempt that ends early, for whatever reason, makes the next one wait.
@@ -423,6 +431,7 @@ fn lobby<P: Platform>(
     phone: (&str, PublicKey, &[u8; 32]),
     pass: &Pass,
     shared: &Shared<P>,
+    limit: &mut StreamLimit,
 ) -> Result<Option<Slot>> {
     let (name, key, transcript) = phone;
     let security = &shared.security;
@@ -445,7 +454,7 @@ fn lobby<P: Platform>(
         if trusted {
             security.trusted.update_name(&key, name);
         }
-        let host = HostInfo { name: shared.platform.host_name(), trusted, busy: shared.active.is_busy() };
+        let host = HostInfo { name: shared.platform.host_name(), trusted, busy: shared.active.is_busy(), limits: true };
         if told.as_ref() != Some(&host) {
             sender.send(MessageKind::HostInfo, &json_payload(&host)?)?;
             told = Some(host);
@@ -518,6 +527,7 @@ fn lobby<P: Platform>(
                 }
                 _ => bail!("a confirmation out of turn"),
             },
+            Ok(Event::Limit(new)) => *limit = new,
             Ok(Event::Start(answer)) => {
                 let phone = ActivePhone { name: name.into(), key, stream: sender.stream.try_clone()?, events: tx.clone() };
                 let slot = security.admit(&shared.active, phone).filter(|_| pass.streaming(&key));
@@ -561,10 +571,11 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, pass: &Arc<Pass>)
             let _ = tx.send(Event::PeerGone(end));
         })?
     };
-    let result = match lobby(&mut sender, &rx, &tx, (&name, key, &transcript), pass, shared) {
+    let mut limit = StreamLimit::default();
+    let result = match lobby(&mut sender, &rx, &tx, (&name, key, &transcript), pass, shared, &mut limit) {
         Ok(Some(slot)) => {
             info!("{name} ({key}) gets the screen");
-            let result = stream_to_phone(&mut sender, (&tx, &rx), &key, shared);
+            let result = stream_to_phone(&mut sender, (&tx, &rx), &key, shared, limit);
             // Only now may another phone begin.
             finish(&mut sender, rx, reader);
             drop(slot);
@@ -590,6 +601,7 @@ fn stream_to_phone<P: Platform>(
     (tx, rx): (&Queue<Event>, &Incoming<Event>),
     key: &PublicKey,
     shared: &Shared<P>,
+    mut limit: StreamLimit,
 ) -> Result<()> {
     shared.diagnostics.reconnected();
 
@@ -598,7 +610,7 @@ fn stream_to_phone<P: Platform>(
 
     let result = loop {
         let output = VideoOutput { tx: tx.clone(), in_flight: Arc::clone(&progress.in_flight) };
-        let video = match shared.platform.start(output) {
+        let video = match shared.platform.start(output, limit) {
             Ok(v) => v,
             Err(e) => {
                 let _ = send_error(sender, "VIDEO_FAILED", &e.to_string());
@@ -606,12 +618,12 @@ fn stream_to_phone<P: Platform>(
             }
         };
         let is_trusted = || shared.security.trusted.is_trusted(key);
-        let outcome = stream_loop(sender, video.as_ref(), rx, &mut progress, &shared.diagnostics, &is_trusted);
+        let outcome = stream_loop(sender, video.as_ref(), rx, &mut progress, &shared.diagnostics, &is_trusted, &mut limit);
         drop(video);
         match outcome {
             Ok(Outcome::Ended) => break Ok(()),
             Ok(Outcome::Restart) => {
-                if let Some(end) = discard_old_video(rx, &mut progress) {
+                if let Some(end) = discard_old_video(rx, &mut progress, &mut limit) {
                     break end;
                 }
             }
@@ -656,11 +668,12 @@ impl Progress {
 
 /// Forget frames of a pipeline that has been stopped. Returns the ending if
 /// the phone left meanwhile.
-fn discard_old_video(rx: &Incoming<Event>, progress: &mut Progress) -> Option<Result<()>> {
+fn discard_old_video(rx: &Incoming<Event>, progress: &mut Progress, limit: &mut StreamLimit) -> Option<Result<()>> {
     while let Some(event) = rx.try_recv() {
         match event {
             Event::Frame(_) => progress.dropped(),
             Event::Ack(n) => progress.on_ack(n),
+            Event::Limit(new) => *limit = new,
             Event::PeerGone(end) => return Some(end),
             _ => {}
         }
@@ -693,6 +706,7 @@ fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &Queue<E
             }
             MessageKind::Ping if payload.len() <= PING_LIMIT => Event::Pong(payload),
             MessageKind::StreamReset => Event::ResetRequested,
+            MessageKind::StreamLimit => limit(&payload)?,
             MessageKind::FrameAck => match payload.as_slice().try_into() {
                 Ok(n) => Event::Ack(u64::from_be_bytes(n)),
                 Err(_) => bail!("malformed FrameAck"),
@@ -719,6 +733,7 @@ fn stream_loop(
     progress: &mut Progress,
     diagnostics: &Diagnostics,
     is_trusted: &dyn Fn() -> bool,
+    limit: &mut StreamLimit,
 ) -> Result<Outcome> {
     let format = video.format();
     let config = VideoConfig {
@@ -761,6 +776,12 @@ fn stream_loop(
                 sender.send(MessageKind::Pong, &payload)?;
             }
             Ok(Event::Ack(n)) => progress.on_ack(n),
+            Ok(Event::Limit(new)) => {
+                if std::mem::replace(limit, new) != new {
+                    info!("The phone wants at most {}x{}", new.width, new.height);
+                    return Ok(Outcome::Restart);
+                }
+            }
             Ok(Event::ResetRequested) => {
                 info!("Phone asked for a fresh stream");
                 config_sent = false;

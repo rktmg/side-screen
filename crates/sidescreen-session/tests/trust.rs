@@ -254,7 +254,7 @@ fn changing_the_random_value_afterwards_is_noticed() {
                 write_frame(&mut frame, kind, payload).unwrap();
                 s.write_all(&seal(&mut me.keys.send, &frame).unwrap()).unwrap();
             };
-            let host = HostInfo { name: "Mac".into(), trusted: false, busy: false };
+            let host = HostInfo { name: "Mac".into(), trusted: false, busy: false, limits: false };
             send(&mut s, MessageKind::HostInfo, &json_payload(&host).unwrap());
             let mut reader = SealedReader::new();
             let mut receive = |s: &mut std::net::TcpStream, wanted| loop {

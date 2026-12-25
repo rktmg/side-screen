@@ -4,15 +4,16 @@ use crate::capture::Capture;
 use crate::input::Injector;
 use sidescreen_base::{bail, info, warn, Context, Result};
 use sidescreen_diagnostics::Diagnostics;
+use sidescreen_protocol::StreamLimit;
 use sidescreen_display::{fit_stream_size, CaptureConfig, ChangeDetector, DisplayBackend, DisplayDescriptor, DisplayMode, NativeDisplayBackend, Source};
 use sidescreen_session::host::{InputSink, Platform, VideoOutput, VideoStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_STREAM: (u32, u32) = (1920, 1080);
 const EXTRA_DISPLAY: (u32, u32) = (1920, 1080);
 const FPS: u16 = 60;
+/// For the usual limit of 1920x1080.
 const BITRATE_BPS: u32 = 20_000_000;
 
 /// Ask macOS to keep this program informed about display changes. Without a
@@ -126,13 +127,13 @@ impl Platform for Mac {
         self.host_name.get()
     }
 
-    fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
+    fn start(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>> {
         // While macOS rearranges displays, listing or capturing them can fail
         // for a moment.
         const ATTEMPTS: u32 = 4;
         let mut attempt = 1;
         loop {
-            match self.start_once(out.clone()) {
+            match self.start_once(out.clone(), limit) {
                 Err(e) if attempt < ATTEMPTS => {
                     warn!("starting the video, attempt {attempt}: {e}");
                     attempt += 1;
@@ -149,16 +150,23 @@ impl Platform for Mac {
 }
 
 impl Mac {
-    fn start_once(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
+    fn start_once(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>> {
         let d = self.selection.display().context("No display found")?;
         let display_id = d.numeric_id().context("display id")?;
         self.display.store(display_id, Ordering::Release);
-        let (width, height) = fit_stream_size(d.width, d.height, MAX_STREAM.0, MAX_STREAM.1);
+        let (width, height) = fit_stream_size(d.width, d.height, limit.width, limit.height);
         let config = CaptureConfig { display_id, width, height, fps: FPS };
         let (selection, mut detector) = (self.selection.clone(), ChangeDetector::new(&d));
         let changed = move || detector.observe(selection.display().as_ref());
-        Ok(Box::new(Capture::start(&config, BITRATE_BPS, out, Arc::clone(&self.diagnostics), changed)?))
+        Ok(Box::new(Capture::start(&config, bitrate(limit), out, Arc::clone(&self.diagnostics), changed)?))
     }
+}
+
+/// The same quality for every size, within what the cable and the phone take.
+fn bitrate(limit: StreamLimit) -> u32 {
+    let usual = StreamLimit::default();
+    let pixels = |l: StreamLimit| u64::from(l.width) * u64::from(l.height);
+    (u64::from(BITRATE_BPS) * pixels(limit) / pixels(usual)).clamp(8_000_000, 40_000_000) as u32
 }
 
 fn computer_name() -> String {

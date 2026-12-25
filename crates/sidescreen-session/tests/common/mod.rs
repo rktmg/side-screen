@@ -3,7 +3,7 @@
 
 use sidescreen_base::Result;
 use sidescreen_diagnostics::Diagnostics;
-use sidescreen_protocol::{InputEvent, VideoConfig};
+use sidescreen_protocol::{InputEvent, StreamLimit, VideoConfig};
 use sidescreen_security::{Admission, Identity, TrustStore};
 use sidescreen_session::client::{connect, Cancel, Connection, Event, Failure, Me, VideoSink};
 use sidescreen_session::host::{serve, ActiveDevice, InputSink, Platform, Restart, Security, VideoOutput, VideoStream};
@@ -45,7 +45,7 @@ impl Drop for FakeInput {
 }
 impl Platform for FakeMac {
     fn host_name(&self) -> String { "Test Mac".into() }
-    fn start(&self, out: VideoOutput) -> Result<Box<dyn VideoStream>> {
+    fn start(&self, out: VideoOutput, _: StreamLimit) -> Result<Box<dyn VideoStream>> {
         let (keyframe, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (k, s, size, produced) = (Arc::clone(&keyframe), Arc::clone(&stop), self.frame_size, Arc::clone(&self.produced));
         std::thread::spawn(move || {
@@ -270,7 +270,7 @@ impl ByHand {
         write_frame(&mut s, MessageKind::HelloAck, &json_payload(&ack).unwrap()).unwrap();
         hs.read(&read_frame(&mut s).unwrap().1).unwrap();
         let mut this = Self::new(s, sidescreen_security::Secured::new(hs, false).unwrap());
-        let host = HostInfo { name: "Mac".into(), trusted: false, busy: false };
+        let host = HostInfo { name: "Mac".into(), trusted: false, busy: false, limits: false };
         this.send(MessageKind::HostInfo, &json_payload(&host).unwrap());
         this
     }

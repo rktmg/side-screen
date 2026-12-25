@@ -73,6 +73,10 @@ pub enum MessageKind {
     TrustAnswer     = 25,
     /// Phone -> Mac: show me the screen. Only a trusted phone gets it.
     StartStream     = 26,
+    /// Phone -> Mac: how large the picture may be, [`StreamLimit`]. Before the
+    /// stream or during it. Only for a Mac whose [`HostInfo`] says that it knows
+    /// this message; an older one would end the connection.
+    StreamLimit     = 27,
 }
 
 impl MessageKind {
@@ -93,6 +97,7 @@ impl TryFrom<u8> for MessageKind {
             18 => Self::FrameAck, 19 => Self::Handshake, 20 => Self::HostInfo,
             21 => Self::TrustRequest, 22 => Self::TrustCommit, 23 => Self::TrustNonce,
             24 => Self::TrustReveal, 25 => Self::TrustAnswer, 26 => Self::StartStream,
+            27 => Self::StreamLimit,
             _  => return Err(ProtocolError::UnknownKind(v)),
         })
     }
@@ -223,6 +228,8 @@ pub struct HostInfo {
     pub trusted: bool,
     /// Whether it shows its screen to another phone now.
     pub busy:    bool,
+    /// Whether it knows [`StreamLimit`]. Absent in older apps.
+    pub limits:  bool,
 }
 
 impl ToJson for HostInfo {
@@ -231,6 +238,7 @@ impl ToJson for HostInfo {
             ("name", self.name.as_str().into()),
             ("trusted", self.trusted.into()),
             ("busy", self.busy.into()),
+            ("limits", self.limits.into()),
         ])
     }
 }
@@ -240,6 +248,7 @@ impl FromJson for HostInfo {
             name:    str_field(v, "name")?,
             trusted: bool_field(v, "trusted")?,
             busy:    bool_field(v, "busy")?,
+            limits:  v.get("limits").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 }
@@ -296,6 +305,39 @@ pub fn parse_codec_config(payload: &[u8]) -> Result<(u8, &[u8]), ProtocolError> 
     match payload.split_first() {
         Some((&codec, rest)) if !rest.is_empty() => Ok((codec, rest)),
         _ => Err(ProtocolError::EmptyPayload),
+    }
+}
+
+/// The phone's wish for the largest picture. The Mac keeps the shape of its
+/// screen and never makes the picture larger than that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamLimit {
+    pub width:  u32,
+    pub height: u32,
+}
+
+impl Default for StreamLimit {
+    fn default() -> Self {
+        Self { width: 1920, height: 1080 }
+    }
+}
+
+impl StreamLimit {
+    pub const WIRE_LEN: usize = 8;
+    const SMALLEST: Self = Self { width: 640, height: 360 };
+    const LARGEST:  Self = Self { width: 3840, height: 2160 };
+
+    pub fn encode(self) -> Vec<u8> {
+        [self.width.to_be_bytes(), self.height.to_be_bytes()].concat()
+    }
+
+    /// `None` for anything that no app asks for.
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let (w, h) = payload.split_at_checked(4)?;
+        let limit = Self { width: u32::from_be_bytes(w.try_into().ok()?), height: u32::from_be_bytes(h.try_into().ok()?) };
+        let is_right = (Self::SMALLEST.width..=Self::LARGEST.width).contains(&limit.width)
+            && (Self::SMALLEST.height..=Self::LARGEST.height).contains(&limit.height);
+        is_right.then_some(limit)
     }
 }
 
@@ -898,7 +940,7 @@ mod tests {
         roundtrip(Hello { protocol_version: PROTOCOL_VERSION, app_version: "0.5".into(), handshake: vec![9; 32], passes: vec![1; 64] });
         roundtrip(HelloAck { protocol_version: PROTOCOL_VERSION, accepted: true, message: String::new(), handshake: vec![7; 96] });
         roundtrip(DeviceInfo { name: "सीताको \"phone\"".into(), app_version: "0.5".into() });
-        roundtrip(HostInfo { name: "Ram's MacBook Pro".into(), trusted: true, busy: false });
+        roundtrip(HostInfo { name: "Ram's MacBook Pro".into(), trusted: true, busy: false, limits: true });
         roundtrip(TrustAnswer::no("No."));
         roundtrip(TrustAnswer::yes(&[7; 32]));
     }
@@ -959,10 +1001,10 @@ mod tests {
     }
     #[test]
     fn new_kinds_roundtrip() {
-        for n in (1..=26).filter(|n| ![14, 16].contains(n)) {
+        for n in (1..=27).filter(|n| ![14, 16].contains(n)) {
             assert_eq!(MessageKind::try_from(n).unwrap() as u8, n);
         }
-        for n in [0, 14, 16, 27, 255] {
+        for n in [0, 14, 16, 28, 255] {
             assert!(MessageKind::try_from(n).is_err(), "{n}");
         }
     }
@@ -972,5 +1014,26 @@ mod tests {
         assert_eq!(parse_codec_config(&p).unwrap(), (2, &[0u8, 0, 0, 1, 0x40, 1][..]));
         assert!(parse_codec_config(&[1]).is_err());
         assert!(codec_config_payload(1, &[]).is_err());
+    }
+
+    #[test]
+    fn a_limit_is_exact_or_refused() {
+        for (width, height) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let l = StreamLimit { width, height };
+            assert_eq!((StreamLimit::decode(&l.encode()), l.encode().len()), (Some(l), StreamLimit::WIRE_LEN));
+        }
+        for (width, height) in [(0, 0), (639, 360), (1920, 0), (3841, 2160), (u32::MAX, u32::MAX)] {
+            assert_eq!(StreamLimit::decode(&StreamLimit { width, height }.encode()), None);
+        }
+        for n in [0, 3, 4, 7, 9] {
+            assert_eq!(StreamLimit::decode(&vec![1; n]), None);
+        }
+    }
+
+    /// Apps from before this message still work together with this one.
+    #[test]
+    fn an_older_mac_does_not_claim_to_know_limits() {
+        let old: HostInfo = parse_json(br#"{"name":"Mac","trusted":true,"busy":false}"#).unwrap();
+        assert!(!old.limits);
     }
 }

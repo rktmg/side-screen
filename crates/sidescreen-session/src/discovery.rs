@@ -176,6 +176,12 @@ impl Macs {
         self.tell(text, Kind::Info);
     }
 
+    /// Does the Mac at the other end let the phone choose the picture size?
+    /// Nobody needs to update anything while there is none.
+    pub fn host_limits(&self) -> bool {
+        self.here.as_ref().is_none_or(|h| h.host.limits)
+    }
+
     /// Something about the app itself does not work.
     pub fn complain(&mut self, text: impl Into<String>) {
         self.dismissed = None;
@@ -359,7 +365,7 @@ impl Macs {
             // Nothing new while there was no connection anyway.
             Err(f) if self.here.is_none() || matches!(f.problem, Problem::NoCable | Problem::NoAnswer) => {
                 self.here = None;
-                if let (Problem::Other | Problem::Insecure, Intent::Nothing) = (f.problem, self.intent) {
+                if let (Problem::Other | Problem::Picture | Problem::Insecure, Intent::Nothing) = (f.problem, self.intent) {
                     self.tell(f.to_string(), kind(f));
                 }
                 return self.tick(now);
@@ -504,7 +510,7 @@ mod tests {
     const S: Duration = Duration::from_secs(1);
 
     fn host(name: &str, trusted: bool) -> HostInfo {
-        HostInfo { name: name.into(), trusted, busy: false }
+        HostInfo { name: name.into(), trusted, busy: false, limits: true }
     }
     fn fail(p: Problem) -> Result<(), Failure> {
         Err(Failure::new(p, "reason"))

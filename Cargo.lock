@@ -104,6 +104,7 @@ version = "0.6.0"
 dependencies = [
  "sidescreen-base",
  "sidescreen-diagnostics",
+ "sidescreen-display",
  "sidescreen-input",
  "sidescreen-protocol",
  "sidescreen-security",

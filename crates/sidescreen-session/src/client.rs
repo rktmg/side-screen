@@ -9,7 +9,7 @@ use sidescreen_base::{info, warn, Context, Error, Result};
 use sidescreen_protocol::{
     json_payload, parse_codec_config, parse_json, read_frame_limited, write_frame, DeviceInfo, Hello, HelloAck,
     InputEvent, MessageKind, ProtocolErrorMessage, StreamResetMessage, TrustAnswer, VideoChunkAssembler,
-    VideoChunkHeader, VideoConfig, VideoFrameHeader, VideoStreamReceiver, PROTOCOL_VERSION,
+    StreamLimit, VideoChunkHeader, VideoConfig, VideoFrameHeader, VideoStreamReceiver, PROTOCOL_VERSION,
 };
 use sidescreen_security::trust::{commitment_matches, Comparison, Nonce, Side};
 use sidescreen_security::{generate_nonce, handshake, Admission, Identity, PublicKey, Secured, TrustStore};
@@ -41,6 +41,8 @@ pub enum Problem {
     Cancelled,
     /// What came through the cable is not the genuine Mac app, or was changed.
     Insecure,
+    /// The picture is larger than this phone can play.
+    Picture,
     /// Anything else, with a message that the user should see.
     Other,
 }
@@ -197,6 +199,12 @@ impl Remote {
     pub fn start(&self) {
         self.shared.started.store(true, Ordering::Release);
         self.control(MessageKind::StartStream, Vec::new());
+    }
+
+    /// How large the picture may be, now or once it is asked for. Only for a Mac
+    /// whose `HostInfo` says that it knows this.
+    pub fn limit(&self, limit: StreamLimit) {
+        self.control(MessageKind::StreamLimit, limit.encode());
     }
 
     /// Never blocks. Moves may be dropped when the queue is full; presses and
@@ -484,6 +492,21 @@ struct VideoState {
     receiver: VideoStreamReceiver,
     assembler: VideoChunkAssembler,
     decoder_ready: bool,
+    /// When decoding failed, recently.
+    errors: Vec<Instant>,
+}
+
+/// Every phone that runs the app can play as much.
+const EASY_PIXELS: u64 = 1920 * 1088;
+const TOO_MANY_ERRORS: usize = 3;
+const ERRORS_WITHIN: Duration = Duration::from_secs(20);
+
+fn is_large(c: &VideoConfig) -> bool {
+    u64::from(c.width) * u64::from(c.height) > EASY_PIXELS
+}
+
+fn cannot_play(e: &Error) -> Failure {
+    Failure::new(Problem::Picture, format!("This phone cannot play the picture: {e}"))
 }
 
 fn read_loop(
@@ -499,6 +522,7 @@ fn read_loop(
         receiver: VideoStreamReceiver::new(),
         assembler: VideoChunkAssembler::default(),
         decoder_ready: false,
+        errors: Vec::new(),
     };
     let mut trust = Trust::Idle;
     let mut rate = BEFORE_STREAMING;
@@ -557,7 +581,7 @@ fn read_loop(
                 let config = video.config.as_ref().context("CodecConfig before VideoConfig")?;
                 let (id, annexb) = parse_codec_config(&payload).map_err(Error::from)?;
                 let codec = Codec::from_wire_id(id).context("unknown codec")?;
-                sink.configure(config, codec, annexb)?;
+                sink.configure(config, codec, annexb).map_err(|e| if is_large(config) { cannot_play(&e) } else { e.into() })?;
                 video.receiver.on_reset();
                 video.assembler.reset();
                 video.decoder_ready = true;
@@ -571,6 +595,13 @@ fn read_loop(
                 }
                 if let Err(e) = result {
                     warn!("video: {e}; requesting a fresh stream");
+                    // A large picture may simply be too much for the phone.
+                    let now = Instant::now();
+                    video.errors.retain(|t| now - *t < ERRORS_WITHIN);
+                    video.errors.push(now);
+                    if video.config.as_ref().is_some_and(is_large) && video.errors.len() >= TOO_MANY_ERRORS {
+                        return Err(cannot_play(&e));
+                    }
                     video.receiver.on_reset();
                     video.assembler.reset();
                     video.decoder_ready = false;

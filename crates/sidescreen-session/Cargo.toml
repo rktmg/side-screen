@@ -12,4 +12,5 @@ sidescreen-video = { path = "../sidescreen-video" }
 sidescreen-diagnostics = { path = "../sidescreen-diagnostics" }
 
 [dev-dependencies]
+sidescreen-display = { path = "../sidescreen-display" }
 sidescreen-input = { path = "../sidescreen-input" }
