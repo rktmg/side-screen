@@ -13,12 +13,15 @@ mod canvas;
 mod draw;
 mod font;
 mod layout;
+mod pages;
 
 pub use canvas::{rgb, Align, Canvas, Color, Rect};
 pub use font::Font;
 pub use layout::Metrics;
+pub use pages::{About, Page, TrustedMac};
 
 use layout::{Area, CardLayout, DevicesLayout, StreamLayout};
+use pages::{Item, PageLayout, Widths};
 use std::time::{Duration, Instant};
 
 /// How long the name of the Mac stays on top of the video.
@@ -79,6 +82,15 @@ pub enum Button {
     More,
     /// The message has been read.
     Dismiss,
+    /// The menu, or a page behind it.
+    Open(Page),
+    /// From the menu to the first screen, or to the picture if there is one.
+    Home,
+    /// From a page to the menu, and from there to where it was opened.
+    Up,
+    /// Turn to another leaf of a page.
+    NextLeaf,
+    PreviousLeaf,
     /// The numbers are the same.
     Matches,
     /// Stop comparing, connecting or reconnecting.
@@ -109,6 +121,8 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
     Devices,
+    /// The menu, or a page behind it. A connection goes on meanwhile.
+    Page(Page),
     /// "Do both screens show this number?" After that, wait for the Mac.
     Comparing { number: String, confirmed: bool },
     Connecting,
@@ -160,12 +174,25 @@ pub struct Ui {
     /// First Mac on screen, if not all fit.
     first: usize,
     message: Option<(String, Tone)>,
+    trusted: Vec<TrustedMac>,
+    about: About,
+    /// Which leaf of the page is shown.
+    leaf: usize,
+    /// Where a finger touched a page.
+    swipe: Option<(f32, f32)>,
+    /// Whether the question about forgetting a Mac came from the page of them.
+    from_trusted: bool,
+    /// The Mac shows its screen, whatever is on this one now.
+    connected: bool,
+    widths: Widths,
     pressed: Option<Button>,
     /// A tap that ended just now, and until when to show it.
     flash: Option<(Button, Option<Instant>)>,
     focus: Option<Button>,
     /// The Mac that a dialog is about.
     host: String,
+    /// The Mac in the question whether to forget it.
+    about_to_forget: String,
     /// Where the video is on screen, and its own size.
     video: Option<(Rect, (u32, u32))>,
     picture: bool,
@@ -194,10 +221,18 @@ impl Ui {
             missing: Missing::Unknown,
             first: 0,
             message: None,
+            trusted: Vec::new(),
+            about: About::default(),
+            leaf: 0,
+            swipe: None,
+            from_trusted: false,
+            connected: false,
+            widths: Widths::unknown(),
             pressed: None,
             flash: None,
             focus: None,
             host: String::new(),
+            about_to_forget: String::new(),
             video: None,
             picture: false,
             hint: false,
@@ -214,6 +249,12 @@ impl Ui {
     pub fn resize(&mut self, width: usize, height: usize) {
         self.size = (width as f32, height as f32);
         self.pressed = None; // the finger is over something else now
+        self.dirty = true;
+    }
+
+    /// The font to draw with, so that pages are laid out to fit it.
+    pub fn set_font(&mut self, font: &mut Font) {
+        self.widths = Widths::of(font);
         self.dirty = true;
     }
 
@@ -240,6 +281,8 @@ impl Ui {
         self.screen = screen;
         self.pressed = None;
         self.focus = None;
+        self.swipe = None;
+        self.leaf = 0;
         self.hint = false;
         self.since = None;
         self.late = false;
@@ -269,13 +312,28 @@ impl Ui {
         self.dirty = true;
     }
 
-    /// Back to the list.
+    /// Nothing is going on: back to the list, unless the user is elsewhere.
     pub fn show_devices(&mut self) {
-        if self.screen != Screen::Devices {
+        if !matches!(self.screen, Screen::Devices | Screen::Page(_) | Screen::Forgetting(_)) {
             self.go_to(Screen::Devices);
         }
+        self.connected = false;
         self.video = None;
         self.picture = false;
+        self.dirty = true;
+    }
+
+    /// The Macs that this phone trusts.
+    pub fn set_trusted(&mut self, trusted: Vec<TrustedMac>) {
+        if self.trusted != trusted {
+            self.trusted = trusted;
+            self.pressed = None; // the finger may be over another Mac now
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_about(&mut self, about: About) {
+        self.about = about;
         self.dirty = true;
     }
 
@@ -298,6 +356,7 @@ impl Ui {
     /// The number to compare with the Mac's screen.
     pub fn show_number(&mut self, host: &str, number: &str) {
         self.go_to(Screen::Comparing { number: number.into(), confirmed: false });
+        self.connected = false;
         self.host = host.into();
         self.announcement = Some(format!("Does the Mac show the number {}?", spaced(number)));
     }
@@ -305,6 +364,7 @@ impl Ui {
     pub fn show_connecting(&mut self, host: &str) {
         if self.screen != Screen::Connecting {
             self.go_to(Screen::Connecting);
+            self.connected = false;
             self.host = host.into();
             self.announcement = Some(format!("Connecting to {host}"));
         }
@@ -313,6 +373,7 @@ impl Ui {
     /// The Mac shows its screen. The picture follows, see [`show_picture`](Self::show_picture).
     pub fn show_connected(&mut self, host: &str) {
         self.go_to(Screen::Streaming { menu: false });
+        self.connected = true;
         self.host = host.into();
         self.video = None;
         self.picture = false;
@@ -322,6 +383,7 @@ impl Ui {
     pub fn show_reconnecting(&mut self) {
         if self.screen != Screen::Reconnecting {
             self.go_to(Screen::Reconnecting);
+            self.connected = false;
             self.video = None;
             self.picture = false;
             self.announcement = Some("Connection lost. Reconnecting.".into());
@@ -338,14 +400,19 @@ impl Ui {
 
     /// The first picture arrived.
     pub fn show_picture(&mut self) {
-        if !self.picture && matches!(self.screen, Screen::Streaming { .. }) {
+        if !self.picture && self.connected {
             self.picture = true;
-            self.hint = true;
+            self.hint = self.screen == Screen::Streaming { menu: false };
             self.since = None;
             self.late = false;
             self.pressed = None;
             self.dirty = true;
         }
+    }
+
+    /// Is a connection shown, or a page in front of it?
+    pub fn is_connected(&self) -> bool {
+        self.connected
     }
 
     /// Do touches and keys belong to the Mac now, not to a dialog?
@@ -418,8 +485,8 @@ impl Ui {
             Screen::Comparing { confirmed: true, .. } => (true, true, 1 + large, &[Button::Cancel]),
             Screen::Connecting => (true, false, 1 + large, &[Button::Cancel]),
             Screen::Reconnecting => (true, false, 3, &[Button::Cancel]),
-            Screen::Forgetting(_) => (false, false, 3, &[Button::Forget, Button::Keep]),
-            Screen::Streaming { menu: true } => (false, false, 2 + large, &[Button::Disconnect, Button::Resume]),
+            Screen::Forgetting(_) => (false, false, 4, &[Button::Forget, Button::Keep]),
+            Screen::Streaming { menu: true } => (false, false, 2 + large, &[Button::Disconnect, Button::Open(Page::Menu), Button::Resume]),
             Screen::Streaming { menu: false } if !self.picture => (true, false, 3, &[Button::Disconnect]),
             _ => return None,
         };
@@ -429,6 +496,12 @@ impl Ui {
     fn devices_layout(&self) -> DevicesLayout {
         let dismiss = self.message.as_ref().is_some_and(|m| m.1 != Tone::Warning);
         DevicesLayout::new(&self.area(), self.macs.len(), dismiss)
+    }
+
+    fn page_layout(&self, page: Page) -> (Vec<Item>, PageLayout) {
+        let items = self.items(page);
+        let l = PageLayout::new(&self.area(), &items, self.leaf, &self.widths);
+        (items, l)
     }
 
     /// The Macs on screen, each with its place.
@@ -451,7 +524,7 @@ impl Ui {
         match self.screen {
             Screen::Devices => {
                 let l = self.devices_layout();
-                let mut out = Vec::new();
+                let mut out = vec![(Button::Open(Page::Menu), l.menu)];
                 for (mac, row) in self.visible_macs(&l) {
                     out.push((Button::Mac(mac.id), if mac.trusted { row.tap } else { row.panel }));
                     if mac.trusted {
@@ -460,6 +533,16 @@ impl Ui {
                 }
                 out.extend(l.more.map(|r| (Button::More, r)));
                 out.extend(l.dismiss.map(|r| (Button::Dismiss, r)));
+                out
+            }
+            Screen::Page(page) => {
+                let (items, l) = self.page_layout(page);
+                let mut out = vec![(Button::Up, l.back)];
+                out.extend(l.places.iter().filter_map(|p| Some((items[p.item].button()?.0, p.button.unwrap_or(p.rect)))));
+                if let Some([previous, _, next]) = l.footer {
+                    out.extend((l.leaf > 0).then_some((Button::PreviousLeaf, previous)));
+                    out.extend((l.leaf + 1 < l.leaves).then_some((Button::NextLeaf, next)));
+                }
                 out
             }
             _ => match (self.card(), self.stream_layout()) {
@@ -486,6 +569,7 @@ impl Ui {
         match phase {
             Touch::Down => {
                 self.pressed = over;
+                self.swipe = Some((x, y));
                 self.focus = None;
                 self.dirty = true;
                 None
@@ -499,11 +583,20 @@ impl Ui {
             }
             Touch::Cancel => {
                 self.pressed = None;
+                self.swipe = None;
                 self.dirty = true;
                 None
             }
             Touch::Up => {
                 self.dirty = true;
+                if let (Some((x0, y0)), Screen::Page(_)) = (self.swipe.take(), &self.screen) {
+                    let (dx, dy) = (x - x0, y - y0);
+                    if dy.abs() > 56.0 * self.metrics.density && dy.abs() > 1.5 * dx.abs() {
+                        self.pressed = None;
+                        self.turn(if dy < 0.0 { 1 } else { -1 });
+                        return None;
+                    }
+                }
                 let button = self.pressed.take()?;
                 if over != Some(button) {
                     return None;
@@ -519,12 +612,39 @@ impl Ui {
         self.dirty = true;
         match (button, &self.screen) {
             (Button::Mac(id), Screen::Devices) => Some(Action::Connect(id)),
-            (Button::Dismiss, Screen::Devices) => Some(Action::Dismiss),
-            (Button::Options(id), Screen::Devices) => {
-                let name = self.macs.iter().find(|m| m.id == id)?.name.clone();
+            (Button::Dismiss, Screen::Devices | Screen::Page(_)) => Some(Action::Dismiss),
+            (Button::Open(page), Screen::Devices | Screen::Page(_) | Screen::Streaming { .. }) => {
+                self.go_to(Screen::Page(page));
+                self.announcement = Some(page.title().into());
+                None
+            }
+            (Button::Home, Screen::Page(_)) => {
+                self.leave_menu();
+                None
+            }
+            (Button::Up, Screen::Page(page)) => {
+                if *page == Page::Menu {
+                    self.leave_menu();
+                } else {
+                    self.press(Button::Open(Page::Menu));
+                }
+                None
+            }
+            (Button::NextLeaf, Screen::Page(_)) => {
+                self.turn(1);
+                None
+            }
+            (Button::PreviousLeaf, Screen::Page(_)) => {
+                self.turn(-1);
+                None
+            }
+            (Button::Options(id), Screen::Devices | Screen::Page(Page::Trusted)) => {
+                let listed = self.macs.iter().map(|m| (m.id, &m.name)).chain(self.trusted.iter().map(|m| (m.id, &m.name)));
+                let name = listed.into_iter().find(|m| m.0 == id)?.1.clone();
+                self.from_trusted = self.screen != Screen::Devices;
                 self.go_to(Screen::Forgetting(id));
                 self.announcement = Some(format!("Forget {name}?"));
-                self.host = name;
+                self.about_to_forget = name;
                 None
             }
             (Button::More, Screen::Devices) => {
@@ -536,11 +656,11 @@ impl Ui {
             }
             (Button::Forget, Screen::Forgetting(id)) => {
                 let id = *id;
-                self.go_to(Screen::Devices);
+                self.leave_question();
                 Some(Action::Forget(id))
             }
             (Button::Keep, Screen::Forgetting(_)) => {
-                self.go_to(Screen::Devices);
+                self.leave_question();
                 None
             }
             (Button::Matches, Screen::Comparing { number, confirmed: false }) => {
@@ -567,6 +687,39 @@ impl Ui {
         }
     }
 
+    fn leave_question(&mut self) {
+        self.go_to(if self.from_trusted { Screen::Page(Page::Trusted) } else { Screen::Devices });
+    }
+
+    fn leave_menu(&mut self) {
+        if self.connected {
+            self.go_to(Screen::Streaming { menu: false });
+            self.announcement = Some("Back to the picture".into());
+        } else {
+            self.go_to(Screen::Devices);
+            self.announcement = Some("SideScreen".into());
+        }
+    }
+
+    /// Show the next (1) or the previous (-1) leaf, if there is one.
+    fn turn(&mut self, by: isize) {
+        let Screen::Page(page) = self.screen else { return };
+        let (_, l) = self.page_layout(page);
+        let to = l.leaf.saturating_add_signed(by).min(l.leaves - 1);
+        if to != l.leaf {
+            self.leaf = to;
+            self.pressed = None;
+            // Turning on goes on with Enter.
+            let (_, l) = self.page_layout(page);
+            let used = if by > 0 { Button::NextLeaf } else { Button::PreviousLeaf };
+            if self.focus.is_some() && !self.controls().iter().any(|(b, _)| *b == used) {
+                self.focus = Some(if by > 0 { Button::PreviousLeaf } else { Button::NextLeaf });
+            }
+            self.announcement = Some(format!("Page {} of {}", l.leaf + 1, l.leaves));
+            self.dirty = true;
+        }
+    }
+
     fn set_menu(&mut self, menu: bool) {
         self.screen = Screen::Streaming { menu };
         self.pressed = None;
@@ -585,6 +738,7 @@ impl Ui {
             }
             Screen::Comparing { .. } | Screen::Connecting | Screen::Reconnecting => Back::Handled(self.press(Button::Cancel)),
             Screen::Forgetting(_) => Back::Handled(self.press(Button::Keep)),
+            Screen::Page(_) => Back::Handled(self.press(Button::Up)),
             Screen::Devices => Back::LeaveApp,
         }
     }
@@ -637,6 +791,7 @@ impl Ui {
             Screen::Devices => {
                 let l = self.devices_layout();
                 add("SideScreen".into(), l.title);
+                add(Button::Open(Page::Menu).spoken(), l.menu);
                 add(self.state_text(), l.subtitle);
                 for (mac, row) in self.visible_macs(&l) {
                     let action = if mac.status == Status::Available { ", button" } else { "" };
@@ -657,9 +812,30 @@ impl Ui {
                     add(Button::Dismiss.spoken(), r);
                 }
             }
+            Screen::Page(page) => {
+                let (items, l) = self.page_layout(page);
+                add(Button::Up.spoken(), l.back);
+                add(page.title().into(), l.title);
+                for p in &l.places {
+                    let item = &items[p.item];
+                    add(item.spoken(), p.rect);
+                    if let (Some(r), Some((_, spoken))) = (p.button, item.button()) {
+                        add(spoken, r);
+                    }
+                }
+                if let Some([previous, number, next]) = l.footer {
+                    if l.leaf > 0 {
+                        add(Button::PreviousLeaf.spoken(), previous);
+                    }
+                    add(format!("Page {} of {}", l.leaf + 1, l.leaves), number);
+                    if l.leaf + 1 < l.leaves {
+                        add(Button::NextLeaf.spoken(), next);
+                    }
+                }
+            }
             _ => {
                 if let Some((l, buttons)) = self.card() {
-                    let (headline, body) = self.card_text(&self.host);
+                    let (headline, body) = self.card_text(self.dialog_name());
                     add(headline, l.headline);
                     if let (Some(r), Screen::Comparing { number, .. }) = (l.number, &self.screen) {
                         add(spaced(number), r);
@@ -683,6 +859,11 @@ impl Ui {
             }
         }
         out
+    }
+
+    /// The Mac that the dialog on screen is about.
+    fn dialog_name(&self) -> &str {
+        if matches!(self.screen, Screen::Forgetting(_)) { &self.about_to_forget } else { &self.host }
     }
 
     /// The text beside or below the list, and whether it is an error.
@@ -742,7 +923,11 @@ impl Ui {
             (Screen::Connecting, _) => ("Connecting".into(), format!("Connecting to {mac}.")),
             (Screen::Forgetting(_), _) => (
                 "Forget this Mac?".into(),
-                format!("To use {mac} again, compare the number on both screens."),
+                {
+                    let is_connected = |id| self.connected && self.macs.iter().any(|m| m.id == id && m.status == Status::Connected);
+                    let end = if matches!(self.screen, Screen::Forgetting(id) if is_connected(id)) { " This ends the connection." } else { "" };
+                    format!("This phone will no longer trust {mac}. To use it again, compare the number on both screens.{end}")
+                },
             ),
             (Screen::Reconnecting, _) => (
                 "Reconnecting".into(),
@@ -774,6 +959,11 @@ impl Button {
             Button::Mac(_) | Button::Options(_) => "button".into(),
             Button::More => "More Macs, button".into(),
             Button::Dismiss => "Dismiss this message, button".into(),
+            Button::Open(page) => format!("{}, button", page.title()),
+            Button::Home => "Home, button".into(),
+            Button::Up => "Back, button".into(),
+            Button::NextLeaf => "Next page, button".into(),
+            Button::PreviousLeaf => "Previous page, button".into(),
             Button::Matches => "Same number, button".into(),
             Button::Cancel => "Cancel, button".into(),
             Button::Forget => "Forget, button".into(),
@@ -889,7 +1079,7 @@ mod tests {
     #[test]
     fn nothing_is_shown_that_was_not_found() {
         let mut u = phone();
-        assert!(u.controls().is_empty());
+        assert_eq!(u.controls().len(), 1, "only the menu can act");
         assert!(says(&u, "USB data cable") && says(&u, "Looking for a Mac"));
         u.set_macs(Vec::new(), Missing::MacApp);
         assert!(says(&u, "Open it there"));
@@ -1074,10 +1264,14 @@ mod tests {
 
     #[test]
     fn everything_can_be_reached_with_arrow_keys() {
-        for (size, metrics) in screens() {
+        let all = [Screen::Devices].into_iter().chain(PAGES.map(Screen::Page));
+        for (screen, (size, metrics)) in all.flat_map(|s| screens().into_iter().map(move |m| (s.clone(), m))) {
             let mut u = sized(size, metrics);
             u.set_macs(macs(9), Missing::Unknown);
+            u.set_trusted(trusted(9));
             u.set_message(Some(("Message.", Tone::Error)));
+            u.screen = screen;
+            u.leaf = 1;
             let all = u.controls().len();
             let mut seen = std::collections::HashSet::new();
             let mut queue = vec![None];
@@ -1095,6 +1289,7 @@ mod tests {
         let mut u = with_macs(1);
         assert_eq!(u.enter(), None);
         u.move_focus(Direction::Next);
+        u.move_focus(Direction::Next);
         assert_eq!(u.enter(), Some(Action::Connect([0; 32])));
     }
 
@@ -1109,7 +1304,7 @@ mod tests {
                 u.set_message(message);
                 let l = u.devices_layout();
                 let mut all: Vec<Rect> = l.rows.iter().map(|r| r.panel).collect();
-                all.extend([l.title, l.subtitle, l.help]);
+                all.extend([l.title, l.subtitle, l.help, l.menu]);
                 all.extend(l.more);
                 all.extend(l.dismiss);
                 all.extend(l.empty);
@@ -1139,6 +1334,10 @@ mod tests {
                 u.screen = screen;
                 check_card(&u, &area, &what);
             }
+            u.connected = true;
+            u.set_macs(vec![Mac { status: Status::Connected, ..macs(1).remove(0) }], Missing::Unknown);
+            u.screen = Screen::Forgetting([0; 32]);
+            check_card(&u, &area, &what);
             let u = streaming(size, metrics);
             check(&u.controls().iter().map(|c| c.1).collect::<Vec<_>>(), &area, &what);
         }
@@ -1178,6 +1377,220 @@ mod tests {
         u.set_video(Some((Rect::new((size.0 - w) / 2.0, (size.1 - h) / 2.0, w, h), (1920, 1080))));
         u.show_picture();
         u
+    }
+
+    const PAGES: [Page; 4] = [Page::Menu, Page::Trusted, Page::Help, Page::About];
+
+    fn trusted(n: u8) -> Vec<TrustedMac> {
+        macs(n).into_iter().map(|m| TrustedMac { id: m.id, name: m.name, key: "1a2b3c4d".into(), since: (m.id[0] != 1).then(|| "25 Dec 2026".into()) }).collect()
+    }
+
+    fn about() -> About {
+        About { version: "1.2.3".into(), build: "42a6b45".into(), android: "9 (API 28)".into(), phone: "Pixel 6 Pro".into() }
+    }
+
+    /// Every leaf of a page.
+    fn leaves(u: &mut Ui, page: Page, mut look: impl FnMut(&Ui)) {
+        u.go_to(Screen::Page(page));
+        let mut turned = 0;
+        loop {
+            look(u);
+            if u.position_of(Button::NextLeaf).is_none() {
+                break;
+            }
+            tap(u, Button::NextLeaf);
+            turned += 1;
+            assert!(turned < 60, "{page:?} never ends");
+        }
+        for _ in 0..turned {
+            tap(u, Button::PreviousLeaf);
+        }
+        assert_eq!((u.leaf, u.position_of(Button::PreviousLeaf)), (0, None));
+    }
+
+    fn read(u: &mut Ui, page: Page) -> String {
+        let mut out = String::new();
+        leaves(u, page, |u| out.extend(u.nodes().iter().map(|n| n.label.clone() + "\n")));
+        out
+    }
+
+    #[test]
+    fn the_menu_leads_everywhere_and_back() {
+        let mut u = with_macs(1);
+        for page in PAGES.into_iter().filter(|p| *p != Page::Menu) {
+            assert_eq!(tap(&mut u, Button::Open(Page::Menu)), None);
+            assert_eq!(tap(&mut u, Button::Open(page)), None);
+            assert_eq!(u.screen, Screen::Page(page));
+            assert_eq!(u.take_announcement().as_deref(), Some(page.title()));
+            // Back key and button do the same.
+            assert_eq!(u.back(), Back::Handled(None));
+            assert_eq!(u.screen, Screen::Page(Page::Menu));
+            tap(&mut u, Button::Open(page));
+            tap(&mut u, Button::Up);
+            assert_eq!(u.screen, Screen::Page(Page::Menu));
+            assert_eq!(u.back(), Back::Handled(None));
+            assert_eq!(u.screen, Screen::Devices);
+        }
+        tap(&mut u, Button::Open(Page::Menu));
+        tap(&mut u, Button::Home);
+        assert_eq!((u.back(), &u.screen), (Back::LeaveApp, &Screen::Devices));
+    }
+
+    #[test]
+    fn pages_go_on_with_the_picture_behind_them() {
+        let mut u = streaming((2400.0, 1080.0), Metrics { density: 2.625, ..Metrics::default() });
+        tap(&mut u, Button::Menu);
+        tap(&mut u, Button::Open(Page::Menu));
+        assert!(u.is_connected() && !u.controls_mac(), "touches belong to the page");
+        assert_eq!(u.overlay().map(|r| (r.w, r.h)), Some((2400.0, 1080.0)));
+        assert!(says(&u, "Back to the picture") && says(&u, "Connected to Test Mac"));
+        tap(&mut u, Button::Open(Page::Help));
+        u.back();
+        tap(&mut u, Button::Home);
+        assert!(u.screen == Screen::Streaming { menu: false } && u.controls_mac());
+        // The connection ends or breaks while a page is open.
+        u.go_to(Screen::Page(Page::About));
+        u.show_devices();
+        assert!(u.screen == Screen::Page(Page::About) && !u.is_connected(), "nobody is thrown out of a page");
+        u.back();
+        u.back();
+        assert_eq!(u.screen, Screen::Devices);
+        let mut u = streaming((2400.0, 1080.0), Metrics { density: 2.625, ..Metrics::default() });
+        u.go_to(Screen::Page(Page::About));
+        u.show_reconnecting();
+        assert_eq!(u.screen, Screen::Reconnecting);
+        // The first picture arrives behind a page.
+        let mut u = phone();
+        u.show_connected("Test Mac");
+        u.go_to(Screen::Page(Page::About));
+        u.show_picture();
+        u.go_to(Screen::Streaming { menu: false });
+        assert!(u.controls_mac());
+    }
+
+    #[test]
+    fn trusted_macs_can_be_seen_and_forgotten() {
+        let mut u = with_macs(3);
+        assert!(read(&mut u, Page::Trusted).contains("No trusted Macs"));
+        u.set_trusted(trusted(3));
+        let text = read(&mut u, Page::Trusted);
+        for part in ["Sita's MacBook Pro 0, Trusted. Available, ID 1a2b3c4d, Trusted since 25 Dec 2026", "Sita's MacBook Pro 1, Trusted. Disconnected, ID 1a2b3c4d\n", "Forget Sita's MacBook Pro 2, button"] {
+            assert!(text.contains(part), "{part:?} is missing in {text}");
+        }
+        for by in [Button::Keep, Button::Forget] {
+            tap(&mut u, Button::Options([1; 32]));
+            assert!(says(&u, "no longer trust Sita's MacBook Pro 1") && says(&u, "compare the number"));
+            let action = tap(&mut u, by);
+            assert_eq!(action, (by == Button::Forget).then_some(Action::Forget([1; 32])));
+            assert_eq!(u.screen, Screen::Page(Page::Trusted), "back where it was asked");
+        }
+        // The app reports how it went; a failure is not a success.
+        u.set_trusted(trusted(3).into_iter().filter(|m| m.id[0] != 1).collect());
+        u.set_message(Some(("this could not be saved", Tone::Warning)));
+        let text = read(&mut u, Page::Trusted);
+        assert!(!text.contains("Pro 1") && text.contains("could not be saved") && !text.contains("Dismiss"));
+        assert!(read(&mut u, Page::Help).contains("could not be saved"), "a warning is seen everywhere");
+        u.set_message(Some(("Forgotten.", Tone::Info)));
+        assert!(!read(&mut u, Page::Help).contains("Forgotten."));
+        u.go_to(Screen::Page(Page::Trusted));
+        assert_eq!(tap(&mut u, Button::Dismiss), Some(Action::Dismiss));
+        // It says so if this ends the connection.
+        u.show_connected("Sita's MacBook Pro 0");
+        u.set_macs(vec![Mac { status: Status::Connected, ..macs(1).remove(0) }], Missing::Unknown);
+        u.go_to(Screen::Page(Page::Trusted));
+        tap(&mut u, Button::Options([0; 32]));
+        assert!(says(&u, "This ends the connection."));
+        u.press(Button::Keep);
+        tap(&mut u, Button::Options([2; 32]));
+        assert!(!says(&u, "This ends the connection."));
+        u.show_devices();
+        assert_eq!(u.screen, Screen::Forgetting([2; 32]), "a question stays");
+    }
+
+    #[test]
+    fn help_covers_every_step_over_usb_only() {
+        let text = read(&mut phone(), Page::Help);
+        assert!(text.contains("SideScreen uses USB only. Wi-Fi and network connections are not supported."));
+        for part in ["Applications", "USB data cable", "Developer options", "tap Allow", "Same number", "trusted Mac", "Disconnect", "Screen Recording"] {
+            assert!(text.contains(part), "{part:?} is missing");
+        }
+        let rest = text.replace(pages::USB_ONLY, "").to_lowercase();
+        assert!(!["wi-fi", "wireless", "network"].iter().any(|w| rest.contains(w)));
+    }
+
+    #[test]
+    fn about_shows_what_the_app_reports() {
+        let mut u = phone();
+        u.set_about(about());
+        let text = read(&mut u, Page::About);
+        for part in ["Version: 1.2.3", "Build: 42a6b45", "Android: 9 (API 28)", "This phone: Pixel 6 Pro", pages::USB_ONLY, "MIT"] {
+            assert!(text.contains(part), "{part:?} is missing in {text}");
+        }
+        assert!(read(&mut u, Page::Menu).contains("Version 1.2.3"));
+    }
+
+    #[test]
+    fn pages_fit_on_every_screen() {
+        for (size, metrics) in screens() {
+            let what = format!("{size:?} {metrics:?}");
+            let area = Area::new(size, &metrics);
+            let mut u = sized(size, metrics);
+            u.set_macs(macs(3), Missing::Unknown);
+            u.set_trusted(trusted(3));
+            u.set_about(about());
+            u.set_message(Some((MESSAGES[10], Tone::Error)));
+            for page in PAGES {
+                let mut seen = 0;
+                leaves(&mut u, page, |u| {
+                    let (items, l) = u.page_layout(page);
+                    let mut all: Vec<Rect> = l.places.iter().map(|p| p.rect).collect();
+                    all.extend([l.back, l.title]);
+                    all.extend(l.footer.into_iter().flatten());
+                    check(&all, &area, &format!("{page:?}, {what}"));
+                    for p in &l.places {
+                        assert_eq!(p.item, seen, "{page:?} skips nothing on {what}");
+                        seen += 1;
+                        if let Some(b) = p.button {
+                            check(&[b], &Area { rect: p.rect, ..area }, &what);
+                        }
+                    }
+                    assert!(!matches!(l.places.last().map(|p| &items[p.item]), Some(Item::Heading(_))), "a headline alone on {what}");
+                    let (w, h) = (size.0 / metrics.density, size.1 / metrics.density);
+                    if w.min(h) >= 360.0 && w.max(h) >= 640.0 && metrics.insets == [0.0; 4] {
+                        for (b, r) in u.controls() {
+                            assert!(r.w.min(r.h) / metrics.density >= TOUCH_TARGET - 0.1, "{b:?} is too small on {what}");
+                        }
+                    }
+                    for (b, r) in u.controls() {
+                        assert!(u.nodes().iter().any(|n| n.rect == r && n.label.ends_with("button")), "{b:?} is silent");
+                    }
+                });
+                assert_eq!(seen, u.items(page).len(), "{page:?} on {what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_swipe_turns_the_page_and_presses_nothing() {
+        let mut u = phone();
+        u.go_to(Screen::Page(Page::Help));
+        let swipe = |u: &mut Ui, from: f32, to: f32| {
+            u.touch(Touch::Down, 500.0, from);
+            u.touch(Touch::Move, 500.0, (from + to) / 2.0);
+            u.touch(Touch::Up, 500.0, to)
+        };
+        assert_eq!(swipe(&mut u, 1500.0, 500.0), None);
+        assert_eq!((u.leaf, u.screen.clone()), (1, Screen::Page(Page::Help)));
+        swipe(&mut u, 500.0, 1500.0);
+        assert_eq!(u.leaf, 0);
+        swipe(&mut u, 500.0, 1500.0);
+        assert_eq!(u.leaf, 0, "nothing before the first");
+        // With keys, too.
+        u.focus = Some(Button::NextLeaf);
+        while u.position_of(Button::NextLeaf).is_some() {
+            assert_eq!(u.enter(), None);
+        }
+        assert_eq!(u.focus, Some(Button::PreviousLeaf));
     }
 
     #[test]

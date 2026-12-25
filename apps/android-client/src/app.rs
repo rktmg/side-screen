@@ -14,7 +14,7 @@ use sidescreen_security::trust::Comparison;
 use sidescreen_security::{Identity, Kept, PublicKey, TrustStore};
 use sidescreen_session::client::{self, connect, Cancel, Failure, HostInfo, Me, Problem, Remote};
 use sidescreen_session::discovery::{self, Do, Kind, Macs, Phase, Usb};
-use sidescreen_ui::{Action, Back, Canvas, Direction, Font, Mac, Missing, Rect, Screen, Status, Tone, Touch, Ui};
+use sidescreen_ui::{About, Action, Back, Canvas, Direction, Font, Mac, Missing, Rect, Screen, Status, Tone, Touch, TrustedMac, Ui};
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -150,6 +150,9 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         touching_ui: false,
         hover: None,
     };
+
+    app.ui.set_font(&mut app.font);
+    app.ui.set_about(about());
 
     loop {
         let deadline = [app.ui_wakes_at, app.retry_window_at, app.next_look(), app.macs.deadline()].into_iter().flatten().min();
@@ -523,17 +526,25 @@ impl App {
             discovery::Missing::Answer => Missing::MacApp,
         });
 
+        let trusted = self.trusted.list().into_iter().map(|p| TrustedMac {
+            id: p.key.0,
+            name: p.name,
+            key: p.key.to_string(),
+            since: local_day(p.trusted_since),
+        });
+        self.ui.set_trusted(trusted.collect());
+
         let phase = self.macs.phase();
         match phase {
             Phase::List => {
-                if !matches!(self.ui.screen, Screen::Devices | Screen::Forgetting(_)) {
+                if self.ui.is_connected() || !matches!(self.ui.screen, Screen::Devices | Screen::Page(_) | Screen::Forgetting(_)) {
                     self.ui.show_devices();
                 }
             }
             Phase::Connecting if matches!(self.ui.screen, Screen::Comparing { .. }) => {}
             Phase::Connecting => self.ui.show_connecting(&self.macs.name()),
             Phase::Reconnecting => self.ui.show_reconnecting(),
-            Phase::Connected if matches!(self.ui.screen, Screen::Streaming { .. }) => {}
+            Phase::Connected if self.ui.is_connected() => {}
             Phase::Connected => self.ui.show_connected(&self.macs.name()),
         }
         self.ui.set_message(self.macs.notice().map(|n| {
@@ -576,7 +587,13 @@ impl App {
                 self.close_link();
             }
             Some(Action::Forget(id)) => {
-                self.macs.forget(&PublicKey(id));
+                let key = PublicKey(id);
+                let is_used = self.link.as_ref().and_then(|l| l.mac.as_ref()).is_some_and(|m| m.1 == key);
+                if is_used && self.macs.phase() != Phase::List {
+                    info!("Disconnecting from a Mac that is forgotten");
+                    self.close_link();
+                }
+                self.macs.forget(&key);
             }
             Some(Action::Disconnect) => {
                 info!("Disconnecting");
@@ -746,12 +763,41 @@ impl App {
     }
 }
 
-fn device_name() -> String {
-    let mut buf = [0 as std::ffi::c_char; 92]; // PROP_VALUE_MAX
-    let n = unsafe { __system_property_get(c"ro.product.model".as_ptr(), buf.as_mut_ptr()) };
-    if n <= 0 {
-        return "Android phone".into();
+/// About this app and this phone, for the user.
+fn about() -> About {
+    let unknown = || "Not available".to_string();
+    About {
+        version: env!("CARGO_PKG_VERSION").into(),
+        // Set where GitHub builds the app.
+        build: option_env!("GITHUB_SHA").and_then(|s| s.get(..7)).unwrap_or("Local build").into(),
+        android: match (property(c"ro.build.version.release"), property(c"ro.build.version.sdk")) {
+            (Some(version), Some(api)) => format!("{version} (API {api})"),
+            (version, _) => version.unwrap_or_else(unknown),
+        },
+        phone: property(c"ro.product.model").unwrap_or_else(unknown),
     }
+}
+
+fn device_name() -> String {
+    property(c"ro.product.model").unwrap_or_else(|| "Android phone".into())
+}
+
+fn property(name: &CStr) -> Option<String> {
+    let mut buf = [0 as std::ffi::c_char; 92]; // PROP_VALUE_MAX
+    let n = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
     // Safety: the property service always NUL-terminates the value.
-    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+    (n > 0).then(|| unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+/// Seconds since 1970 in the phone's time zone. `None` if the clock was not set.
+fn local_time(seconds: u64) -> Option<Tm> {
+    let seconds = i64::try_from(seconds).ok().filter(|s| *s > 1_500_000_000)?;
+    let mut tm = Tm::default();
+    (!unsafe { localtime_r(&seconds, &mut tm) }.is_null()).then_some(tm)
+}
+
+fn local_day(seconds: u64) -> Option<String> {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let tm = local_time(seconds)?;
+    Some(format!("{} {} {}", tm.day, MONTHS.get(tm.month as usize)?, tm.year + 1900))
 }

@@ -53,7 +53,7 @@ impl Area {
     }
 
     /// Tablets are held further away and have room to spare.
-    fn largest_scale(&self) -> f32 {
+    pub(crate) fn largest_scale(&self) -> f32 {
         let (w, h) = self.dp();
         (w.min(h) / 480.0).clamp(1.0, 1.35)
     }
@@ -66,6 +66,8 @@ pub struct DevicesLayout {
     pub scale: f32,
     pub text: f32,
     pub title: Rect,
+    /// Opens the menu, beside the title.
+    pub menu: Rect,
     pub subtitle: Rect,
     /// A message, or what to do next.
     pub help: Rect,
@@ -90,6 +92,7 @@ pub struct RowLayout {
     pub status: Rect,
 }
 
+const OPTIONS: f32 = 56.0;
 const ROW_GAP: f32 = 12.0;
 /// Lines of text below or beside the list, and in place of it: every step
 /// that leads to the first connection.
@@ -160,7 +163,7 @@ impl DevicesLayout {
         let rows = (0..shown)
             .map(|i| {
                 let y = list_y + i as f32 * (row_h + ROW_GAP);
-                let options_w = 56.0;
+                let options_w = OPTIONS;
                 let text_w = list_w - 20.0 - options_w - 8.0;
                 RowLayout {
                     panel: px(list_x, y, list_w, row_h),
@@ -175,8 +178,9 @@ impl DevicesLayout {
         Self {
             scale: k,
             text: k * f,
-            title: px(left, top, column, 46.0 * f),
-            subtitle: px(left, top + 46.0 * f, column, 26.0 * f),
+            title: px(left, top, column - TOUCH_TARGET - 8.0, 46.0 * f),
+            menu: px(left + column - TOUCH_TARGET, top + (46.0 * f - TOUCH_TARGET) / 2.0, TOUCH_TARGET, TOUCH_TARGET),
+            subtitle: px(left, top + (46.0 * f).max(23.0 * f + TOUCH_TARGET / 2.0), column, 26.0 * f),
             help,
             rows,
             more,
@@ -187,7 +191,7 @@ impl DevicesLayout {
 }
 
 /// A dialog in the middle of the screen: headline, perhaps a number, text, up
-/// to two buttons.
+/// to three buttons.
 #[derive(Debug, Clone)]
 pub struct CardLayout {
     pub scale: f32,
@@ -206,7 +210,11 @@ impl CardLayout {
     pub fn new(area: &Area, dots: bool, number: bool, body_lines: usize, buttons: usize) -> Self {
         let f = area.font_scale;
         let (w, h) = area.dp();
-        let side_by_side = |w: f32| buttons < 2 || w >= 340.0 * f;
+        let side_by_side = |w: f32| match buttons {
+            0 | 1 => true,
+            2 => w >= 340.0 * f,
+            _ => w >= 440.0 * f,
+        };
         let height = |w: f32| {
             let button_rows = if buttons == 0 { 0.0 } else if side_by_side(w) { 1.0 } else { buttons as f32 };
             let dots = if dots { 32.0 } else { 0.0 };

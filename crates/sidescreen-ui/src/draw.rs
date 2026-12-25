@@ -1,7 +1,8 @@
 //! Paints the screens. One set of colors, sizes and shapes for all of them.
 
 use crate::canvas::{rgb, wrap, Align, Canvas, Color, Rect};
-use crate::layout::{Area, DevicesLayout, StreamLayout};
+use crate::layout::{Area, DevicesLayout, RowLayout, StreamLayout};
+use crate::pages::{fact_columns, Item, Page, HEADING, TEXT as TEXT_SIZE};
 use crate::{status_text, Button, Font, Screen, Status, Tone, Ui, LOOKING};
 
 const BACKGROUND: Color = rgb(0x0f172a);
@@ -99,6 +100,22 @@ impl Painter<'_> {
         }
     }
 
+    /// ☰
+    fn bars(&mut self, r: Rect) {
+        let ((x, y), s) = (r.center(), self.scale);
+        for dy in [-7.0, 0.0, 7.0] {
+            self.c.line((x - 11.0 * s, y + dy * s), (x + 11.0 * s, y + dy * s), 2.4 * s, TEXT);
+        }
+    }
+
+    /// ‹ for -1 and › for 1
+    fn arrow(&mut self, (x, y): (f32, f32), side: f32, color: Color) {
+        let s = self.scale;
+        for dy in [-7.0, 7.0] {
+            self.c.line((x - side * 3.5 * s, y + dy * s), (x + side * 3.5 * s, y), 2.2 * s, color);
+        }
+    }
+
     /// ×
     fn cross(&mut self, r: Rect) {
         let ((x, y), d) = (r.center(), 7.0 * self.scale);
@@ -157,6 +174,17 @@ fn fit(font: &mut Font, text: &str, r: Rect, size: f32) -> (f32, Vec<Line>) {
     }
 }
 
+/// On a wide row a caption says what a tap does. The whole row is the button.
+fn connect_mark(row: &RowLayout, trusted: bool, scale: f32) -> Option<Rect> {
+    let right = if trusted { row.options.x } else { row.panel.x + row.panel.w - 14.0 * scale };
+    let (w, h) = (100.0 * scale, 40.0 * scale);
+    (row.panel.w >= 350.0 * scale).then(|| Rect::new(right - w, row.panel.center().1 - h / 2.0, w, h))
+}
+
+fn readable_text(text: &str, font: &Font) -> String {
+    text.chars().filter(|c| font.has(*c)).collect()
+}
+
 /// The parts of a name that the phone's font can show. Names in other scripts
 /// often contain a readable part, such as "MacBook".
 fn readable(name: &str, font: &Font) -> String {
@@ -183,7 +211,8 @@ impl Ui {
     }
 
     fn mac(&self, font: &Font) -> String {
-        if self.host.is_empty() { "the Mac".into() } else { readable(&self.host, font) }
+        let name = self.dialog_name();
+        if name.is_empty() { "the Mac".into() } else { readable(name, font) }
     }
 
     /// The part of the screen that covers or surrounds the video. `None` if
@@ -238,6 +267,10 @@ impl Ui {
                 c.clear(BACKGROUND);
                 self.draw_devices(c, font, &self.devices_layout());
             }
+            Screen::Page(page) => {
+                c.clear(BACKGROUND);
+                self.draw_page(c, font, page);
+            }
             Screen::Comparing { .. } | Screen::Connecting | Screen::Reconnecting | Screen::Forgetting(_) => {
                 c.clear(BACKGROUND);
                 self.draw_card(c, font);
@@ -262,6 +295,10 @@ impl Ui {
     fn draw_devices(&self, c: &mut Canvas, font: &mut Font, l: &DevicesLayout) {
         let mut p = Painter { c, font, scale: l.scale, text: l.text };
         p.line("SideScreen", l.title, 38.0, Align::Left, TEXT);
+        if self.is_pressed(Button::Open(Page::Menu)) {
+            p.c.round_rect(l.menu, 12.0 * l.scale, PRESSED);
+        }
+        p.bars(l.menu);
         p.line(&self.state_text(), l.subtitle, 19.0, Align::Left, MUTED);
 
         for (mac, row) in self.visible_macs(l) {
@@ -274,13 +311,20 @@ impl Ui {
             }
             let (active, state) = status_text(mac);
             let name = readable(&mac.name, p.font);
-            p.line(&name, row.name, 21.0, Align::Left, if active { TEXT } else { MUTED });
+            let connect = ready.then(|| connect_mark(row, mac.trusted, l.scale)).flatten();
+            let free = connect.map_or(f32::MAX, |r| r.x - row.name.x - 8.0 * l.scale);
+            let narrow = |r: Rect| Rect { w: r.w.min(free), ..r };
+            p.line(&name, narrow(row.name), 21.0, Align::Left, if active { TEXT } else { MUTED });
             // On a pressed row the quieter color would be hard to read.
             let color = if pressed { TEXT } else { MUTED };
             p.dot(row.status.x + 5.0 * l.scale, row.status.center().1, 10.0, if active { CONNECTED } else { BORDER });
             let lead = 20.0 * l.scale;
-            let text = Rect::new(row.status.x + lead, row.status.y, row.status.w - lead, row.status.h);
+            let status = narrow(row.status);
+            let text = Rect::new(status.x + lead, status.y, status.w - lead, status.h);
             p.line(state, text, 16.0, Align::Left, color);
+            if let Some(r) = connect {
+                p.button("Connect", r, 17.0, &PRIMARY, pressed);
+            }
             if mac.trusted {
                 if self.is_pressed(Button::Options(mac.id)) {
                     p.c.round_rect(row.options, radius, PRESSED);
@@ -307,6 +351,73 @@ impl Ui {
                 p.c.round_rect(r, 12.0 * l.scale, PRESSED);
             }
             p.cross(r);
+        }
+        self.draw_focus(&mut p);
+    }
+
+    fn draw_page(&self, c: &mut Canvas, font: &mut Font, page: Page) {
+        let (items, l) = self.page_layout(page);
+        let mut p = Painter { c, font, scale: l.scale, text: l.text };
+        let s = l.scale;
+        let radius = 12.0 * s;
+        if self.is_pressed(Button::Up) {
+            p.c.round_rect(l.back, radius, PRESSED);
+        }
+        p.arrow(l.back.center(), -1.0, TEXT);
+        p.line(page.title(), l.title, 26.0, Align::Left, TEXT);
+        for place in &l.places {
+            let r = place.rect;
+            let inside = |x: f32, y: f32, w: f32, h: f32| Rect::new(r.x + x * s, r.y + y * l.text, r.w - (x + w) * s, h * l.text);
+            match &items[place.item] {
+                Item::Heading(t) => p.line(t, r, HEADING, Align::Left, TEXT),
+                Item::Text(t) => p.paragraph(t, r, TEXT_SIZE, Align::Left, MUTED),
+                Item::Message(t, tone) => {
+                    let color = if *tone == Tone::Info { TEXT } else { ERROR_TEXT };
+                    let room = place.button.map_or(r.w, |b| b.x - r.x - 8.0 * s);
+                    p.paragraph(t, Rect { w: room, ..r }, TEXT_SIZE, Align::Left, color);
+                    if let Some(b) = place.button {
+                        if self.is_pressed(Button::Dismiss) {
+                            p.c.round_rect(b, radius, PRESSED);
+                        }
+                        p.cross(b);
+                    }
+                }
+                Item::Fact(name, value) => {
+                    let [(a, aw), (b, bw)] = fact_columns(r.w / s).map(|(x, w)| (x * s, w * s));
+                    p.paragraph(name, Rect { x: r.x + a, w: aw, ..r }, TEXT_SIZE, Align::Left, MUTED);
+                    p.paragraph(value, Rect { x: r.x + b, w: bw, ..r }, TEXT_SIZE, Align::Left, TEXT);
+                }
+                Item::Link { button, title, note } => {
+                    let pressed = self.is_pressed(*button);
+                    p.c.round_rect(r, radius, if pressed { PRESSED } else { PANEL });
+                    let top = 7.0 * s / l.text;
+                    p.line(title, inside(16.0, top, 40.0, 26.0), 19.0, Align::Left, TEXT);
+                    let note = readable_text(note, p.font);
+                    p.line(&note, inside(16.0, top + 26.0, 40.0, 22.0), 15.0, Align::Left, if pressed { TEXT } else { MUTED });
+                    p.arrow((r.x + r.w - 20.0 * s, r.center().1), 1.0, if pressed { TEXT } else { MUTED });
+                }
+                Item::Mac { id, name, lines } => {
+                    p.c.round_rect(r, radius, PANEL);
+                    let button = place.button.unwrap_or(r);
+                    let end = (r.x + r.w - button.x) / s + 8.0;
+                    let top = 12.0 * s / l.text;
+                    let name = readable(name, p.font);
+                    p.line(&name, inside(16.0, top, end, 28.0), 20.0, Align::Left, TEXT);
+                    for (i, line) in lines.iter().enumerate() {
+                        p.line(line, inside(16.0, top + 28.0 + 22.0 * i as f32, end, 22.0), 15.0, Align::Left, MUTED);
+                    }
+                    p.button("Forget", button, 17.0, &OUTLINED, self.is_pressed(Button::Options(*id)));
+                }
+            }
+        }
+        if let Some([previous, number, next]) = l.footer {
+            if l.leaf > 0 {
+                p.button("Previous", previous, 17.0, &OUTLINED, self.is_pressed(Button::PreviousLeaf));
+            }
+            p.line(&format!("{} / {}", l.leaf + 1, l.leaves), number, 16.0, Align::Center, MUTED);
+            if l.leaf + 1 < l.leaves {
+                p.button("Next", next, 17.0, &OUTLINED, self.is_pressed(Button::NextLeaf));
+            }
         }
         self.draw_focus(&mut p);
     }
@@ -338,6 +449,7 @@ impl Ui {
                 Button::Disconnect => ("Disconnect", &OUTLINED),
                 Button::Resume => ("Keep using", &OUTLINED),
                 Button::Matches => ("Same number", &PRIMARY),
+                Button::Open(page) => (page.title(), &OUTLINED),
                 Button::Forget => ("Forget", &DESTRUCTIVE),
                 Button::Keep => ("Keep", &OUTLINED),
                 _ => ("Cancel", &OUTLINED),
@@ -458,6 +570,26 @@ mod tests {
                 for text in &helps {
                     let (_, lines) = fit(&mut font, text, l.help, 18.0 * l.text);
                     assert!(!lines.iter().any(|l| l.text.ends_with('…')), "{text:?} on {size:?} {metrics:?}");
+                }
+            }
+            ui.set_message(None);
+            ui.set_font(&mut font);
+            ui.set_trusted(vec![crate::TrustedMac { id: [1; 32], name: "Sita's MacBook Pro".into(), key: "1a2b3c4d".into(), since: Some("25 Dec 2026".into()) }]);
+            for page in [Page::Menu, Page::Trusted, Page::Help, Page::About] {
+                for (leaf, message) in (0..30).flat_map(|leaf| [(leaf, None), (leaf, Some((crate::tests::MESSAGES[10], Tone::Warning)))]) {
+                    ui.screen = Screen::Page(page);
+                    ui.leaf = leaf;
+                    ui.set_message(message);
+                    let (items, l) = ui.page_layout(page);
+                    if l.leaf < leaf {
+                        break;
+                    }
+                    for p in &l.places {
+                        if let Item::Text(t) | Item::Message(t, _) = &items[p.item] {
+                            let (px, lines) = fit(&mut font, t, p.rect, TEXT_SIZE * l.text);
+                            assert!(!lines.iter().any(|l| l.text.ends_with('…')) && px > TEXT_SIZE * l.text * 0.9, "{t:?} on {size:?} {metrics:?}");
+                        }
+                    }
                 }
             }
             ui.set_message(None);

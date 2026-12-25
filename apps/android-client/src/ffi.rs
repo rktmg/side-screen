@@ -110,6 +110,22 @@ extern "C" {
     pub fn timerfd_create(clock: i32, flags: i32) -> i32;
     pub fn timerfd_settime(fd: i32, flags: i32, new: *const TimerSpec, old: *mut TimerSpec) -> i32;
     pub fn read(fd: i32, buffer: *mut c_void, size: usize) -> isize;
+    pub fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+}
+
+/// `struct tm` of 64-bit Android and Linux.
+#[repr(C)]
+#[derive(Default)]
+pub struct Tm {
+    pub second: i32,
+    pub minute: i32,
+    pub hour: i32,
+    pub day: i32,
+    /// 0 to 11
+    pub month: i32,
+    /// Since 1900
+    pub year: i32,
+    pub rest: [i64; 5],
 }
 
 pub const CLOCK_MONOTONIC: i32 = 1;

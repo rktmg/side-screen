@@ -5,7 +5,7 @@
 //! Also writes `positions.txt` with the middle of the buttons a test taps on.
 //! `RENDER_NUMBER` is the number to compare, `RENDER_MAC` the Mac's name.
 use sidescreen_input::fit_viewport;
-use sidescreen_ui::{Button, Canvas, Font, Mac, Metrics, Missing, Rect, Status, Tone, Ui};
+use sidescreen_ui::{About, Button, Canvas, Font, Mac, Metrics, Missing, Page, Rect, Status, Tone, TrustedMac, Ui};
 use std::time::{Duration, Instant};
 
 const VIDEO: (u32, u32) = (1920, 1080);
@@ -15,7 +15,7 @@ fn main() {
     let [_, font, dir, numbers @ ..] = &args[..] else {
         panic!("usage: render <font.ttf> <output dir> [width height [density [font-scale [insets]]]]")
     };
-    let mut font = Font::load(&[font.as_str()]).expect("usable font");
+    let fonts = std::cell::RefCell::new(Font::load(&[font.as_str()]).expect("usable font"));
     let n: Vec<f32> = numbers.iter().map(|s| s.parse().expect("number")).collect();
     let get = |i: usize, default: f32| n.get(i).copied().unwrap_or(default);
     let (w, h) = (get(0, 2400.0) as usize, get(1, 1080.0) as usize);
@@ -30,11 +30,23 @@ fn main() {
     let (vx, vy, vw, vh) = fit_viewport(VIDEO.0, VIDEO.1, w as u32, h as u32).expect("screen size");
     let video = Rect::new(vx as f32, vy as f32, vw as f32, vh as f32);
 
+    // What the app reports about itself and the phone; the test says what to expect.
+    let about = About {
+        version: env!("CARGO_PKG_VERSION").into(),
+        build: env("RENDER_BUILD", "Local build"),
+        android: env("RENDER_ANDROID", "9 (API 28)"),
+        phone: env("RENDER_PHONE", "Pixel 6"),
+    };
+    let key = env("RENDER_KEY", "1a2b3c4d");
+    let since = Some(env("RENDER_SINCE", "25 Dec 2026")).filter(|s| !s.is_empty());
+
     let mut positions = String::new();
     let mut save = |file: &str, setup: &dyn Fn(&mut Ui)| {
         let mut ui = Ui::new();
         ui.resize(w, h);
         ui.set_metrics(metrics);
+        ui.set_font(&mut fonts.borrow_mut());
+        ui.set_about(about.clone());
         setup(&mut ui);
         for (label, button) in [
             ("mac", Button::Mac([1; 32])),
@@ -46,13 +58,22 @@ fn main() {
             ("keep", Button::Resume),
             ("cancel", Button::Cancel),
             ("dismiss", Button::Dismiss),
+            ("keep-mac", Button::Keep),
+            ("open-menu", Button::Open(Page::Menu)),
+            ("trusted", Button::Open(Page::Trusted)),
+            ("help", Button::Open(Page::Help)),
+            ("about", Button::Open(Page::About)),
+            ("home", Button::Home),
+            ("up", Button::Up),
+            ("next", Button::NextLeaf),
+            ("previous", Button::PreviousLeaf),
         ] {
             if let Some((x, y)) = ui.position_of(button) {
                 positions += &format!("{file} {label} {x:.0} {y:.0}\n");
             }
         }
         let mut c = Canvas::new(w, h);
-        ui.draw(&mut c, &mut font);
+        ui.draw(&mut c, &mut fonts.borrow_mut());
         let mut out = format!("P6 {w} {h} 255\n").into_bytes();
         out.extend(c.pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
         std::fs::write(format!("{dir}/{file}.ppm"), out).expect("write");
@@ -128,5 +149,43 @@ fn main() {
         streaming(ui);
         ui.show_reconnecting();
     });
+    // The pages behind the menu, for one trusted Mac that is there.
+    let page = |ui: &mut Ui, page| {
+        if ui.is_connected() {
+            ui.set_macs(vec![Mac { id: [1; 32], name: name.into(), status: Status::Connected, trusted: true }], Missing::Unknown);
+        } else {
+            list(ui, Status::Available, true);
+        }
+        ui.set_trusted(vec![TrustedMac { id: [1; 32], name: name.into(), key: key.clone(), since: since.clone() }]);
+        ui.press(Button::Open(page));
+    };
+    save("page-menu", &|ui| page(ui, Page::Menu));
+    save("page-menu-connected", &|ui| {
+        streaming(ui);
+        page(ui, Page::Menu);
+    });
+    save("page-trusted", &|ui| page(ui, Page::Trusted));
+    save("page-trusted-connected", &|ui| {
+        streaming(ui);
+        page(ui, Page::Trusted);
+    });
+    save("page-trusted-forgotten", &|ui| {
+        list(ui, Status::Available, false);
+        ui.set_message(Some((&format!("{name} is no longer trusted."), Tone::Info)));
+        ui.press(Button::Open(Page::Trusted));
+    });
+    save("page-trusted-none", &|ui| ui.press(Button::Open(Page::Trusted)).map_or((), drop));
+    save("page-forget-connected", &|ui| {
+        streaming(ui);
+        page(ui, Page::Trusted);
+        ui.press(Button::Options([1; 32]));
+    });
+    for leaf in 0..3 {
+        save(&format!("page-help-{}", leaf + 1), &|ui| {
+            page(ui, Page::Help);
+            (0..leaf).for_each(|_| drop(ui.press(Button::NextLeaf)));
+        });
+    }
+    save("page-about", &|ui| page(ui, Page::About));
     std::fs::write(format!("{dir}/positions.txt"), positions).expect("write");
 }

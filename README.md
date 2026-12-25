@@ -56,7 +56,9 @@ tap the button beside the picture or go back on the phone.
 
 If the cable comes loose, the phone reconnects by itself for a minute. To stop
 trusting a phone, choose it under *Trusted phones* and click *Remove*. To forget a
-Mac, tap the three dots beside it.
+Mac, tap the three dots beside it, or open *Menu → Trusted Macs* on the phone.
+The menu also has help for every step, and is there while the phone shows the
+Mac's screen, too.
 
 ## Build
 

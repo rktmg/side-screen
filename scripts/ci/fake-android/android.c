@@ -373,7 +373,11 @@ _Static_assert(sizeof(Callbacks) == 16 * sizeof(void *), "the NDK has 16 callbac
 struct Activity { Callbacks *callbacks; void *vm, *env, *clazz; const char *in, *ex; int sdk; void *instance, *assets; const char *obb; };
 void ANativeActivity_finish(void *a) { (void)a; printf("FINISH\n"); fflush(stdout); }
 void ANativeActivity_setWindowFlags(void *a, unsigned add, unsigned rem) { (void)a; (void)rem; printf("KEEP SCREEN ON %d\n", add != 0); fflush(stdout); }
-int __system_property_get(const char *n, char *v) { (void)n; strcpy(v, "Fake phone"); return 10; }
+int __system_property_get(const char *n, char *v) {
+    if (!strcmp(n, "ro.product.model")) return sprintf(v, "Fake phone");
+    if (!strcmp(n, "ro.build.version.release")) return sprintf(v, "%d", api < 28 ? 8 : 9);
+    CHECK(!strcmp(n, "ro.build.version.sdk")); return sprintf(v, "%d", api);
+}
 
 static void save(const char *path) {
     pthread_mutex_lock(&lock); FILE *f = fopen(path, "wb"); CHECK(f && front); fprintf(f, "P6 %d %d 255\n", fw, fh); fwrite(front, 3, (size_t)fw * fh, f); fclose(f); pthread_mutex_unlock(&lock);

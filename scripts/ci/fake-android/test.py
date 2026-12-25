@@ -6,7 +6,7 @@ android.c) and the real test Mac, and checks every connection state.
 
 The pictures it saves are what the app draws, but they are not screenshots of
 a phone or an emulator."""
-import atexit, os, re, shutil, signal, socket, subprocess, sys, threading, time
+import atexit, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 
 FAKE, APP, REPLAY, RENDER, FONT, OUT = sys.argv[1:]
 DATA = os.path.join(OUT, "data")
@@ -78,9 +78,9 @@ def wait(condition, seconds):
 
 class Phone:
     def __init__(self, name, data=None, w=1080, h=2400, density=2.625, font=1.0, cutout=(0, 0, 0, 0), reader=0, api=28, keystore="ok"):
-        self.name, self.settings = name, (density, font, *cutout)
+        self.name, self.settings, self.api, self.known = name, (density, font, *cutout), api, {}
         self.log = []
-        private = os.path.join(DATA, "phone-" + (data or name))
+        private = self.private = os.path.join(DATA, "phone-" + (data or name))
         for d in ("files", "no_backup"):  # as Android makes them
             os.makedirs(os.path.join(private, d), exist_ok=True)
         self.p = subprocess.Popen([FAKE, APP, private], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -119,7 +119,13 @@ class Phone:
         os.makedirs(self.expected, exist_ok=True)
         density, font, *cutout = self.settings
         command = [RENDER, FONT, self.expected, *map(str, (self.w, self.h, density, font, *cutout))]
-        subprocess.run(command, check=True, env={**os.environ, "RENDER_NUMBER": number})
+        known = {
+            "RENDER_BUILD": os.environ.get("GITHUB_SHA", "")[:7] or "Local build",
+            "RENDER_ANDROID": f"{8 if self.api < 28 else 9} (API {self.api})",
+            "RENDER_PHONE": "Fake phone",
+            **self.known,
+        }
+        subprocess.run(command, check=True, env={**os.environ, **known, "RENDER_NUMBER": number})
         self.at = {}
         for line in open(os.path.join(self.expected, "positions.txt")):
             screen, button, x, y = line.split()
@@ -274,6 +280,104 @@ def whole_visit(name, **device):
     phone.shows("ended")
     phone.do("key 4")
     result(phone.says("LEFT TO THE SYSTEM: key 4"), f"{name}: Back closes the app from the list")
+    mac.kill()
+    phone.end()
+
+
+def pages(name, **device):
+    """The menu, everything behind it, and forgetting a Mac there."""
+    phone, mac = Phone(name, **device), Mac(name)
+    phone.tap("no-mac", "open-menu")
+    phone.tap("page-menu", "trusted")
+    phone.shows("page-trusted-none", save=f"{name}-page-trusted-none")
+    phone.do("key 4")
+    phone.do("key 4")
+    get_to_know(phone, mac)
+    phone.shows("streaming")
+    saved = open(os.path.join(phone.private, "no_backup", "trusted.json")).read()
+    key = re.search(r'"(?:key|public_key)":\s*"([0-9a-f]{64})"', saved).group(1)
+    phone.known = {"RENDER_KEY": key[:8], "RENDER_SINCE": time.strftime("%d %b %Y").lstrip("0")}
+    phone.render()
+
+    # During the connection: the picture goes on behind the pages, and
+    # touches on them never reach the Mac.
+    phone.do("key 4")
+    n = len(mac.lines)
+    phone.tap("menu", "open-menu")
+    phone.shows("page-menu-connected", save=f"{name}-page-menu-connected")
+    phone.tap("page-menu-connected", "trusted")
+    phone.shows("page-trusted-connected", save=f"{name}-page-trusted-connected")
+    phone.do("key 4")
+    phone.shows("page-menu-connected")
+    phone.tap("page-menu-connected", "home")
+    phone.shows("streaming-later")
+    result(not any("Pointer" in l or "Key" in l for l in mac.lines[n:]), f"{name}: nothing done on a page reaches the Mac")
+    phone.do(f"tap {phone.w / 2} {phone.h / 2}")
+    result(wait(lambda: any("action: Down" in l for l in mac.lines[n:]), 5), f"{name}: touch works again after the pages")
+    phone.size(phone.h, phone.w)
+    phone.do("key 4")
+    phone.tap("menu", "open-menu")
+    phone.shows("page-menu-connected")
+    phone.size(phone.h, phone.w)
+    phone.shows("page-menu-connected")
+    # The connection breaks and comes back while a page is open.
+    mac.kill()
+    phone.shows("reconnecting")
+    mac = Mac(name)
+    phone.shows("streaming", 12)
+
+    # Forgetting the Mac in use ends the connection at once.
+    phone.do("key 4")
+    phone.tap("menu", "open-menu")
+    phone.tap("page-menu-connected", "trusted")
+    phone.tap("page-trusted-connected", "options")
+    phone.shows("page-forget-connected", save=f"{name}-page-forget")
+    phone.tap("page-forget-connected", "keep-mac")
+    phone.shows("page-trusted-connected")
+    result(json.loads(saved) == json.load(open(os.path.join(phone.private, "no_backup", "trusted.json"))), f"{name}: Keep changes nothing")
+    phone.tap("page-trusted-connected", "options")
+    phone.tap("page-forget-connected", "forget")
+    phone.shows("page-trusted-forgotten", save=f"{name}-page-trusted-forgotten")
+    result(phone.says("Disconnecting from a Mac that is forgotten"), f"{name}: forgetting it ends the connection")
+    result(key not in open(os.path.join(phone.private, "no_backup", "trusted.json")).read(), f"{name}: it is gone from the file")
+    n = len(mac.lines)
+    time.sleep(2.5)
+    result(not any("STREAMING" in l for l in mac.lines[n:]), f"{name}: the forgotten Mac gets no connection by itself")
+    phone.do("key 4")
+    phone.do("key 4")
+    phone.tap("new", "mac")
+    result(wait(lambda: any(l.startswith("NUMBER") for l in mac.lines[n:]), 5), f"{name}: it needs a new number")
+    result(not any("STREAMING" in l for l in mac.lines[n:]), f"{name}: and gets nothing without it")
+    phone.render(mac.number())
+    phone.shows("number")
+    phone.tap("number", "matches")
+    mac.answer(True)
+    phone.shows("streaming")
+    phone.do("key 4")
+    phone.tap("menu", "disconnect")
+    phone.shows("ended")
+    phone.tap("ended", "dismiss")
+    phone.shows("available")
+
+    # Everything else in the menu.
+    phone.tap("available", "open-menu")
+    phone.shows("page-menu", save=f"{name}-page-menu")
+    phone.tap("page-menu", "trusted")
+    phone.shows("page-trusted", save=f"{name}-page-trusted")
+    phone.tap("page-trusted", "up")
+    phone.tap("page-menu", "help")
+    phone.shows("page-help-1", save=f"{name}-page-help")
+    phone.tap("page-help-1", "next")
+    phone.shows("page-help-2")
+    phone.do(f"down {phone.w / 2} {phone.h * 0.3}")
+    phone.do(f"up {phone.w / 2} {phone.h * 0.8}")
+    phone.shows("page-help-1")
+    phone.do("key 4")
+    phone.tap("page-menu", "about")
+    phone.shows("page-about", save=f"{name}-page-about")
+    phone.do("key 4")
+    phone.do("key 4")
+    phone.shows("available")
     mac.kill()
     phone.end()
 
@@ -669,6 +773,8 @@ open(os.path.join(OUT, "mac.txt"), "w").close()
 whole_visit("portrait", w=1080, h=2400)
 whole_visit("landscape", w=2400, h=1080)
 whole_visit("small-large-text", w=720, h=1280, density=2.0, font=1.3, cutout=(0, 48, 0, 0))
+pages("pages", w=1080, h=2400)
+pages("pages-large-text", w=720, h=1280, density=2.0, font=1.3)
 refusals()
 guidance()
 storage()

@@ -10,6 +10,7 @@
 
 use crate::approval::Throttle;
 use crate::client::{Failure, HostInfo, Problem};
+use sidescreen_base::Result;
 use sidescreen_security::{PublicKey, TrustStore};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -461,9 +462,19 @@ impl Macs {
     }
 
     /// Remove a Mac from the trusted ones. It asks again next time.
+    /// The app must end a connection to it first.
     pub fn forget(&mut self, key: &PublicKey) {
-        if let Err(e) = self.trusted.revoke(key) {
-            self.tell(e.to_string(), Kind::Security);
+        let name = self.trusted.list().into_iter().find(|p| p.key == *key).map(|p| p.name);
+        let result = self.trusted.revoke(key);
+        self.forgotten(name, result);
+    }
+
+    fn forgotten(&mut self, name: Option<String>, result: Result<bool>) {
+        self.dismissed = None;
+        match (result, name) {
+            (Ok(true), Some(name)) => self.tell(format!("{name} is no longer trusted."), Kind::Info),
+            (Ok(_), _) => {}
+            (Err(e), _) => self.tell(e.to_string(), Kind::Security),
         }
     }
 }
@@ -531,6 +542,7 @@ mod tests {
         assert_eq!(m.phase(), Phase::List);
         m.forget(&A);
         assert_eq!(m.entries().len(), 1);
+        assert_eq!(m.notice().unwrap().text, "Air is no longer trusted.");
     }
 
     #[test]
@@ -867,6 +879,18 @@ mod tests {
         m.tick(end);
         assert_eq!(text(&m), None);
         assert_eq!(m.tap(&A, end), Do::RequestTrust);
+    }
+
+    #[test]
+    fn a_mac_that_could_not_be_forgotten_for_good_is_not_reported_as_forgotten() {
+        let mut m = macs(&[(A, "Air")]);
+        m.forgotten(Some("Air".into()), Err(sidescreen_base::Error::new("it would be trusted again after a restart")));
+        let n = m.notice().unwrap();
+        assert_eq!((n.text.as_str(), n.kind), ("it would be trusted again after a restart", Kind::Security));
+        m.dismiss();
+        assert!(m.notice().is_some(), "and it stays");
+        m.forget(&B);
+        assert!(text(&m).unwrap().contains("after a restart"), "nothing to say about a Mac that was not trusted");
     }
 
     /// The phone says no more than it knows.
