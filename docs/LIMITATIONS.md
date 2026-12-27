@@ -3,6 +3,10 @@
 - **Private API.** The extra display uses `CGVirtualDisplay`, which Apple does not
   document. It may change with any macOS update and is not allowed in the Mac App
   Store. Every call is checked first, so a change produces a message, not a crash.
+- **Extended display.** It is landscape only. It was not tried on macOS 11 or on
+  a real Mac with a phone; CI creates it on newer macOS.
+- **Installing adb** takes Google's newest Platform-Tools. SideScreen checks that
+  it runs before keeping it, but cannot offer an older one if it does not.
 - **Deprecated API.** Screen capture uses `CGDisplayStream`. It works on macOS 11
   to 15. Apple has announced its replacement (ScreenCaptureKit, macOS 12.3+).
 - **Signing.** The DMG is signed ad hoc and not notarized. The APK built in CI is
@@ -27,10 +31,11 @@
 - **Start at login** uses a launch agent, because Apple's newer way needs macOS
   13. The app must be in an Applications folder.
 - Both apps must have the same protocol version. Otherwise they say so.
-- One phone at a time. Only the first finger moves the pointer.
+- One phone at a time. There is no on-screen keyboard. A finger that rests
+  without moving clicks when it is lifted, so there is no press-and-hold.
 - The stream is at most 2560 × 1440 at 60 frames per second, and 1920 × 1080
-  unless the user chooses otherwise on the phone. The extra display has
-  1920 × 1080, so 1440p makes no difference there. A phone that cannot play
+  unless the user chooses otherwise on the phone. The extended display is
+  1920 × 1080 unless chosen otherwise on the Mac. A phone that cannot play
   1440p goes back to 1080p.
 - **Screen readers.** The phone app draws its own screen. For TalkBack it places
   invisible, described views over the controls. This was tested only against a

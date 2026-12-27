@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Build dist/macos/SideScreen-<version>.dmg (Intel + Apple silicon, macOS 11+).
 # Needs only Rust and the Xcode command line tools.
+#
+# Set SIDESCREEN_APK to the phone app of the same version to put it inside the
+# Mac app, which then offers to install it on the phone.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ "$(uname -s)" == "Darwin" ]] || { echo "ERROR: must run on macOS" >&2; exit 2; }
@@ -31,6 +34,12 @@ for size in 16 32 128 256 512; do
     sips -z $double $double packaging/macos/icon.png --out "$WORK/icon.iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$WORK/icon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+
+# Before signing, which covers it.
+if [[ -n "${SIDESCREEN_APK:-}" ]]; then
+    cp "$SIDESCREEN_APK" "$APP/Contents/Resources/SideScreen.apk"
+    echo "the DMG includes the phone app"
+fi
 
 # "-" is an ad-hoc signature. Set CODESIGN_IDENTITY to a Developer ID to sign
 # for distribution.

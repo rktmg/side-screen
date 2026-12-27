@@ -163,6 +163,15 @@ reaches over Wi-Fi and emulators get no tunnel, and an existing tunnel for
 SideScreen's port on them is removed. This relies on what adb reports; the Mac
 cannot see how a connection to its local port was forwarded.
 
+## Installing adb and the phone app
+
+Both happen only after a button and a confirmation. Platform-Tools come from
+`https://dl.google.com` with `/usr/bin/curl`, are unpacked beside their place, and
+are moved there only if `adb` carries Google's signature; an existing folder is
+never replaced. Google's terms do not allow passing adb on, so it is not in the
+DMG. The phone app comes from inside the signed Mac app and is installed with
+`adb install -r` on the one phone at the cable; nothing is ever uninstalled.
+
 ## Starting adb
 
 SideScreen may record the screen and use mouse and keyboard, and macOS extends such

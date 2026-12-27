@@ -2,8 +2,8 @@
 
 Use an Android phone as a second screen for a Mac, over a USB cable.
 
-- The phone shows either the Mac's screen or an extra display next to it.
-- Touch and a keyboard connected to the phone control the Mac.
+- The phone mirrors the Mac's screen, or is a second screen of its own.
+- Touch, a mouse and a keyboard connected to the phone control the Mac.
 - USB only: the Mac listens on `127.0.0.1`, reached through `adb reverse`. Phones
   that adb reaches over Wi-Fi are refused.
 - The picture and all input are encrypted.
@@ -16,13 +16,10 @@ Use an Android phone as a second screen for a Mac, over a USB cable.
 |---|---|
 | Mac | macOS 11 or newer, Intel or Apple silicon |
 | Phone | Android 9 (API 28) or newer, 64-bit |
-| On the Mac | Google's `adb`: `brew install android-platform-tools`, or Android Studio |
+| On the Mac | Google's `adb`. SideScreen can download it; Android Studio or Homebrew also do |
 | Cable | A USB cable that carries data |
 
 ## Install
-
-**Phone:** turn on *Developer options → USB debugging*, connect the cable, tap
-*Allow* on the phone, then run `adb install SideScreen.apk`.
 
 **Mac:** open the DMG and drag SideScreen to Applications. The app is not
 notarized by Apple, so the first time right-click it and choose *Open*. If macOS
@@ -33,6 +30,17 @@ still refuses, run:
 Allow *Screen Recording* (required) and *Accessibility* (for touch) when asked,
 then quit and reopen SideScreen. macOS ties these permissions to the exact
 build, so they must be granted again after every update.
+
+**Then, once:**
+
+1. In SideScreen's window, if it says that adb is missing, press *Install ADB…*.
+   It asks you to agree to Google's licence, downloads Platform-Tools from
+   dl.google.com and keeps them only if Google signed them.
+2. On the phone, turn on *Developer options → USB debugging*, connect the cable
+   and tap *Allow*.
+3. Press *Install on Phone…*. An existing SideScreen is updated, never removed.
+   This button is there if the DMG was built with the phone app inside; otherwise
+   run `adb install -r SideScreen.apk`.
 
 ## Use
 
@@ -50,9 +58,16 @@ refused question about USB debugging, is shown in the Mac's window.
 The first time, both screens show a number. If it is the same, tap *Same number*
 on the phone and click *Allow* on the Mac. After that a tap is enough.
 
-Choose in the Mac's window under *Phone shows* what to stream: this Mac's main
-display, any other monitor connected to it, or an extra display. To disconnect,
-tap the button beside the picture or go back on the phone.
+Under *Phone shows* in the Mac's window, choose *Mirror this Mac*, another
+monitor, or *Extended display (second screen)*. The extended display is a monitor
+of its own: arrange it in *System Preferences → Displays* and drag windows onto
+it. Its size (720p, 1080p, 1440p) and refresh rate (30 or 60 Hz) are in the same
+card. It comes when a phone connects, stays for two minutes after the phone has
+gone, and returns to where you put it. To disconnect, tap the button beside the
+picture or go back on the phone.
+
+On the phone's picture, tap to click, move one finger to drag, move two fingers
+to scroll, and tap with a second finger to right click.
 
 If the cable comes loose, the phone reconnects by itself for a minute. To stop
 trusting a phone, choose it under *Trusted phones* and click *Remove*. To forget a
@@ -78,6 +93,8 @@ the Mac's screen, pictures per second and the last error.
     bash scripts/check.sh           # lints and tests
     bash scripts/build-macos.sh     # dist/macos/SideScreen-<version>.dmg
     bash scripts/build-android.sh   # dist/android/SideScreen.apk (needs SDK + NDK)
+    SIDESCREEN_APK=dist/android/SideScreen.apk bash scripts/build-macos.sh   # DMG with the phone app
+    bash scripts/release.sh <dmg> <apk>   # both, with SHA-256 sums and a manifest
 
 GitHub Actions does the same on every push, then installs the results on real
 macOS runners and Android emulators and checks that the picture arrives.

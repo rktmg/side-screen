@@ -6,6 +6,9 @@ cd "$(dirname "$0")/../.."
 OUT="$PWD/test-output"; mkdir -p "$OUT"
 hdiutil attach -quiet -mountpoint /tmp/dmg "$1"
 cp -R /tmp/dmg/SideScreen.app /tmp/
+if [[ -f /tmp/dmg/SideScreen.app/Contents/Resources/SideScreen.apk ]]; then
+    echo "the phone app is inside: $(shasum -a 256 /tmp/dmg/SideScreen.app/Contents/Resources/SideScreen.apk)"
+fi
 hdiutil detach -quiet /tmp/dmg
 APP=/tmp/SideScreen.app/Contents/MacOS/SideScreen
 sw_vers | tee "$OUT/system.txt"; uname -m | tee -a "$OUT/system.txt"
