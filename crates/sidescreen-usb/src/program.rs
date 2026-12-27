@@ -94,7 +94,7 @@ impl Rules {
 }
 
 /// `Ok(None)`: there is none. An error: there is one, but it may not be used.
-fn find_in(places: &[PathBuf], rules: &Rules, system: &dyn System) -> Result<Option<PathBuf>> {
+fn find_in<S: System + ?Sized>(places: &[PathBuf], rules: &Rules, system: &S) -> Result<Option<PathBuf>> {
     let mut problem = None;
     for place in places.iter().filter(|p| p.symlink_metadata().is_ok()) {
         let found = rules.check(place).and_then(|program| {
@@ -109,12 +109,17 @@ fn find_in(places: &[PathBuf], rules: &Rules, system: &dyn System) -> Result<Opt
     problem.map_or(Ok(None), Err)
 }
 
+/// The program that may be used, checked anew.
+pub(crate) fn find<S: System + ?Sized>(system: &S) -> Result<Option<PathBuf>> {
+    // `HOME` only leads to one more place to look at; all checks apply there.
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute());
+    find_in(&places(home.as_deref()), &Rules::real(), system)
+}
+
 /// Start the adb server. `Ok(false)` if there is no adb. The program is checked
 /// each time, because it may have been replaced since.
 pub fn start_server(system: &dyn System) -> Result<bool> {
-    // `HOME` only leads to one more place to look at; all checks apply there.
-    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute());
-    let Some(program) = find_in(&places(home.as_deref()), &Rules::real(), system)? else { return Ok(false) };
+    let Some(program) = find(system)? else { return Ok(false) };
     system.run(&program, &["start-server"]).context("cannot start adb")?;
     Ok(true)
 }

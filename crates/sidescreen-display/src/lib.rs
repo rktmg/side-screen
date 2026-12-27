@@ -35,7 +35,9 @@
 
 #![allow(non_camel_case_types, dead_code, clippy::missing_safety_doc)]
 
+mod extra;
 mod select;
+pub use extra::{Idle, Preferences, Size, KEEP_WITHOUT_PHONE};
 pub use select::{menu, menu_index, ChangeDetector, Source};
 
 use sidescreen_json::{
@@ -158,6 +160,9 @@ pub trait DisplayBackend {
     /// For Mirror: the specified display mirrors the main display.
     /// For Extended: the specified display is placed to the right of the main display.
     fn set_mode(&self, virtual_display_id: u32, mode: DisplayMode) -> Result<(), DisplayError>;
+    /// The top left corner of a display on the desktop.
+    fn origin(&self, id: u32) -> Option<(i32, i32)>;
+    fn move_to(&self, id: u32, origin: (i32, i32)) -> Result<(), DisplayError>;
 }
 
 pub struct NativeDisplayBackend;
@@ -179,6 +184,14 @@ impl DisplayBackend for NativeDisplayBackend {
         #[cfg(target_os = "macos")] return macos::set_mode(virtual_display_id, mode);
         #[cfg(not(target_os = "macos"))] { let _ = (virtual_display_id, mode); Err(DisplayError::Unavailable) }
     }
+    fn origin(&self, id: u32) -> Option<(i32, i32)> {
+        #[cfg(target_os = "macos")] return Some(macos::origin(id));
+        #[cfg(not(target_os = "macos"))] { let _ = id; None }
+    }
+    fn move_to(&self, id: u32, origin: (i32, i32)) -> Result<(), DisplayError> {
+        #[cfg(target_os = "macos")] return macos::move_to(id, origin);
+        #[cfg(not(target_os = "macos"))] { let _ = (id, origin); Err(DisplayError::Unavailable) }
+    }
 }
 
 // ── macOS implementation ──────────────────────────────────────────────────
@@ -187,7 +200,6 @@ impl DisplayBackend for NativeDisplayBackend {
 mod macos {
     use super::*;
     use std::{collections::HashMap, ffi::c_void, sync::Mutex};
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     // ── CoreGraphics public APIs ──────────────────────────────────────
     #[cfg_attr(target_vendor = "apple", link(name = "CoreGraphics", kind = "framework"))]
@@ -209,6 +221,8 @@ mod macos {
         fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
         fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
         fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+        fn CGDisplayBounds(id: u32) -> CGRectFFI;
+        fn CGDisplayMirrorsDisplay(id: u32) -> u32;
     }
 
     #[cfg_attr(target_vendor = "apple", link(name = "System", kind = "dylib"))]
@@ -229,7 +243,11 @@ mod macos {
     fn vd_store() -> &'static Mutex<VdStore> {
         VD_STORE.get_or_init(|| Mutex::new(VdStore { map: HashMap::new() }))
     }
-    static SERIAL: AtomicU32 = AtomicU32::new(1);
+    /// Always the same, so that macOS knows the display again and keeps what
+    /// the user set up for it.
+    const SERIAL: u32 = 1;
+
+    #[repr(C)] struct CGRectFFI { x: f64, y: f64, width: f64, height: f64 }
 
     struct QueuePtr(*mut c_void);
     unsafe impl Send for QueuePtr {}
@@ -451,7 +469,7 @@ mod macos {
                 f64::from(w) / 110.0 * 25.4, f64::from(h) / 110.0 * 25.4);
             rt.set_u32(desc, b"setProductID:\0", 0x5353)?;
             rt.set_u32(desc, b"setVendorID:\0",  0x5349)?;
-            rt.set_u32(desc, b"setSerialNum:\0", SERIAL.fetch_add(1, Ordering::Relaxed))?;
+            rt.set_u32(desc, b"setSerialNum:\0", SERIAL)?;
             let queue = vd_queue();
             if !queue.is_null() { rt.set_id(desc, b"setQueue:\0", queue)?; }
 
@@ -526,42 +544,51 @@ mod macos {
     }
 
     /// Mirror: the virtual display mirrors the main display.
-    /// Extended: mirroring is removed and the display is placed to the right
-    /// of the main display. Applies to the current login session only.
+    /// Extended: mirroring is removed; macOS or the user decides where the
+    /// display is. Applies to the current login session only.
     pub fn set_mode(virtual_display_id: u32, mode: DisplayMode) -> Result<(), DisplayError> {
         let main_id = unsafe { CGMainDisplayID() };
         if main_id == virtual_display_id {
             return Err(DisplayError::Operation("refusing to reconfigure the main display".into()));
         }
+        let master = match mode {
+            DisplayMode::Mirror => main_id,
+            DisplayMode::Extended => K_CG_NULL_DIRECT_DISPLAY,
+        };
+        if mode == DisplayMode::Extended && unsafe { CGDisplayMirrorsDisplay(virtual_display_id) } == 0 {
+            return Ok(());
+        }
+        configure(|config| unsafe { CGConfigureDisplayMirrorOfDisplay(config, virtual_display_id, master) })
+    }
 
+    pub fn origin(id: u32) -> (i32, i32) {
+        let bounds = unsafe { CGDisplayBounds(id) };
+        (bounds.x as i32, bounds.y as i32)
+    }
+
+    pub fn move_to(id: u32, (x, y): (i32, i32)) -> Result<(), DisplayError> {
+        if unsafe { CGMainDisplayID() } == id {
+            return Err(DisplayError::Operation("refusing to move the main display".into()));
+        }
+        configure(|config| unsafe { CGConfigureDisplayOrigin(config, id, x, y) })
+    }
+
+    fn configure(change: impl FnOnce(*mut c_void) -> i32) -> Result<(), DisplayError> {
+        let failed = |what: &str, st: i32| DisplayError::Operation(format!("{what} failed: {st}"));
         unsafe {
             let mut config: *mut c_void = std::ptr::null_mut();
             let st = CGBeginDisplayConfiguration(&mut config);
             if st != 0 {
-                return Err(DisplayError::Operation(format!("CGBeginDisplayConfiguration failed: {st}")));
+                return Err(failed("CGBeginDisplayConfiguration", st));
             }
-
-            let master = match mode {
-                DisplayMode::Mirror   => main_id,
-                DisplayMode::Extended => K_CG_NULL_DIRECT_DISPLAY,
-            };
-            let st = CGConfigureDisplayMirrorOfDisplay(config, virtual_display_id, master);
+            let st = change(config);
             if st != 0 {
                 CGCancelDisplayConfiguration(config);
-                return Err(DisplayError::Operation(format!("CGConfigureDisplayMirrorOfDisplay failed: {st}")));
+                return Err(failed("configuring the display", st));
             }
-            if mode == DisplayMode::Extended {
-                let x = CGDisplayPixelsWide(main_id) as i32;
-                let st = CGConfigureDisplayOrigin(config, virtual_display_id, x, 0);
-                if st != 0 {
-                    CGCancelDisplayConfiguration(config);
-                    return Err(DisplayError::Operation(format!("CGConfigureDisplayOrigin failed: {st}")));
-                }
-            }
-
             let st = CGCompleteDisplayConfiguration(config, K_CG_CONFIGURE_FOR_SESSION);
             if st != 0 {
-                return Err(DisplayError::Operation(format!("CGCompleteDisplayConfiguration failed: {st}")));
+                return Err(failed("CGCompleteDisplayConfiguration", st));
             }
         }
         Ok(())

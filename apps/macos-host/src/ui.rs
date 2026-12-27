@@ -3,25 +3,39 @@
 //!
 //! While the window is open the app is an ordinary one, with a Dock icon. When
 //! it is closed, only the menu bar icon remains and the app goes on working.
+//!
+//! The colors are those of the phone app: copper for what can be pressed, deep
+//! green behind it.
 
 use crate::approval::{action, ApprovalWindow};
+use crate::launch::MacSystem;
 use crate::menubar::MenuBar;
 use crate::objc::{class, msg, object_with_methods, string, Id, Rect, Sel};
 use crate::{permissions, Host};
-use sidescreen_base::warn;
+use sidescreen_base::{warn, Context as _, Result};
 use sidescreen_security::PublicKey;
-use sidescreen_display::{menu, menu_index, DisplayBackend, NativeDisplayBackend, Source};
+use sidescreen_display::{menu, menu_index, DisplayBackend, NativeDisplayBackend, Preferences, Size, Source};
+use sidescreen_usb::setup;
 use sidescreen_usb::{DeviceState, Transport, UsbStatus};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const WIDTH: f64 = 460.0;
-const HEIGHT: f64 = 500.0;
-const MARGIN: f64 = 24.0;
-const VALUE_X: f64 = 156.0;
+const WIDTH: f64 = 520.0;
+const HEIGHT: f64 = 668.0;
+const MARGIN: f64 = 20.0;
+/// Inside a card.
+const LEFT: f64 = 36.0;
+const VALUE_X: f64 = 176.0;
+
+const BACKGROUND: u32 = 0x0a191c;
+const PANEL: u32 = 0x14292d;
+const ACCENT: u32 = 0xe8935a;
+const CONNECTED: u32 = 0x5fd6b0;
+const IDLE: u32 = 0x6d8285;
 
 struct Window {
     host: Host,
@@ -45,6 +59,16 @@ struct Window {
     capture: Permission,
     control: Permission,
     footer: Id,
+    dot: Id,
+    install_adb: Id,
+    install_app: Id,
+    /// How the setup is going, or why it did not work.
+    setup: Mutex<Option<String>>,
+    setup_busy: AtomicBool,
+    /// What the cable showed last: news there ends an old setup message.
+    seen_usb: Mutex<UsbStatus>,
+    size: Id,
+    fps: Id,
     /// Result of a display change running in the background.
     mode_busy: AtomicBool,
     /// What the items of `mode` stand for.
@@ -98,23 +122,78 @@ pub unsafe fn set_text(view: Id, text: &str) {
 }
 
 unsafe fn row_title(parent: Id, text: &str, top: f64) {
+    unsafe { label(parent, text, 13.0, true, from_top(LEFT, top, VALUE_X - LEFT - 8.0, 18.0)) };
+}
+
+fn color(rgb: u32) -> Id {
+    let part = |shift: u32| f64::from(rgb >> shift & 0xff) / 255.0;
     unsafe {
-        let v = label(parent, text, 13.0, false, from_top(MARGIN, top, VALUE_X - MARGIN - 12.0, 18.0));
-        msg![v, "setAlignment:", text_alignment_right() => isize; ()];
+        msg![class(c"NSColor"), "colorWithSRGBRed:green:blue:alpha:",
+            part(16) => f64, part(8) => f64, part(0) => f64, 1.0 => f64; Id]
     }
 }
 
-/// NSTextAlignmentRight has different values on Intel and Apple silicon.
-fn text_alignment_right() -> isize {
-    if cfg!(target_arch = "aarch64") { 2 } else { 1 }
-}
-
-unsafe fn separator(parent: Id, top: f64) {
+/// A rounded panel with a heading. What it holds is placed on top of it.
+unsafe fn card(parent: Id, title: &str, top: f64, height: f64) {
     unsafe {
         let v = msg![msg![class(c"NSBox"), "alloc"; Id], "init"; Id];
-        msg![v, "setBoxType:", 2 => usize; ()];
-        place(parent, v, from_top(MARGIN, top, WIDTH - 2.0 * MARGIN, 1.0));
+        msg![v, "setBoxType:", 4 => usize; ()]; // NSBoxCustom
+        msg![v, "setTitlePosition:", 0 => usize; ()];
+        msg![v, "setBorderWidth:", 0.0 => f64; ()];
+        msg![v, "setCornerRadius:", 10.0 => f64; ()];
+        msg![v, "setFillColor:", color(PANEL) => Id; ()];
+        place(parent, v, from_top(MARGIN, top, WIDTH - 2.0 * MARGIN, height));
+        let heading = label(parent, title, 11.0, false, from_top(LEFT, top + 10.0, 300.0, 16.0));
+        msg![heading, "setTextColor:", color(ACCENT) => Id; ()];
     }
+}
+
+/// The one button of a step that is still to be done.
+unsafe fn step_button(parent: Id, title: &str, target: Id, action: Sel, frame: Frame) -> Id {
+    unsafe {
+        let v = button(parent, title, target, action, frame);
+        msg![v, "setBezelColor:", color(ACCENT) => Id; ()];
+        msg![v, "setHidden:", 1 => i8; ()];
+        v
+    }
+}
+
+/// A question with buttons. Returns the number of the one pressed.
+fn ask(title: &str, text: &str, buttons: &[&str]) -> usize {
+    unsafe {
+        let alert = msg![class(c"NSAlert"), "new"; Id];
+        msg![alert, "setMessageText:", string(title) => Id; ()];
+        msg![alert, "setInformativeText:", string(text) => Id; ()];
+        for b in buttons {
+            msg![alert, "addButtonWithTitle:", string(b) => Id; Id];
+        }
+        let answer = msg![alert, "runModal"; isize];
+        msg![alert, "release"; ()];
+        usize::try_from(answer - 1000).unwrap_or(buttons.len()) // NSAlertFirstButtonReturn
+    }
+}
+
+fn open_url(url: &str) {
+    unsafe {
+        let url = msg![class(c"NSURL"), "URLWithString:", string(url) => Id; Id];
+        let workspace = msg![class(c"NSWorkspace"), "sharedWorkspace"; Id];
+        msg![workspace, "openURL:", url => Id; i8];
+    }
+}
+
+/// The phone app that came with this app.
+fn bundled_apk() -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?;
+    let apk = program.parent()?.parent()?.join("Resources/SideScreen.apk");
+    apk.is_file().then_some(apk)
+}
+
+/// The one phone that can be used, if there is exactly one.
+fn only_phone(status: &UsbStatus) -> Option<(String, String)> {
+    let UsbStatus::Devices { devices, .. } = status else { return None };
+    let mut usable = devices.iter().filter(|d| d.is_usable());
+    let phone = usable.next()?;
+    usable.next().is_none().then(|| (phone.serial.clone(), phone.model.clone().unwrap_or_else(|| phone.serial.clone())))
 }
 
 pub unsafe fn button(parent: Id, title: &str, target: Id, action: Sel, frame: Frame) -> Id {
@@ -164,6 +243,9 @@ extern "C" fn on_tick(_: Id, _: Sel, _: Id) {
             if w.host.instance.is_window_wanted() {
                 w.open(); // the user has started the app again
             }
+            if !w.mode_busy.load(Ordering::Acquire) {
+                w.host.selection.tend(w.host.active.name().is_some());
+            }
             w.refresh();
             msg![pool, "drain"; ()];
         }
@@ -188,6 +270,95 @@ extern "C" fn on_mode(_: Id, _: Sel, _: Id) {
         w.host.restart.request();
         w.mode_busy.store(false, Ordering::Release);
     });
+}
+
+/// Run a setup step beside the window and say how it went.
+fn set_up(w: &'static Window, doing: &str, step: impl FnOnce() -> Result<String> + Send + 'static) {
+    if w.setup_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let tell = |w: &Window, text: String| *w.setup.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+    tell(w, doing.into());
+    std::thread::spawn(move || {
+        let text = step().unwrap_or_else(|e| {
+            warn!("setup: {e}");
+            e.to_string()
+        });
+        tell(w, text);
+        w.setup_busy.store(false, Ordering::Release);
+    });
+}
+
+extern "C" fn on_install_adb(_: Id, _: Sel, _: Id) {
+    let Some(w) = WINDOW.get() else { return };
+    const TEXT: &str = "SideScreen needs Google's adb to reach the phone over the cable. It downloads Android Platform-Tools from dl.google.com, checks that Google signed it, and puts it into Library/Android in your home folder.\n\nThe download is under Google's Android SDK License Agreement.";
+    loop {
+        match ask("Install adb?", TEXT, &["Agree and Install", "Read the Agreement", "Cancel"]) {
+            0 => break,
+            1 => open_url(setup::TERMS),
+            _ => return,
+        }
+    }
+    set_up(w, "Downloading adb from Google…", || {
+        let home = std::env::var_os("HOME").map(PathBuf::from).context("no home folder")?;
+        setup::install_adb(&MacSystem, &home)?;
+        Ok("adb is installed. Connect the phone with USB debugging on.".into())
+    });
+}
+
+extern "C" fn on_install_app(_: Id, _: Sel, _: Id) {
+    let Some(w) = WINDOW.get() else { return };
+    let status = w.host.usb.lock().map(|s| s.clone()).unwrap_or_default();
+    let (Some((serial, model)), Some(apk)) = (only_phone(&status), bundled_apk()) else { return };
+    let text = format!(
+        "Package {}, version {}.\n\nA SideScreen that is already on the phone is updated and keeps its settings. Nothing is uninstalled.",
+        setup::PACKAGE,
+        env!("CARGO_PKG_VERSION")
+    );
+    if ask(&format!("Install SideScreen on {model}?"), &text, &["Install", "Cancel"]) != 0 {
+        return;
+    }
+    set_up(w, "Installing on the phone… Watch the phone for a question.", move || {
+        let adb = setup::find_adb(&MacSystem)?.context("adb is missing")?;
+        setup::install_apk(&MacSystem, &adb, &serial, &apk)?;
+        let version = setup::installed_version(&MacSystem, &adb, &serial)?.context("installed, but the phone does not list it")?;
+        Ok(format!("SideScreen {version} is on {model}. Open it there."))
+    });
+}
+
+extern "C" fn on_size(_: Id, _: Sel, _: Id) {
+    let Some(w) = WINDOW.get() else { return };
+    let index = unsafe { msg![w.size, "indexOfSelectedItem"; isize] };
+    let Some(&size) = usize::try_from(index).ok().and_then(|i| Size::ALL.get(i)) else { return };
+    change_display(w, move |p| p.size = size);
+}
+
+extern "C" fn on_fps(_: Id, _: Sel, _: Id) {
+    let Some(w) = WINDOW.get() else { return };
+    let index = unsafe { msg![w.fps, "indexOfSelectedItem"; isize] };
+    change_display(w, move |p| p.fps = if index == 1 { 30 } else { 60 });
+}
+
+fn change_display(w: &'static Window, change: impl FnOnce(&mut Preferences) + Send + 'static) {
+    if w.mode_busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = w.host.selection.change(change);
+        if let Err(e) = &result {
+            warn!("changing the display: {e}");
+        }
+        *w.mode_error.lock().unwrap_or_else(|e| e.into_inner()) = result.err().map(|e| e.to_string());
+        w.host.restart.request();
+        w.mode_busy.store(false, Ordering::Release);
+    });
+}
+
+/// The Mac or its screens have slept: start the picture afresh.
+extern "C" fn on_wake(_: Id, _: Sel, _: Id) {
+    if let Some(w) = WINDOW.get() {
+        w.host.restart.request();
+    }
 }
 
 extern "C" fn on_allow_capture(_: Id, _: Sel, _: Id) {
@@ -319,7 +490,7 @@ fn usb_text(status: &UsbStatus) -> (String, &'static str) {
         UsbStatus::Starting => ("Looking for a phone…".into(), ""),
         UsbStatus::AdbMissing => (
             "adb is not installed".into(),
-            "Install Android platform-tools, for example with: brew install android-platform-tools",
+            "Press Install ADB below. It is needed once.",
         ),
         UsbStatus::AdbError(e) => (format!("adb problem: {e}"), "SideScreen keeps retrying."),
         UsbStatus::Devices { devices, tunnels } => {
@@ -397,7 +568,22 @@ impl Window {
                 return;
             }
             set_text(self.phone, &text);
-            set_text(self.phone_hint, hint);
+            let usb = h.usb.lock().map(|s| s.clone()).unwrap_or_default();
+            let changed = std::mem::replace(&mut *self.seen_usb.lock().unwrap_or_else(|e| e.into_inner()), usb.clone()) != usb;
+            if changed && !self.setup_busy.load(Ordering::Acquire) {
+                *self.setup.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            let setup_text = self.setup.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            set_text(self.phone_hint, setup_text.as_deref().unwrap_or(hint));
+            let idle = !self.setup_busy.load(Ordering::Acquire);
+            let show = |button: Id, wanted: bool| {
+                msg![button, "setHidden:", i8::from(!wanted) => i8; ()];
+                msg![button, "setEnabled:", i8::from(idle) => i8; ()];
+            };
+            show(self.install_adb, usb == UsbStatus::AdbMissing);
+            show(self.install_app, only_phone(&usb).is_some() && bundled_apk().is_some());
+            let dot = if streaming { CONNECTED } else if only_phone(&usb).is_some() { ACCENT } else { IDLE };
+            msg![self.dot, "setTextColor:", color(dot) => Id; ()];
             set_text(self.mac_name, &h.name.get());
             msg![self.login, "setEnabled:", i8::from(login.is_some()) => i8; ()];
             msg![self.login, "setState:", isize::from(login == Some(true)) => isize; ()];
@@ -405,16 +591,29 @@ impl Window {
 
             let busy = self.mode_busy.load(Ordering::Acquire);
             msg![self.mode, "setEnabled:", i8::from(!busy) => i8; ()];
+            msg![self.size, "setEnabled:", i8::from(!busy) => i8; ()];
+            msg![self.fps, "setEnabled:", i8::from(!busy) => i8; ()];
             if !busy {
+                let preferences = h.selection.preferences();
+                let size = Size::ALL.iter().position(|s| *s == preferences.size).unwrap_or(1);
+                msg![self.size, "selectItemAtIndex:", size as isize => isize; ()];
+                msg![self.fps, "selectItemAtIndex:", isize::from(preferences.fps == 30) => isize; ()];
                 let error = self.mode_error.lock().ok().and_then(|e| e.clone());
                 let displays = NativeDisplayBackend.enumerate().unwrap_or_default();
                 let d = h.selection.get().choose(&displays).cloned();
                 let entries = menu(&displays, screen_name);
-                msg![self.mode, "selectItemAtIndex:", self.show_entries(&entries, d.as_ref()) => isize; ()];
+                // The extended display may wait for a phone before it appears.
+                let waiting = h.selection.get() == Source::Extra && !d.as_ref().is_some_and(|d| d.is_virtual);
+                let mut selected = self.show_entries(&entries, d.as_ref());
+                if waiting {
+                    selected = entries.iter().position(|e| e.1 == Source::Extra).unwrap_or(0) as isize;
+                }
+                msg![self.mode, "selectItemAtIndex:", selected => isize; ()];
                 let note = match (error, d) {
                     (Some(e), _) => e,
+                    _ if waiting => "The second screen appears when a phone connects.".into(),
                     (None, Some(d)) if d.is_virtual => {
-                        format!("{} × {}, to the right of your main screen", d.width, d.height)
+                        format!("{} × {}. Arrange it in System Preferences → Displays.", d.width, d.height)
                     }
                     (None, Some(d)) => format!("{} × {}", d.width, d.height),
                     (None, None) => "No display found".into(),
@@ -500,6 +699,11 @@ pub fn run(host: Host, show_window: bool) {
         let controller = object_with_methods(c"SideScreenController", &[
             (c"tick:", action(on_tick), one_arg),
             (c"modeChanged:", action(on_mode), one_arg),
+            (c"sizeChanged:", action(on_size), one_arg),
+            (c"fpsChanged:", action(on_fps), one_arg),
+            (c"installAdb:", action(on_install_adb), one_arg),
+            (c"installApp:", action(on_install_app), one_arg),
+            (c"woke:", action(on_wake), one_arg),
             (c"allowCapture:", action(on_allow_capture), one_arg),
             (c"allowControl:", action(on_allow_control), one_arg),
             (c"openWindow:", action(on_open), one_arg),
@@ -529,51 +733,73 @@ pub fn run(host: Host, show_window: bool) {
         msg![window, "setDelegate:", controller => Id; ()];
         let view = msg![window, "contentView"; Id];
 
+        msg![window, "setAppearance:", msg![class(c"NSAppearance"), "appearanceNamed:",
+            string("NSAppearanceNameDarkAqua") => Id; Id] => Id; ()];
+        msg![window, "setBackgroundColor:", color(BACKGROUND) => Id; ()];
+        msg![window, "setTitlebarAppearsTransparent:", 1 => i8; ()];
+
         // ── This Mac ──────────────────────────────────────────────────
         let full = WIDTH - 2.0 * MARGIN;
-        label(view, "This Mac appears on the phone as", 13.0, true, from_top(MARGIN, 18.0, full, 18.0));
-        let mac_name = label(view, &host.name.get(), 20.0, false, from_top(MARGIN, 38.0, full, 28.0));
-        let login = msg![class(c"NSButton"), "checkboxWithTitle:target:action:",
-            string("Start SideScreen at login") => Id, controller => Id, selector(c"toggleLogin:") => Sel; Id];
-        place(view, login, from_top(MARGIN, 76.0, full, 20.0));
-        if !host.login.as_ref().is_some_and(|l| l.is_possible()) {
-            label(view, "Move SideScreen to the Applications folder first.", 11.0, true, from_top(MARGIN + 20.0, 96.0, full - 20.0, 16.0));
-        }
-        separator(view, 118.0);
+        label(view, "This Mac appears on the phone as", 12.0, true, from_top(MARGIN, 10.0, full, 16.0));
+        let mac_name = label(view, &host.name.get(), 24.0, false, from_top(MARGIN, 28.0, full, 32.0));
+        let value_w = WIDTH - VALUE_X - LEFT;
+        let right = WIDTH - LEFT - 150.0;
 
-        // ── Rows ──────────────────────────────────────────────────────
-        let value_w = WIDTH - VALUE_X - MARGIN;
-        row_title(view, "Phone:", 134.0);
-        let phone = label(view, "", 13.0, false, from_top(VALUE_X, 134.0, value_w, 18.0));
-        let phone_hint = label(view, "", 11.0, true, from_top(VALUE_X, 154.0, value_w, 32.0));
+        // ── Phone ─────────────────────────────────────────────────────
+        card(view, "PHONE", 72.0, 132.0);
+        let dot = label(view, "●", 13.0, false, from_top(LEFT, 98.0, 16.0, 18.0));
+        let phone = label(view, "", 14.0, false, from_top(LEFT + 20.0, 98.0, WIDTH - 2.0 * LEFT - 20.0, 20.0));
+        let phone_hint = label(view, "", 11.0, true, from_top(LEFT + 20.0, 122.0, WIDTH - 2.0 * LEFT - 20.0, 44.0));
+        let install_adb = step_button(view, "Install ADB…", controller, selector(c"installAdb:"), from_top(right, 168.0, 150.0, 28.0));
+        let install_app = step_button(view, "Install on Phone…", controller, selector(c"installApp:"), from_top(LEFT, 168.0, 160.0, 28.0));
 
-        row_title(view, "Trusted phones:", 200.0);
-        let trusted = popup(view, controller, None, from_top(VALUE_X - 3.0, 196.0, value_w - 90.0, 26.0));
-        set_items(trusted, ["None yet"].iter());
-        let revoke = button(view, "Remove", controller, selector(c"revokePhone:"), from_top(WIDTH - MARGIN - 86.0, 195.0, 90.0, 28.0));
+        // ── Display ───────────────────────────────────────────────────
+        card(view, "DISPLAY", 214.0, 168.0);
+        row_title(view, "Phone shows", 242.0);
+        let mode = popup(view, controller, Some(selector(c"modeChanged:")), from_top(VALUE_X, 238.0, value_w, 26.0));
+        let mode_note = label(view, "", 11.0, true, from_top(VALUE_X + 2.0, 266.0, value_w, 30.0));
+        row_title(view, "Second screen size", 308.0);
+        let size = popup(view, controller, Some(selector(c"sizeChanged:")), from_top(VALUE_X, 304.0, value_w, 26.0));
+        set_items(size, Size::ALL.iter().map(|s| s.name()));
+        row_title(view, "Refresh rate", 346.0);
+        let fps = popup(view, controller, Some(selector(c"fpsChanged:")), from_top(VALUE_X, 342.0, value_w, 26.0));
+        set_items(fps, ["60 Hz", "30 Hz"].iter());
 
-        row_title(view, "Phone shows:", 248.0);
-        let mode = popup(view, controller, Some(selector(c"modeChanged:")), from_top(VALUE_X - 3.0, 244.0, value_w + 3.0, 26.0));
-        let mode_note = label(view, "", 11.0, true, from_top(VALUE_X, 274.0, value_w, 32.0));
-
+        // ── Permissions ───────────────────────────────────────────────
+        card(view, "PERMISSIONS", 392.0, 134.0);
         let permission = |title: &str, action: &std::ffi::CStr, top: f64| {
             row_title(view, title, top);
             Permission {
-                status: label(view, "", 13.0, false, from_top(VALUE_X, top, value_w - 96.0, 52.0)),
-                button: button(view, "Allow…", controller, selector(action), from_top(WIDTH - MARGIN - 86.0, top - 5.0, 90.0, 28.0)),
+                status: label(view, "", 12.0, false, from_top(VALUE_X, top, value_w - 92.0, 46.0)),
+                button: button(view, "Allow…", controller, selector(action), from_top(WIDTH - LEFT - 84.0, top - 5.0, 90.0, 28.0)),
             }
         };
-        let capture = permission("Screen Recording:", c"allowCapture:", 320.0);
-        let control = permission("Accessibility:", c"allowControl:", 384.0);
+        let capture = permission("Screen Recording", c"allowCapture:", 420.0);
+        let control = permission("Accessibility", c"allowControl:", 472.0);
 
-        separator(view, 454.0);
-        let footer = label(view, "", 11.0, true, from_top(MARGIN, 466.0, full, 16.0));
+        // ── Trusted phones ────────────────────────────────────────────
+        card(view, "TRUSTED PHONES", 536.0, 68.0);
+        let trusted = popup(view, controller, None, from_top(LEFT - 2.0, 564.0, WIDTH - 2.0 * LEFT - 92.0, 26.0));
+        set_items(trusted, ["None yet"].iter());
+        let revoke = button(view, "Remove", controller, selector(c"revokePhone:"), from_top(WIDTH - LEFT - 84.0, 563.0, 90.0, 28.0));
+
+        let login = msg![class(c"NSButton"), "checkboxWithTitle:target:action:",
+            string("Start SideScreen at login") => Id, controller => Id, selector(c"toggleLogin:") => Sel; Id];
+        place(view, login, from_top(MARGIN, 614.0, 220.0, 20.0));
+        if !host.login.as_ref().is_some_and(|l| l.is_possible()) {
+            label(view, "Move SideScreen to the Applications folder first.", 11.0, true, from_top(250.0, 616.0, WIDTH - 250.0 - MARGIN, 16.0));
+        }
+        let footer = label(view, "", 11.0, true, from_top(MARGIN, 642.0, full, 16.0));
 
         if let Some(Err(e)) = host.login.as_ref().map(|l| l.apply()) {
             warn!("start at login: {e}");
         }
         let _ = WINDOW.set(Window {
             host, window, mac_name, login, trusted, revoke, phone, phone_hint, mode, mode_note, capture, control, footer,
+            dot, install_adb, install_app, size, fps,
+            setup: Mutex::new(None),
+            setup_busy: AtomicBool::new(false),
+            seen_usb: Mutex::default(),
             menu_bar: MenuBar::new(controller),
             approval: ApprovalWindow::new(controller),
             trusted_entries: Mutex::new(Vec::new()),
@@ -590,6 +816,13 @@ pub fn run(host: Host, show_window: bool) {
         // The common modes include the time while a menu is open.
         let run_loop = msg![class(c"NSRunLoop"), "currentRunLoop"; Id];
         msg![run_loop, "addTimer:forMode:", timer => Id, string("kCFRunLoopCommonModes") => Id; ()];
+
+        let workspace = msg![class(c"NSWorkspace"), "sharedWorkspace"; Id];
+        let center = msg![workspace, "notificationCenter"; Id];
+        for name in ["NSWorkspaceDidWakeNotification", "NSWorkspaceScreensDidWakeNotification"] {
+            msg![center, "addObserver:selector:name:object:",
+                controller => Id, selector(c"woke:") => Sel, string(name) => Id, null_mut() => Id; ()];
+        }
 
         msg![window, "center"; ()];
         if show_window {

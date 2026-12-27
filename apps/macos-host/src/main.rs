@@ -48,7 +48,8 @@ pub struct Host {
 }
 
 /// `None`: SideScreen runs already.
-fn start_host() -> Result<Option<Host>> {
+/// `remember`: keep the display choice from one start to the next.
+fn start_host(remember: bool) -> Result<Option<Host>> {
     let data = settings_dir()?;
     let Some(instance) = Instance::first(&data).context("the app's folder")? else {
         info!("SideScreen runs already; it shows its window");
@@ -68,7 +69,7 @@ fn start_host() -> Result<Option<Host>> {
         active: Arc::new(ActiveDevice::default()),
         diagnostics: Arc::new(Diagnostics::default()),
         restart: Restart::default(),
-        selection: platform::Selection::default(),
+        selection: if remember { platform::Selection::remembered(data.join("display.json")) } else { Default::default() },
         server_error: Arc::new(Mutex::new(None)),
     };
     let mac = platform::Mac {
@@ -106,7 +107,7 @@ fn main() -> Result<()> {
 
     if has("--headless") {
         info!("Screen Recording: {}, Accessibility: {}", permissions::can_capture(), permissions::can_control());
-        let host = start_host()?.context("SideScreen runs already")?;
+        let host = start_host(false)?.context("SideScreen runs already")?;
         if has("--extend") {
             host.selection.switch(Source::Extra)?;
         } else if let Some(i) = args.iter().position(|a| a == "--display") {
@@ -124,7 +125,7 @@ fn main() -> Result<()> {
             }
         }
     }
-    if let Some(host) = start_host()? {
+    if let Some(host) = start_host(true)? {
         ui::run(host, !has(BACKGROUND_FLAG));
     }
     Ok(())

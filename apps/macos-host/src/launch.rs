@@ -163,3 +163,44 @@ impl Drop for Freed {
         unsafe { (self.1)(&mut self.0) };
     }
 }
+
+/// Apple's programs for the setup that the user asks for.
+fn apple(program: &str, args: &[&std::ffi::OsStr]) -> Result<()> {
+    let output = std::process::Command::new(program).args(args).env_clear().output().context(program)?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
+impl sidescreen_usb::setup::Tools for MacSystem {
+    fn download(&self, url: &str, to: &Path) -> Result<()> {
+        let fixed = ["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "600", "--output"];
+        let mut args: Vec<&std::ffi::OsStr> = fixed.iter().map(std::ffi::OsStr::new).collect();
+        args.extend([to.as_os_str(), url.as_ref()]);
+        apple("/usr/bin/curl", &args)
+    }
+
+    fn unzip(&self, archive: &Path, into: &Path) -> Result<()> {
+        apple("/usr/bin/ditto", &["-x".as_ref(), "-k".as_ref(), archive.as_os_str(), into.as_os_str()])
+    }
+
+    /// Only for an `adb` whose signature was checked. It gets the same small
+    /// environment as the server.
+    fn output(&self, program: &Path, args: &[&str]) -> Result<String> {
+        let mut command = std::process::Command::new(program);
+        command.args(args).env_clear();
+        for name in ["HOME", "USER", "TMPDIR", "ANDROID_ADB_SERVER_PORT"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command.output().context("adb")?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() && text.trim().is_empty() {
+            bail!("adb ended with {}", output.status);
+        }
+        Ok(text)
+    }
+}

@@ -13,6 +13,7 @@
 
 mod program;
 mod server;
+pub mod setup;
 
 pub use program::System;
 

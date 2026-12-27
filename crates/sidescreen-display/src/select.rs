@@ -64,14 +64,14 @@ pub fn menu(
 
     match physical().find(|d| d.is_main) {
         Some(main) if several => add(format!("{} (main)", title(main)), Source::Main),
-        _ => add("The same as this Mac".into(), Source::Main),
+        _ => add("Mirror this Mac".into(), Source::Main),
     }
     for d in physical().filter(|d| !d.is_main) {
         if let Some(id) = d.numeric_id() {
             add(title(d), Source::Physical(id));
         }
     }
-    add("An extra display".into(), Source::Extra);
+    add("Extended display (second screen)".into(), Source::Extra);
     entries
 }
 
@@ -172,7 +172,7 @@ mod tests {
                 ("Display 1 (main)".to_string(), Source::Main),
                 ("DELL U2720Q".to_string(), Source::Physical(2)),
                 ("Display 3".to_string(), Source::Physical(3)),
-                ("An extra display".to_string(), Source::Extra),
+                ("Extended display (second screen)".to_string(), Source::Extra),
             ]
         );
     }
@@ -181,7 +181,7 @@ mod tests {
     fn menu_keeps_its_simple_form_with_one_display() {
         let entries = menu(&desk()[..1], |_| None);
         let titles: Vec<_> = entries.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(titles, ["The same as this Mac", "An extra display"]);
+        assert_eq!(titles, ["Mirror this Mac", "Extended display (second screen)"]);
     }
 
     #[test]
@@ -190,7 +190,7 @@ mod tests {
         let titles: Vec<_> = entries.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(
             titles,
-            ["DELL (main)", "DELL", "DELL (2)", "An extra display"]
+            ["DELL (main)", "DELL", "DELL (2)", "Extended display (second screen)"]
         );
     }
 

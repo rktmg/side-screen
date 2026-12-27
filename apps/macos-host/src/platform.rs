@@ -5,14 +5,13 @@ use crate::input::Injector;
 use sidescreen_base::{bail, info, warn, Context, Result};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::StreamLimit;
-use sidescreen_display::{fit_stream_size, CaptureConfig, ChangeDetector, DisplayBackend, DisplayDescriptor, DisplayMode, NativeDisplayBackend, Source};
+use sidescreen_display::{fit_stream_size, CaptureConfig, ChangeDetector, DisplayBackend, DisplayDescriptor, DisplayMode, Idle, NativeDisplayBackend, Preferences, Source};
 use sidescreen_session::host::{InputSink, Platform, VideoOutput, VideoStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const EXTRA_DISPLAY: (u32, u32) = (1920, 1080);
-const FPS: u16 = 60;
 /// For the usual limit of 1920x1080.
 const BITRATE_BPS: u32 = 20_000_000;
 
@@ -33,14 +32,53 @@ pub fn follow_display_changes() {
 
 /// The user's display choice, shared by the window and running sessions.
 #[derive(Clone, Default)]
-pub struct Selection(Arc<Mutex<Source>>);
+pub struct Selection(Arc<Mutex<Choice>>);
+
+#[derive(Default)]
+struct Choice {
+    source: Source,
+    preferences: Preferences,
+    /// Where the preferences are kept. `None`: they are not.
+    file: Option<PathBuf>,
+    idle: Idle,
+}
+
+impl Choice {
+    fn save(&self) {
+        if let Some(file) = &self.file {
+            if let Err(e) = sidescreen_storage::save_json_private(file, &self.preferences) {
+                warn!("saving the display settings: {e}");
+            }
+        }
+    }
+}
 
 impl Selection {
-    pub fn get(&self) -> Source {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    /// With what the user chose last time.
+    pub fn remembered(file: PathBuf) -> Self {
+        let preferences: Preferences = sidescreen_storage::load_json(&file).unwrap_or_default();
+        let source = if preferences.extended { Source::Extra } else { Source::Main };
+        Self(Arc::new(Mutex::new(Choice { source, preferences, file: Some(file), idle: Idle::default() })))
     }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Choice> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn get(&self) -> Source {
+        self.lock().source
+    }
+
+    pub fn preferences(&self) -> Preferences {
+        self.lock().preferences
+    }
+
     fn set(&self, source: Source) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = source;
+        let mut choice = self.lock();
+        choice.source = source;
+        choice.idle = Idle::default();
+        choice.preferences.extended = source == Source::Extra;
+        choice.save();
     }
 
     /// The display to stream right now.
@@ -49,18 +87,114 @@ impl Selection {
         self.get().choose(&displays).cloned()
     }
 
-    /// Switch to another display, creating or removing the extra one.
+    /// Switch to another display, creating or removing the extended one.
     pub fn switch(&self, source: Source) -> Result<()> {
         if source == Source::Extra {
-            set_extended(true)?;
+            self.create_extended()?;
             self.set(source);
         } else {
-            // Leave the extra display before it disappears.
+            // Leave the extended display before it disappears.
             self.set(source);
-            set_extended(false)?;
+            remove_extended()?;
         }
         Ok(())
     }
+
+    /// Another size or speed. An extended display that exists is made anew.
+    pub fn change(&self, change: impl FnOnce(&mut Preferences)) -> Result<()> {
+        let size = self.preferences().size;
+        {
+            let mut choice = self.lock();
+            change(&mut choice.preferences);
+            choice.save();
+        }
+        if self.preferences().size != size && extended()?.is_some() {
+            remove_extended()?;
+            self.create_extended()?;
+        }
+        Ok(())
+    }
+
+    /// Call now and then. Notes where the user put the extended display, and
+    /// removes it when no phone has watched it for a while.
+    pub fn tend(&self, watched: bool) {
+        if self.get() != Source::Extra {
+            return;
+        }
+        // Not while it is being made: it is not in its place yet.
+        let Ok(changing) = changing().try_lock() else { return };
+        let Ok(Some(display)) = extended() else { return };
+        let mut choice = self.lock();
+        if choice.idle.should_remove(Instant::now(), watched) {
+            choice.idle = Idle::default();
+            drop((choice, changing));
+            if let Err(e) = remove_extended() {
+                warn!("removing the extended display: {e}");
+            }
+            return;
+        }
+        let origin = display.numeric_id().and_then(|id| NativeDisplayBackend.origin(id));
+        if origin.is_some() && origin != choice.preferences.origin {
+            choice.preferences.origin = origin;
+            choice.save();
+        }
+    }
+
+    /// Make the extended display, unless it is there.
+    fn create_extended(&self) -> Result<()> {
+        let _one_at_a_time = lock_extended();
+        if extended()?.is_some() {
+            return Ok(());
+        }
+        let preferences = self.preferences();
+        let (w, h) = preferences.size.pixels();
+        let d = NativeDisplayBackend.create_virtual(w, h, preferences.fps, false)?;
+        info!("Extended display created: {}", d.id);
+        // The new display takes a moment to come up.
+        let is_up = || NativeDisplayBackend.enumerate().is_ok_and(|all| all.iter().any(|x| x.id == d.id));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !is_up() {
+            if Instant::now() > deadline {
+                NativeDisplayBackend.remove_virtual(&d.id)?;
+                bail!("macOS did not activate the extended display");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Ok(id) = d.id.parse() {
+            // macOS may remember an old "mirror" arrangement for it.
+            if let Err(e) = NativeDisplayBackend.set_mode(id, DisplayMode::Extended) {
+                warn!("arranging the extended display: {e}");
+            }
+            if let Some(origin) = preferences.origin {
+                if let Err(e) = NativeDisplayBackend.move_to(id, origin) {
+                    warn!("putting the extended display back: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn extended() -> Result<Option<DisplayDescriptor>> {
+    Ok(NativeDisplayBackend.enumerate()?.into_iter().find(|d| d.is_virtual))
+}
+
+/// Held while the extended display is made or removed.
+fn changing() -> &'static Mutex<()> {
+    static CHANGING: Mutex<()> = Mutex::new(());
+    &CHANGING
+}
+
+fn lock_extended() -> std::sync::MutexGuard<'static, ()> {
+    changing().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remove_extended() -> Result<()> {
+    let _one_at_a_time = lock_extended();
+    if let Some(d) = extended()? {
+        NativeDisplayBackend.remove_virtual(&d.id)?;
+    }
+    Ok(())
 }
 
 pub struct Mac {
@@ -89,37 +223,6 @@ impl ComputerName {
             }
         }
     }
-}
-
-/// Create or remove the extra display.
-fn set_extended(extended: bool) -> Result<()> {
-    let existing = NativeDisplayBackend.enumerate()?.into_iter().find(|d| d.is_virtual);
-    match (extended, existing) {
-        (true, None) => {
-            let (w, h) = EXTRA_DISPLAY;
-            let d = NativeDisplayBackend.create_virtual(w, h, FPS, false)?;
-            info!("Extra display created: {}", d.id);
-            // The new display takes a moment to come up.
-            let is_up = || NativeDisplayBackend.enumerate().is_ok_and(|all| all.iter().any(|x| x.id == d.id));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !is_up() {
-                if Instant::now() > deadline {
-                    NativeDisplayBackend.remove_virtual(&d.id)?;
-                    bail!("macOS did not activate the extra display");
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            // macOS may remember an old "mirror" arrangement for it.
-            if let Ok(id) = d.id.parse() {
-                if let Err(e) = NativeDisplayBackend.set_mode(id, DisplayMode::Extended) {
-                    warn!("arranging the extra display: {e}");
-                }
-            }
-        }
-        (false, Some(d)) => NativeDisplayBackend.remove_virtual(&d.id)?,
-        _ => {}
-    }
-    Ok(())
 }
 
 impl Platform for Mac {
@@ -151,11 +254,14 @@ impl Platform for Mac {
 
 impl Mac {
     fn start_once(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>> {
+        if self.selection.get() == Source::Extra {
+            self.selection.create_extended()?;
+        }
         let d = self.selection.display().context("No display found")?;
         let display_id = d.numeric_id().context("display id")?;
         self.display.store(display_id, Ordering::Release);
         let (width, height) = fit_stream_size(d.width, d.height, limit.width, limit.height);
-        let config = CaptureConfig { display_id, width, height, fps: FPS };
+        let config = CaptureConfig { display_id, width, height, fps: self.selection.preferences().fps };
         let (selection, mut detector) = (self.selection.clone(), ChangeDetector::new(&d));
         let changed = move || detector.observe(selection.display().as_ref());
         Ok(Box::new(Capture::start(&config, bitrate(limit), out, Arc::clone(&self.diagnostics), changed)?))
