@@ -23,12 +23,18 @@ jobs:
 
   macos:
     name: macOS DMG
+    needs: android
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
       - run: bash scripts/check.sh
-      - run: bash scripts/build-macos.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: SideScreen-android
+          path: apk
+      # The DMG carries the phone app of the same commit.
+      - run: SIDESCREEN_APK=apk/SideScreen.apk bash scripts/build-macos.sh
       - uses: actions/upload-artifact@v4
         with:
           name: SideScreen-macos
@@ -72,13 +78,44 @@ jobs:
             echo "== $dir"; bash scripts/ci/verify-macos.sh "$dir"
           done
 
+  release:
+    name: Installers with checksums
+    needs: [macos, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: SideScreen-*
+          path: built
+          merge-multiple: true
+      - run: bash scripts/release.sh built/*.dmg built/SideScreen.apk
+        env:
+          APK_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && 'kept key from repository secrets' || 'throw-away test key' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideScreen-release
+          path: dist/release
+
   android:
     name: Android APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      - run: bash scripts/build-android.sh
+      # With a kept key, phones can update the app in place. Without the
+      # secrets a throw-away key is made, as before.
+      - name: Build the APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/release.keystore"
+            base64 -d <<<"$KEYSTORE_BASE64" > "$ANDROID_KEYSTORE"
+          fi
+          bash scripts/build-android.sh
       - uses: actions/upload-artifact@v4
         with:
           name: SideScreen-android
