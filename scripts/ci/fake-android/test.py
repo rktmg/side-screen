@@ -218,6 +218,16 @@ def whole_visit(name, **device):
     phone.do(f"tap {phone.w / 2} {phone.h / 2}")
     down = r"Pointer { x: 0\.(5|49)\d*, y: 0\.(5|49)\d*, action: Down"
     result(wait(lambda: any(re.search(down, l) for l in mac.lines), 5) and mac.saw("action: Up"), f"{name}: touch reaches the Mac")
+    n = len(mac.lines)
+    phone.do(f"twofingers {phone.w / 2 - 60} {phone.h / 2} {phone.h // 10}")
+    result(wait(lambda: any("Scroll {" in l for l in mac.lines[n:]), 5), f"{name}: two fingers scroll")
+    result(not any("action: Down" in l for l in mac.lines[n:]), f"{name}: without pressing the mouse button")
+    n = len(mac.lines)
+    phone.do(f"twofingers {phone.w / 2 - 60} {phone.h / 2} 0")
+    result(wait(lambda: any("SecondaryClick" in l for l in mac.lines[n:]), 5), f"{name}: a tap with two fingers is a right click")
+    n = len(mac.lines)
+    phone.do(f"rightclick {phone.w / 2} {phone.h / 2}")
+    result(wait(lambda: any("SecondaryClick" in l for l in mac.lines[n:]), 5) and not any("action: Down" in l for l in mac.lines[n:]), f"{name}: so is a mouse's right button")
     phone.do("key 29")
     result(mac.saw("Key { key_code: 29, pressed: true }"), f"{name}: keys reach the Mac")
     if ("streaming", "menu") in phone.at:
@@ -233,6 +243,7 @@ def whole_visit(name, **device):
 
     # A dialog that opens during a drag lets go of the Mac's mouse button.
     phone.do(f"down {phone.w / 2} {phone.h / 2}")
+    phone.do(f"move {phone.w / 2} {phone.h / 2 + phone.h // 10}")
     phone.do("key 4")
     result(mac.saw("action: Cancel"), f"{name}: a drag is let go when the menu opens")
     phone.do(f"up {phone.w / 2} {phone.h / 2}")

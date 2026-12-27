@@ -403,6 +403,8 @@ pub enum InputEvent {
     Pointer { x: f32, y: f32, action: PointerAction, pointer_id: u32 },
     Scroll  { delta_x: f32, delta_y: f32 },
     Key     { key_code: u32, pressed: bool },
+    /// A right click. An older Mac app does not know it and only notes that.
+    SecondaryClick { x: f32, y: f32 },
 }
 
 impl ToJson for InputEvent {
@@ -424,6 +426,11 @@ impl ToJson for InputEvent {
                 ("type", "key".into()),
                 ("key_code", key_code.into()),
                 ("pressed", pressed.into()),
+            ]),
+            Self::SecondaryClick { x, y } => Value::object(vec![
+                ("type", "secondary_click".into()),
+                ("x", Value::from_f32(x)),
+                ("y", Value::from_f32(y)),
             ]),
         }
     }
@@ -451,6 +458,7 @@ impl FromJson for InputEvent {
                 key_code: uint_field(v, "key_code")?,
                 pressed:  bool_field(v, "pressed")?,
             }),
+            "secondary_click" => Ok(Self::SecondaryClick { x: f32_field(v, "x")?, y: f32_field(v, "y")? }),
             _ => Err(SchemaError("type")),
         }
     }
@@ -981,6 +989,7 @@ mod tests {
             InputEvent::Pointer { x: 1.0, y: 0.0, action: PointerAction::Cancel, pointer_id: 3 },
             InputEvent::Scroll { delta_x: -1.5, delta_y: 40.0 },
             InputEvent::Key { key_code: 66, pressed: true },
+            InputEvent::SecondaryClick { x: 0.5, y: 0.125 },
         ];
         for e in events {
             assert_eq!(parse_json::<InputEvent>(&json_payload(&e).unwrap()).unwrap(), e);

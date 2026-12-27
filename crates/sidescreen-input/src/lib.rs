@@ -6,6 +6,9 @@
 
 use std::fmt;
 
+mod gesture;
+pub use gesture::{Gesture, Gestures};
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputError {
     InvalidViewport,

@@ -10,7 +10,7 @@ use sidescreen_base::handover::Wake;
 use sidescreen_base::{info, warn, Error};
 use sidescreen_core::phone::{PhoneSettings, Resolution, Scaling};
 use sidescreen_diagnostics::FrameMeter;
-use sidescreen_input::Placement;
+use sidescreen_input::{Gesture, Gestures, Placement};
 use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT, StreamLimit};
 use sidescreen_security::trust::Comparison;
 use sidescreen_security::{Identity, Kept, PublicKey, TrustStore};
@@ -38,6 +38,12 @@ const DRAWS_AFTER_RESIZE: u32 = 3;
 /// How often the values on the diagnostics page are read again.
 const DIAGNOSE_EVERY: Duration = Duration::from_secs(1);
 const NOT_SAVED: &str = "This phone could not save the settings. Is its storage full?";
+
+/// How far a finger may tremble and still tap, in dp.
+const TOUCH_SLOP: f32 = 8.0;
+/// Two fingers that cross the whole picture turn the wheel this often.
+const NOTCHES_PER_PICTURE: f32 = 25.0;
+const BUTTON_SECONDARY: i32 = 2;
 
 const KEY_BACK: i32 = 4;
 const KEY_ESCAPE: i32 = 111;
@@ -107,7 +113,7 @@ struct App {
     /// When the UI wants to change by itself.
     ui_wakes_at: Option<Instant>,
     /// Where the finger is that started on the video, relative to it.
-    touching_video: Option<(f32, f32)>,
+    gestures: Gestures,
     /// Whether the gesture in progress started beside the video.
     touching_ui: bool,
     /// The control under a screen reader user's exploring finger.
@@ -170,7 +176,7 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         diagnose_at: None,
         pictures: [None, None],
         ui_wakes_at: None,
-        touching_video: None,
+        gestures: Gestures::default(),
         touching_ui: false,
         hover: None,
     };
@@ -446,11 +452,37 @@ impl App {
     /// The only way for input to the Mac. Touches and pointers end here if the
     /// user has switched them off.
     fn send_to_mac(&self, event: InputEvent) {
-        if !self.settings.touch && matches!(event, InputEvent::Pointer { .. } | InputEvent::Scroll { .. }) {
+        if !self.settings.touch && matches!(event, InputEvent::Pointer { .. } | InputEvent::Scroll { .. } | InputEvent::SecondaryClick { .. }) {
             return;
         }
         if let Some(remote) = self.remote() {
             remote.send_input(event);
+        }
+    }
+
+    /// What the fingers did, told in places of the picture.
+    fn send_gestures(&self, place: &Placement, gestures: &[Gesture]) {
+        for &gesture in gestures {
+            let pointer = |id, x, y, action| {
+                let (x, y) = place.to_picture(x, y);
+                InputEvent::Pointer { x, y, action, pointer_id: id }
+            };
+            self.send_to_mac(match gesture {
+                Gesture::Down { id, x, y } => pointer(id, x, y, PointerAction::Down),
+                Gesture::Move { id, x, y } => pointer(id, x, y, PointerAction::Move),
+                Gesture::Up { id, x, y } => pointer(id, x, y, PointerAction::Up),
+                Gesture::Cancel { id, x, y } => pointer(id, x, y, PointerAction::Cancel),
+                Gesture::Hover { x, y } => pointer(0, x, y, PointerAction::Move),
+                Gesture::RightClick { x, y } => {
+                    let (x, y) = place.to_picture(x, y);
+                    InputEvent::SecondaryClick { x, y }
+                }
+                // The picture follows the fingers.
+                Gesture::Scroll { dx, dy } => InputEvent::Scroll {
+                    delta_x: dx / place.h.max(1.0) * NOTCHES_PER_PICTURE,
+                    delta_y: dy / place.h.max(1.0) * NOTCHES_PER_PICTURE,
+                },
+            });
         }
     }
 
@@ -538,7 +570,7 @@ impl App {
         self.pictures = [None, None];
         self.source = None;
         self.meter = FrameMeter::default();
-        self.touching_video = None;
+        self.gestures = Gestures::default();
         self.touching_ui = false;
     }
 
@@ -795,8 +827,10 @@ impl App {
 
     /// Let go of the Mac's mouse button if a dialog interrupts a touch.
     fn release_video_touch(&mut self) {
-        if let Some((x, y)) = self.touching_video.take() {
-            self.send_to_mac(InputEvent::Pointer { x, y, action: PointerAction::Cancel, pointer_id: 0 });
+        let mut out = Vec::new();
+        self.gestures.cancel(&mut out);
+        if let Some(place) = self.video_place() {
+            self.send_gestures(&place, &out);
         }
     }
 
@@ -851,40 +885,37 @@ impl App {
         if self.remote().is_none() {
             return true;
         }
-        let relative = |i| {
-            let (x, y) = point(i);
-            place.to_picture(x, y)
-        };
-        let send = |app: &Self, i: usize, action: PointerAction| {
-            let (x, y) = relative(i);
-            app.send_to_mac(InputEvent::Pointer {
-                x,
-                y,
-                action,
-                pointer_id: unsafe { AMotionEvent_getPointerId(event, i) } as u32,
-            });
-        };
         let count = unsafe { AMotionEvent_getPointerCount(event) };
+        let fingers: Vec<(u32, f32, f32)> = (0..count)
+            .map(|i| {
+                let (x, y) = point(i);
+                (unsafe { AMotionEvent_getPointerId(event, i) } as u32, x, y)
+            })
+            .collect();
+        let mut out = Vec::new();
         match action {
+            // The right button of a mouse.
+            0 if unsafe { AMotionEvent_getButtonState(event) } & BUTTON_SECONDARY != 0 => {
+                out.push(Gesture::RightClick { x: fingers[0].1, y: fingers[0].2 });
+            }
             0 => {
-                self.touching_video = Some(relative(0));
-                send(self, 0, PointerAction::Down);
+                self.gestures = Gestures::new(TOUCH_SLOP * self.environment.metrics.density);
+                self.gestures.down(fingers[0].0, fingers[0].1, fingers[0].2);
             }
-            1 if self.touching_video.take().is_some() => send(self, 0, PointerAction::Up),
-            2 if self.touching_video.is_some() => {
-                self.touching_video = Some(relative(0));
-                (0..count).for_each(|i| send(self, i, PointerAction::Move));
-            }
-            3 if self.touching_video.take().is_some() => send(self, 0, PointerAction::Cancel),
-            5 if self.touching_video.is_some() && index < count => send(self, index, PointerAction::Down),
-            6 if self.touching_video.is_some() && index < count => send(self, index, PointerAction::Up),
-            7 => send(self, 0, PointerAction::Move), // mouse or stylus hovering
+            1 => self.gestures.up(fingers[0].1, fingers[0].2, &mut out),
+            2 => self.gestures.moved(&fingers, &mut out),
+            3 => self.gestures.cancel(&mut out),
+            5 if self.gestures.is_active() => self.gestures.another(&fingers, &mut out),
+            6 if index < count => self.gestures.one_lifted(fingers[index].0, &mut out),
+            // A mouse or stylus hovering.
+            7 => out.push(Gesture::Hover { x: fingers[0].1, y: fingers[0].2 }),
             8 => {
                 let axis = |a| unsafe { AMotionEvent_getAxisValue(event, a, 0) };
                 self.send_to_mac(InputEvent::Scroll { delta_x: axis(10), delta_y: axis(9) });
             }
             _ => {}
         }
+        self.send_gestures(&place, &out);
         true
     }
 }

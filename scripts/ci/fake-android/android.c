@@ -49,7 +49,7 @@ int ALooper_pollOnce(int ms, int *a, int *b, void **c) {
 }
 
 /* ── Input ───────────────────────────────────────────────────────────── */
-typedef struct { int type, action, key; float x, y; } AInputEvent;
+typedef struct { int type, action, key; float x, y; int count, buttons; float x2, y2; } AInputEvent;
 typedef struct { AInputEvent e[256]; int head, tail; ALooper *l; int unhandled; } AInputQueue;
 static AInputQueue queue;
 void AInputQueue_attachLooper(AInputQueue *q, ALooper *l, int i, void *c, void *d) { (void)i; (void)c; (void)d; pthread_mutex_lock(&lock); q->l = l; pthread_mutex_unlock(&lock); }
@@ -62,10 +62,11 @@ int AInputEvent_getType(AInputEvent *e) { return e->type; }
 int AKeyEvent_getAction(AInputEvent *e) { return e->action; }
 int AKeyEvent_getKeyCode(AInputEvent *e) { return e->key; }
 int AMotionEvent_getAction(AInputEvent *e) { return e->action; }
-size_t AMotionEvent_getPointerCount(AInputEvent *e) { (void)e; return 1; }
-int AMotionEvent_getPointerId(AInputEvent *e, size_t i) { (void)e; (void)i; return 0; }
-float AMotionEvent_getX(AInputEvent *e, size_t i) { (void)i; return e->x; }
-float AMotionEvent_getY(AInputEvent *e, size_t i) { (void)i; return e->y; }
+size_t AMotionEvent_getPointerCount(AInputEvent *e) { return e->count ? e->count : 1; }
+int AMotionEvent_getPointerId(AInputEvent *e, size_t i) { (void)e; return (int)i; }
+float AMotionEvent_getX(AInputEvent *e, size_t i) { return i ? e->x2 : e->x; }
+float AMotionEvent_getY(AInputEvent *e, size_t i) { return i ? e->y2 : e->y; }
+int AMotionEvent_getButtonState(AInputEvent *e) { return e->buttons; }
 float AMotionEvent_getAxisValue(AInputEvent *e, int a, size_t i) { (void)i; return e->action == 8 && a == 9 ? 1 : 0; }
 
 /* ── Window, EGL and OpenGL ──────────────────────────────────────────── */
@@ -429,6 +430,15 @@ int main(int argc, char **argv) {
             printf("BARS flags %d wishes %d looks %d\n", bar_flags, bar_wishes, bar_looks);
         }
         else if (!strcmp(c, "down") || !strcmp(c, "move") || !strcmp(c, "up") || !strcmp(c, "hover") || !strcmp(c, "scroll")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, c[0] == 'd' ? 0 : c[0] == 'u' ? 1 : c[0] == 'm' ? 2 : c[0] == 's' ? 8 : 7, 0, x, y}); }
+        else if (!strcmp(c, "rightclick")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, 0, 0, x, y, 1, 2}); send_event((AInputEvent){2, 1, 0, x, y}); }
+        else if (!strcmp(c, "twofingers")) { /* x y, and how far both go down */
+            float by = 0; sscanf(line, "%*s %f %f %f", &x, &y, &by);
+            send_event((AInputEvent){2, 0, 0, x, y});
+            send_event((AInputEvent){2, 0x105, 0, x, y, 2, 0, x + 120, y});
+            if (by) for (int k = 1; k <= 4; k++) send_event((AInputEvent){2, 2, 0, x, y + by * k / 4, 2, 0, x + 120, y + by * k / 4});
+            send_event((AInputEvent){2, 0x106, 0, x, y + by, 2, 0, x + 120, y + by});
+            send_event((AInputEvent){2, 1, 0, x, y + by});
+        }
         else if (!strcmp(c, "tap")) { sscanf(line, "%*s %f %f", &x, &y); send_event((AInputEvent){2, 0, 0, x, y}); send_event((AInputEvent){2, 1, 0, x, y}); }
         else if (!strcmp(c, "key")) { sscanf(line, "%*s %d", &i[0]); send_event((AInputEvent){1, 0, i[0], 0, 0}); send_event((AInputEvent){1, 1, i[0], 0, 0}); }
         else if (!strcmp(c, "shot")) { sscanf(line, "%*s %399s", s); save(s); }

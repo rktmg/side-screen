@@ -94,12 +94,7 @@ impl Injector {
             MouseAction::Move { x, y } => (5, x, y),
             MouseAction::Drag { x, y } => (6, x, y),
         };
-        let b = unsafe { CGDisplayBounds(self.display.load(Ordering::Acquire)) };
-        // Stay strictly inside so the point never lands on a neighbour.
-        let at = CGPoint {
-            x: b.x + f64::from(x) * (b.width - 1.0).max(0.0),
-            y: b.y + f64::from(y) * (b.height - 1.0).max(0.0),
-        };
+        let at = self.point(x, y);
         if kind == 1 {
             let repeated = self.last_click.is_some_and(|(t, p)| {
                 t.elapsed() < DOUBLE_CLICK_TIME && (p.x - at.x).hypot(p.y - at.y) < DOUBLE_CLICK_DISTANCE
@@ -114,6 +109,29 @@ impl Injector {
             }
             set_modifiers(e, flags);
         });
+    }
+
+    /// Press and release the right button, without touching the left one.
+    fn right_click(&mut self, x: f32, y: f32) {
+        let at = self.point(x, y);
+        let flags = self.flags();
+        // kCGEventRightMouseDown and Up, kCGMouseButtonRight
+        for kind in [3, 4] {
+            post(unsafe { CGEventCreateMouseEvent(null(), kind, at, 1) }, |e| unsafe {
+                CGEventSetIntegerValueField(e, CLICK_STATE, 1);
+                set_modifiers(e, flags);
+            });
+        }
+    }
+
+    /// Where on the Mac's desktop a place in the picture is.
+    fn point(&self, x: f32, y: f32) -> CGPoint {
+        let b = unsafe { CGDisplayBounds(self.display.load(Ordering::Acquire)) };
+        // Stay strictly inside so the point never lands on a neighbour.
+        CGPoint {
+            x: b.x + f64::from(x) * (b.width - 1.0).max(0.0),
+            y: b.y + f64::from(y) * (b.height - 1.0).max(0.0),
+        }
     }
 
     fn key(&mut self, vk: u16, down: bool) {
@@ -149,6 +167,7 @@ impl InputSink for Injector {
                     post(unsafe { CGEventCreateScrollWheelEvent2(null(), 0, 2, dy, dx, 0) }, |_| {});
                 }
             }
+            InputEvent::SecondaryClick { x, y } => self.right_click(x, y),
             InputEvent::Key { key_code, pressed } => {
                 if let Some(vk) = android_to_macos_vk(key_code) {
                     self.key(vk, pressed);

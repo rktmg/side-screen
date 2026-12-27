@@ -83,6 +83,7 @@ extern "C" {
     pub fn AMotionEvent_getPointerId(e: *const AInputEvent, index: usize) -> i32;
     pub fn AMotionEvent_getX(e: *const AInputEvent, index: usize) -> f32;
     pub fn AMotionEvent_getY(e: *const AInputEvent, index: usize) -> f32;
+    pub fn AMotionEvent_getButtonState(e: *const AInputEvent) -> i32;
     pub fn AMotionEvent_getAxisValue(e: *const AInputEvent, axis: i32, index: usize) -> f32;
 
     pub fn ANativeWindow_getWidth(w: *mut ANativeWindow) -> i32;
