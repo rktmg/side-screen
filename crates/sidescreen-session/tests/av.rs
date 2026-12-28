@@ -141,6 +141,13 @@ impl VideoSink for Phone {
 }
 
 /// Connect with these wishes and let `script` drive.
+struct Leaving(Remote);
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0.disconnect();
+    }
+}
+
 fn session(addr: SocketAddr, security: &Security, first: Wishes, script: impl FnOnce(&Remote, &mpsc::Receiver<Heard>) + Send + 'static) {
     let conn = dial(addr, &trusted(security, "phone")).unwrap();
     conn.remote.wishes(first);
@@ -148,8 +155,9 @@ fn session(addr: SocketAddr, security: &Security, first: Wishes, script: impl Fn
     let remote = conn.remote.clone();
     let (tx, rx) = mpsc::channel();
     let driver = std::thread::spawn(move || {
-        script(&remote, &rx);
-        remote.disconnect();
+        // Also when the script fails, or the test would hang instead.
+        let remote = Leaving(remote);
+        script(&remote.0, &rx);
     });
     let events = tx.clone();
     conn.run(&mut Phone(tx), &mut |e| {
@@ -230,6 +238,23 @@ fn a_capture_that_cannot_start_or_breaks_is_said_and_the_picture_goes_on() {
         assert_eq!(s.reason, "the audio device went away");
         eventually("released", || l.running.load(Ordering::Acquire) == 0);
         assert_eq!(l.videos.load(Ordering::Acquire), 1);
+        // What broke is tried again by itself, after a pause.
+        until(rx, "capturing again", state(true));
+        until(rx, "heard again", is_sound);
+        assert_eq!(l.captures.load(Ordering::Acquire), 2);
+    });
+}
+
+#[test]
+fn a_new_start_of_the_picture_tries_a_refused_capture_again() {
+    let (addr, security, log) = mac();
+    log.refuse.store(true, Ordering::Release);
+    let l = Arc::clone(&log);
+    session(addr, &security, SOUND, move |remote, rx| {
+        until(rx, "refused", state(false));
+        l.refuse.store(false, Ordering::Release);
+        remote.wishes(Wishes { mode: DisplayMode::Extend, ..SOUND });
+        until(rx, "capturing", state(true));
     });
 }
 

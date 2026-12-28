@@ -659,7 +659,7 @@ fn stream_to_phone<P: Platform>(
     let mut progress = Progress { sent: 0, acked: 0, in_flight: Arc::new(AtomicUsize::new(0)) };
     shared.restart.set(Some(tx.clone()));
     let start_sound = |out| shared.platform.audio(out);
-    let mut sound = Sound { start: &start_sound, tx: tx.clone(), waiting: Arc::default(), stream: None, wanted: false, capture: 0 };
+    let mut sound = Sound { start: &start_sound, tx: tx.clone(), waiting: Arc::default(), stream: None, wanted: false, capture: 0, retry_at: None, retries: 0 };
 
     let result = loop {
         shared.platform.wishes(&wishes);
@@ -696,6 +696,10 @@ fn stream_to_phone<P: Platform>(
 }
 
 /// The sound of one session. It goes on while the video is started anew.
+/// How often a capture that broke is tried again, and the pause before that.
+const SOUND_RETRIES: u8 = 3;
+const SOUND_RETRY_AFTER: Duration = Duration::from_secs(2);
+
 struct Sound<'a> {
     start: &'a dyn Fn(AudioOutput) -> Result<Box<dyn AudioStream>>,
     tx: Queue<Event>,
@@ -703,16 +707,32 @@ struct Sound<'a> {
     stream: Option<Box<dyn AudioStream>>,
     wanted: bool,
     capture: usize,
+    /// When to try a capture again that broke, and how often that was done
+    /// since sound last got through.
+    retry_at: Option<Instant>,
+    retries: u8,
 }
 
 impl Sound<'_> {
-    /// Start or stop as the phone wishes, and tell it what happened. A capture
-    /// that failed is only tried again when the phone asks anew.
-    fn follow(&mut self, wanted: bool, sender: &mut Sender) -> Result<()> {
+    /// Try a capture again that could not start or broke, if sound is wanted:
+    /// after a sleeping Mac or a changed audio device it may work again.
+    fn retry(&mut self, sender: &mut Sender) -> Result<()> {
+        self.retry_at = None;
+        if self.wanted && self.stream.is_none() {
+            self.wanted = false;
+            self.follow(true, sender)?;
+        }
+        Ok(())
+    }
+
+    /// Start or stop as the phone wishes, and tell it what happened. `false`
+    /// if nothing was to be done, because the wish is the same as before.
+    fn follow(&mut self, wanted: bool, sender: &mut Sender) -> Result<bool> {
         if std::mem::replace(&mut self.wanted, wanted) == wanted {
-            return Ok(());
+            return Ok(false);
         }
         self.stream = None;
+        self.retry_at = None;
         let mut state = AudioState::default();
         if wanted {
             self.capture += 1;
@@ -729,12 +749,13 @@ impl Sound<'_> {
             }
         }
         sender.send(MessageKind::AudioState, &json_payload(&state)?)?;
-        Ok(())
+        Ok(true)
     }
 
     fn send(&mut self, sender: &mut Sender, capture: usize, packet: &Packet) -> Result<()> {
         self.waiting.fetch_sub(1, Ordering::AcqRel);
         if capture == self.capture && self.stream.is_some() {
+            self.retries = 0;
             sender.send(MessageKind::AudioData, &packet.encode())?;
         }
         Ok(())
@@ -743,6 +764,10 @@ impl Sound<'_> {
     fn failed(&mut self, sender: &mut Sender, capture: usize, reason: String) -> Result<()> {
         if capture == self.capture && self.stream.take().is_some() {
             warn!("sound: {reason}");
+            if self.retries < SOUND_RETRIES {
+                self.retries += 1;
+                self.retry_at = Some(Instant::now() + SOUND_RETRY_AFTER);
+            }
             sender.send(MessageKind::AudioState, &json_payload(&AudioState { capturing: false, reason })?)?;
         }
         Ok(())
@@ -870,7 +895,10 @@ fn stream_loop(
     if let Some(display) = video.display() {
         sender.send(MessageKind::DisplayState, &json_payload(&display)?)?;
     }
-    sound.follow(wishes.audio, sender)?;
+    // A new start of the picture, as after sleep, is a new chance for sound.
+    if !sound.follow(wishes.audio, sender)? {
+        sound.retry(sender)?;
+    }
     video.request_keyframe();
     info!("Streaming {}x{} {}", format.width, format.height, format.codec.as_str());
 
@@ -888,11 +916,17 @@ fn stream_loop(
             }
             next_look = Instant::now() + TRUST_CHECK_INTERVAL;
         }
-        let wait = next_ping.saturating_duration_since(Instant::now());
+        if sound.retry_at.is_some_and(|t| Instant::now() >= t) {
+            sound.retry(sender)?;
+        }
+        let until = sound.retry_at.map_or(next_ping, |t| t.min(next_ping));
+        let wait = until.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                sender.send(MessageKind::Ping, &[])?;
-                next_ping = Instant::now() + PING_INTERVAL;
+                if Instant::now() >= next_ping {
+                    sender.send(MessageKind::Ping, &[])?;
+                    next_ping = Instant::now() + PING_INTERVAL;
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("internal channel closed"),
             Ok(Event::PeerGone(end)) => return end.map(|()| Outcome::Ended),
