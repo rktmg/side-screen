@@ -6,7 +6,8 @@ Use an Android phone as a second screen for a Mac, over a USB cable.
 - Touch, a mouse and a keyboard connected to the phone control the Mac.
 - USB only: the Mac listens on `127.0.0.1`, reached through `adb reverse`. Phones
   that adb reaches over Wi-Fi are refused.
-- The picture and all input are encrypted.
+- With macOS 13 or newer the phone also plays the Mac's sound.
+- The picture, the sound and all input are encrypted.
 - Written in Rust with **no third-party crates**. Only the operating systems'
   own frameworks are used, through hand-written declarations.
 
@@ -77,13 +78,17 @@ Mac's screen, too.
 
 *Menu → Settings* on the phone:
 
-- **Resolution:** 720p, 1080p or 1440p, also while the Mac's screen is shown. The
-  picture is never larger than the Mac's own screen.
+- **Display mode:** as chosen on the Mac, Extend or Mirror.
+- **Resolution and frame rate:** Native, 720p, 1080p, 1440p, 4K where there are
+  that many pixels, or your own size; 30 or 60 pictures per second.
+- **Picture size:** Fit, Fill, 1:1 or your own zoom and position.
 - **Screen rotation:** Auto, Portrait or Landscape.
 - **Touch controls the Mac:** when off, no touch, pointer or wheel is sent. The
   picture and a keyboard still work.
-- **Picture size:** Fit shows the whole screen, Fill cuts off edges instead of
-  leaving black bars.
+- **Audio:** the Mac's sound on the phone, with volume and mute. Needs macOS 13
+  or newer.
+
+More in [docs/SOUND-AND-DISPLAY.md](docs/SOUND-AND-DISPLAY.md).
 
 *Menu → Diagnostics* shows what works: USB debugging, the connection, the size of
 the Mac's screen, pictures per second and the last error.
@@ -107,6 +112,7 @@ macOS runners and Android emulators and checks that the picture arrives.
 | `apps/android-client` | Android app: NativeActivity, OpenGL, MediaCodec |
 | `crates/sidescreen-session` | Pairing and streaming logic for both ends |
 | `crates/sidescreen-protocol` | Message formats |
+| `crates/sidescreen-audio` | Sound format, buffer and the clock shared with the picture |
 | `crates/sidescreen-security` | Device keys, trust, encrypted framing |
 | `crates/sidescreen-crypto` | The cryptographic primitives |
 | `crates/sidescreen-ui` | The phone's user interface and font renderer |

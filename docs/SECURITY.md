@@ -10,7 +10,14 @@ The Mac listens on `127.0.0.1:54321` only. `adb reverse` carries the connection
 over USB. Other programs on the Mac or phone can reach that port, which is why
 every connection is authenticated and encrypted anyway.
 
-## Who is there (protocol v5)
+## What travels after trust (protocol v6)
+
+The sound of the Mac, the phone's wishes for sound and screen mode, and the Mac's
+answers are messages of the same encrypted connection. A device that is not
+trusted gets no sound and cannot change the screen mode. Each message has a size
+limit and the sound a rate limit. The handshake and trust are unchanged.
+
+## Who is there (protocol v5 and newer)
 
 Each device makes a key pair at its first start. Every connection begins with
 the Noise handshake `Noise_XX_25519_ChaChaPoly_SHA256`, exactly as specified in

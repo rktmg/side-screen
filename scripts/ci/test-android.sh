@@ -145,6 +145,8 @@ sleep 5; shot 5-streaming-later
 grep -q STREAMING "$OUT/host.txt" || fail "no picture was asked for"
 cmp -s "$OUT/4-streaming.png" "$OUT/5-streaming-later.png" && fail "the video does not move"
 turn landscape; wait_video 5-streaming-landscape
+grep -q "SOUND started" "$OUT/host.txt" && pass "the Mac's sound was asked for" || fail "no sound was asked for"
+adb logcat -d -s SideScreen | grep "Sound output open" >/dev/null && pass "the phone opened its sound output" || fail "the phone did not open a sound output"
 
 adb shell input tap $((W / 2)) $((H / 2))
 adb shell input swipe $((W / 3)) $((H / 3)) $((W * 2 / 3)) $((H * 2 / 3)) 300
@@ -182,14 +184,19 @@ export RENDER_ANDROID RENDER_PHONE RENDER_BUILD="${GITHUB_SHA:-}"
 RENDER_ANDROID="$(prop ro.build.version.release) (API $(prop ro.build.version.sdk))"
 RENDER_PHONE="$(prop ro.product.model)"
 RENDER_BUILD="${RENDER_BUILD:0:7}"; : "${RENDER_BUILD:=Local build}"
+# What the test Mac shows, which the settings of a connected phone say.
+export RENDER_SHOWN="1920x1080@30" RENDER_SOUND=playing
 back() { for _ in $(seq "$1"); do adb shell input keyevent 4; sleep 1; done; }
+# The settings from their first leaf. A choice may turn the screen, so it is not
+# the choice that turns back: the next one opens the page anew.
+first_leaf() { back 1; tap page-menu-connected settings; sleep 1; }
 choose() { # a button of the settings, on whichever leaf it is
     local leaf i
-    for leaf in 1 2 3; do
+    for leaf in $(seq 12); do
         [[ -n "$(at "page-settings-$leaf" "$1")" ]] || continue
+        first_leaf
         for ((i = 1; i < leaf; i++)); do tap page-settings-1 next; sleep 0.5; done
         tap "page-settings-$leaf" "$1"; sleep 1
-        for ((i = 1; i < leaf; i++)); do tap "page-settings-$leaf" previous; sleep 0.5; done
         return
     done
     fail "the settings have no button '$1'"
@@ -221,7 +228,7 @@ if prepare; then
     BEFORE=$(wc -l <"$OUT/host.txt")
     choose 720p; sleep 2; choose 1080p; sleep 2
     [[ "$(since | grep LIMIT | xargs)" == "LIMIT 1280x720 LIMIT 1920x1080" ]] && pass "the resolution can be chosen" || fail "the Mac was not asked for 720p and then 1080p"
-    settle && draw_expected && wait_screen 22-settings-again page-settings-1
+    settle && draw_expected && first_leaf && wait_screen 22-settings-again page-settings-1
     back 1; tap page-menu-connected about; wait_screen 23-about page-about
     back 1; tap page-menu-connected diagnostics; sleep 3; shot 24-diagnostics
     back 2; BEFORE=$(wc -l <"$OUT/host.txt"); touch_it
