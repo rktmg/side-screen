@@ -4,19 +4,20 @@ use crate::ffi::*;
 use crate::gl::{system_font, Renderer};
 use crate::keystore::{private_directory, Keystore};
 use crate::video::{FrameSource, Picture, Player};
+use crate::sound::Controls;
 use crate::system::Environment;
 use crate::{Glue, Looper, Resources};
 use sidescreen_base::handover::Wake;
 use sidescreen_base::{info, warn, Error};
-use sidescreen_core::phone::{PhoneSettings, Resolution, Scaling};
+use sidescreen_core::phone::{PhoneSettings, Resolution, ScreenMode};
 use sidescreen_diagnostics::FrameMeter;
 use sidescreen_input::{Gesture, Gestures, Placement};
-use sidescreen_protocol::{InputEvent, PointerAction, DEFAULT_PORT, StreamLimit};
+use sidescreen_protocol::{AudioState, DisplayMode, InputEvent, PointerAction, DEFAULT_PORT, StreamLimit, Wishes};
 use sidescreen_security::trust::Comparison;
 use sidescreen_security::{Identity, Kept, PublicKey, TrustStore};
 use sidescreen_session::client::{self, connect, Cancel, Failure, HostInfo, Me, Problem, Remote};
 use sidescreen_session::discovery::{self, Do, Kind, Macs, Phase, Usb};
-use sidescreen_ui::{About, Action, Back, Canvas, Diagnostics, Direction, Font, Mac, Missing, Page, Rect, Screen, Status, Tone, Touch, TrustedMac, Ui};
+use sidescreen_ui::{About, Action, Back, Canvas, Diagnostics, Direction, Font, Mac, Missing, Page, Rect, Screen, Shown, Sound, Status, Tone, Touch, TrustedMac, Ui};
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -102,6 +103,15 @@ struct App {
     source: Option<Arc<FrameSource>>,
     /// The pictures of this connection.
     meter: FrameMeter,
+    /// Volume and state of the sound of the connection.
+    sound: Arc<Controls>,
+    /// What the Mac last said about its sound and its screen.
+    mac_sound: Option<AudioState>,
+    shown: Option<Shown>,
+    /// The phone's screen, longer side first.
+    screen_size: (u32, u32),
+    /// The resolution that was last streamed.
+    worked: (Resolution, (u32, u32)),
     /// For the user, with the time.
     last_error: Option<String>,
     last_connection: Option<String>,
@@ -171,6 +181,11 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         screen_kept_on: false,
         source: None,
         meter: FrameMeter::default(),
+        sound: Controls::new(settings.volume, settings.muted),
+        mac_sound: None,
+        shown: None,
+        screen_size: (1920, 1080),
+        worked: (Resolution::FullHd, settings.custom),
         last_error: None,
         last_connection: None,
         diagnose_at: None,
@@ -210,6 +225,8 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
             app.on_event(link, event);
         }
         app.look_after_link();
+        app.sound.set_paused(!app.is_visible());
+        app.ui.set_live(app.shown.clone(), app.sound_state());
         glue.set_rotation(app.settings.rotation);
         app.diagnose(glue);
         if app.retry_window_at.is_some_and(|t| Instant::now() >= t) {
@@ -343,6 +360,16 @@ impl App {
             self.canvas = Canvas::new(w, h);
             self.ui.resize(w, h);
             self.extra_draws = DRAWS_AFTER_RESIZE;
+            // "Native" resolution is this screen's.
+            let size = (w.max(h) as u32, w.min(h) as u32);
+            if size != self.screen_size {
+                let before = (self.wishes(), self.limit());
+                self.screen_size = size;
+                if before != (self.wishes(), self.limit()) {
+                    self.limit_picture();
+                    self.send_wishes();
+                }
+            }
         }
     }
 
@@ -351,8 +378,7 @@ impl App {
     /// Where the video goes on screen.
     fn video_place(&self) -> Option<Placement> {
         let (s, r) = (self.source.as_ref()?, self.renderer.as_ref()?);
-        let fill = self.settings.scaling == Scaling::Fill;
-        Placement::new(fill, s.width, s.height, r.width as u32, r.height as u32).ok()
+        sidescreen_ui::arrange(self.settings, (s.width, s.height), (r.width as u32, r.height as u32))
     }
 
     fn render(&mut self) {
@@ -426,9 +452,16 @@ impl App {
         if !new.touch {
             self.release_video_touch(); // while that may still be sent
         }
-        let old = std::mem::replace(&mut self.settings, new);
-        if old.resolution != new.resolution {
-            self.limit_picture(); // also in the middle of a stream
+        let before = (self.wishes(), self.limit());
+        self.settings = new;
+        self.sound.set_volume(new.volume, new.muted);
+        // Also in the middle of a stream.
+        let after = (self.wishes(), self.limit());
+        if before.1 != after.1 {
+            self.limit_picture();
+        }
+        if before.0 != after.0 {
+            self.send_wishes();
         }
         self.extra_draws = DRAWS_AFTER_RESIZE; // the picture may move
         let saved = self.settings_file.as_ref().map(|f| new.save(f));
@@ -441,11 +474,47 @@ impl App {
         }
     }
 
+    /// The largest picture to ask for, longer side first.
+    fn limit(&self) -> StreamLimit {
+        let (w, h) = self.settings.size(self.screen_size);
+        StreamLimit { width: w.max(h).clamp(640, 3840), height: w.min(h).clamp(360, 2160) }
+    }
+
+    /// What to ask of the Mac besides the size of the picture.
+    fn wishes(&self) -> Wishes {
+        let s = &self.settings;
+        let (mode, desktop) = match s.mode {
+            ScreenMode::Mac => (DisplayMode::Mac, (0, 0)),
+            ScreenMode::Extend => (DisplayMode::Extend, Some(s.size(self.screen_size)).filter(|&d| Wishes::is_desktop_size(d)).unwrap_or((0, 0))),
+            ScreenMode::Mirror => (DisplayMode::Mirror, (0, 0)),
+        };
+        Wishes { audio: s.audio, mode, desktop, fps: s.fps }
+    }
+
     /// Tell the Mac how large the picture may be, if it knows about that.
     fn limit_picture(&self) {
         if let Some(remote) = self.remote().filter(|_| self.macs.host_limits()) {
-            let (width, height) = self.settings.resolution.size();
-            remote.limit(StreamLimit { width, height });
+            remote.limit(self.limit());
+        }
+    }
+
+    /// Every Mac that speaks this version of the protocol knows about wishes.
+    fn send_wishes(&self) {
+        if let Some(remote) = self.remote() {
+            remote.wishes(self.wishes());
+        }
+    }
+
+    /// What is known about the Mac's sound, for the settings page.
+    fn sound_state(&self) -> Sound {
+        if self.source.is_none() {
+            return Sound::Unknown;
+        }
+        match (&self.mac_sound, self.sound.failure()) {
+            (Some(mac), _) if !mac.capturing && !mac.reason.is_empty() => Sound::Failed(mac.reason.clone()),
+            (_, Some(why)) => Sound::Failed(why),
+            _ if self.sound.is_playing() => Sound::Playing,
+            _ => Sound::Waiting,
         }
     }
 
@@ -526,6 +595,9 @@ impl App {
         let (id, cancel) = (self.links, Cancel::default());
         self.link = Some(Link { id, cancel: cancel.clone(), mac: None });
         let looper = Shared(Looper(self.looper));
+        // Each connection plays through its own, so that an old one says nothing.
+        self.sound = Controls::new(self.settings.volume, self.settings.muted);
+        let sound = Arc::clone(&self.sound);
         let (tx, me) = (self.tx.clone(), Arc::clone(&self.me));
         let spawned = std::thread::Builder::new().name("sidescreen-session".into()).spawn(move || {
             let Shared(looper) = { looper };
@@ -536,7 +608,7 @@ impl App {
             let address = ([127, 0, 0, 1], DEFAULT_PORT).into();
             let result = connect(address, &me, &cancel).and_then(|c| {
                 send(Event::Found(c.remote.clone(), c.key, c.host.clone()));
-                let mut player = Player::new(looper.0, |source| send(Event::Video(source)));
+                let mut player = Player::new(looper.0, sound, |source| send(Event::Video(source)));
                 let result = c.run(&mut player, &mut |news| send(Event::News(news)));
                 match &result {
                     Ok(()) => info!("Session ended"),
@@ -570,6 +642,8 @@ impl App {
         self.pictures = [None, None];
         self.source = None;
         self.meter = FrameMeter::default();
+        self.mac_sound = None;
+        self.shown = None;
         self.gestures = Gestures::default();
         self.touching_ui = false;
     }
@@ -614,8 +688,19 @@ impl App {
                 self.macs.trust_failed(&why, attempted, Instant::now());
                 Do::Nothing
             }
+            Event::News(client::Event::Display(d)) => {
+                info!("The Mac shows {d:?}");
+                self.shown = Some(Shown { extended: d.extended, width: d.width, height: d.height, fps: d.fps, note: d.note });
+                Do::Nothing
+            }
+            Event::News(client::Event::Sound(state)) => {
+                info!("The Mac's sound: {state:?}");
+                self.mac_sound = Some(state);
+                Do::Nothing
+            }
             Event::News(client::Event::Streaming) => {
                 self.macs.streaming();
+                self.worked = (self.settings.resolution, self.settings.custom);
                 self.last_connection = local_day(now_since_1970()).zip(local_clock()).map(|(day, time)| format!("{day}, {time}"));
                 Do::Nothing
             }
@@ -634,11 +719,15 @@ impl App {
                 self.last_end = result.as_ref().map_or_else(|f| f.problem, |()| Problem::NoAnswer);
                 self.connection_gone();
                 self.macs.gone(&result, Instant::now());
+                // Back to the last size that this phone did play.
                 let is_too_large = matches!(&result, Err(f) if f.problem == Problem::Picture);
-                if is_too_large && self.settings.resolution == Resolution::Qhd {
-                    self.set_settings(PhoneSettings { resolution: Resolution::FullHd, ..self.settings });
+                if is_too_large && self.worked != (self.settings.resolution, self.settings.custom) {
+                    let (refused, (resolution, custom)) = (self.settings.resolution.name(), self.worked);
+                    self.set_settings(PhoneSettings { resolution, custom, ..self.settings });
                     self.ui.set_settings(self.settings);
-                    self.macs.complain("This phone cannot play 1440p. The resolution is 1080p again. Please connect once more.");
+                    let back = resolution.name();
+                    self.macs.complain(format!("This phone cannot play {refused}. The resolution is {back} again. Please connect once more."));
+                    self.worked = (resolution, custom);
                 }
                 if self.macs.phase() == Phase::Reconnecting {
                     info!("Trying to reconnect");
@@ -656,7 +745,10 @@ impl App {
             Do::Nothing => {}
             Do::RequestTrust => remote.request_trust(),
             Do::Start => {
-                self.limit_picture();
+                if self.macs.host_limits() {
+                    remote.limit(self.limit());
+                }
+                remote.wishes(self.wishes());
                 remote.start();
             }
         }

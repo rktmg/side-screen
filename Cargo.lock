@@ -6,6 +6,7 @@ version = 4
 name = "sidescreen-android-client"
 version = "0.6.0"
 dependencies = [
+ "sidescreen-audio",
  "sidescreen-base",
  "sidescreen-core",
  "sidescreen-diagnostics",

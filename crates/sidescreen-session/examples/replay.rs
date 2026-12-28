@@ -1,6 +1,9 @@
 //! Test Mac: streams an H.264 file in a loop and prints received input.
 //!
-//! `replay <data directory> <file.h264> <width> <height> <fps> [--ask]`
+//! `replay <data directory> <file.h264> <width> <height> <fps> [--ask] [--deaf]`
+//!
+//! Its sound is one loudness; with `--deaf` it cannot capture any. It prints
+//! what the phone wishes, and says that it shows what was wished.
 //!
 //! Prints the number it would show for a new phone and confirms it by itself,
 //! The file has one size, so the limit that the phone asks for is only printed.
@@ -9,13 +12,14 @@
 
 use sidescreen_base::Result;
 use sidescreen_diagnostics::Diagnostics;
-use sidescreen_protocol::{InputEvent, StreamLimit, DEFAULT_PORT};
+use sidescreen_audio::{Packet, PACKET_FRAMES, RATE};
+use sidescreen_protocol::{DisplayMode, DisplayState, InputEvent, StreamLimit, Wishes, DEFAULT_PORT};
 use sidescreen_security::{Identity, TrustStore};
-use sidescreen_session::host::{bind, serve, ActiveDevice, InputSink, Platform, Restart, Security, VideoOutput, VideoStream};
+use sidescreen_session::host::{bind, serve, ActiveDevice, AudioOutput, AudioStream, InputSink, Platform, Restart, Security, VideoOutput, VideoStream};
 use sidescreen_video::{split_annexb, Codec, CodecConfig, EncodedFrame, VideoFormat};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 struct Unit {
     bytes: Vec<u8>,
@@ -26,12 +30,29 @@ struct FileMac {
     params: Vec<u8>,
     units: Arc<Vec<Unit>>,
     format: VideoFormat,
+    /// The one clock of pictures and sound.
+    since: Instant,
+    wishes: Mutex<Wishes>,
+    deaf: bool,
 }
 
-struct Playing(VideoFormat, Arc<AtomicBool>);
+/// Ends the thread of its capture when dropped.
+struct Sounding(Arc<AtomicBool>);
+impl AudioStream for Sounding {}
+impl Drop for Sounding {
+    fn drop(&mut self) {
+        println!("SOUND stopped");
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct Playing(VideoFormat, Arc<AtomicBool>, DisplayState);
 impl VideoStream for Playing {
     fn format(&self) -> VideoFormat { self.0 }
     fn request_keyframe(&self) {}
+    fn display(&self) -> Option<DisplayState> {
+        Some(self.2.clone())
+    }
 }
 impl Drop for Playing {
     fn drop(&mut self) { self.1.store(true, Ordering::Release); }
@@ -45,24 +66,47 @@ impl InputSink for Print {
 impl Platform for FileMac {
     fn host_name(&self) -> String { "Test Mac".into() }
     fn input(&self) -> Box<dyn InputSink> { Box::new(Print) }
+    fn wishes(&self, wishes: &Wishes) {
+        println!("WISHES audio={} mode={} desktop={}x{} fps={}", wishes.audio, wishes.mode.name(), wishes.desktop.0, wishes.desktop.1, wishes.fps);
+        *self.wishes.lock().unwrap_or_else(PoisonError::into_inner) = *wishes;
+    }
+    fn audio(&self, out: AudioOutput) -> Result<Box<dyn AudioStream>> {
+        if self.deaf {
+            sidescreen_base::bail!("This test Mac has no sound.");
+        }
+        println!("SOUND started");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, since) = (Arc::clone(&stop), self.since);
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                out.packet(Packet { timestamp_micros: since.elapsed().as_micros() as u64, samples: vec![10_000; PACKET_FRAMES * 2] });
+                std::thread::sleep(Duration::from_micros(PACKET_FRAMES as u64 * 1_000_000 / u64::from(RATE)));
+            }
+        });
+        Ok(Box::new(Sounding(stop)))
+    }
     fn start(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>> {
         println!("STREAMING");
         println!("LIMIT {}x{}", limit.width, limit.height);
         let stop = Arc::new(AtomicBool::new(false));
-        let (units, format, stopped) = (Arc::clone(&self.units), self.format, Arc::clone(&stop));
+        let (units, format, stopped, since) = (Arc::clone(&self.units), self.format, Arc::clone(&stop), self.since);
         out.codec_config(CodecConfig { codec: Codec::H264, data: self.params.clone() });
         std::thread::spawn(move || {
             for (n, u) in (0u64..).zip(units.iter().cycle()) {
                 if stopped.load(Ordering::Acquire) { return; }
                 while out.congested() { std::thread::sleep(Duration::from_millis(1)); }
                 out.frame(EncodedFrame {
-                    timestamp_micros: n * 1_000_000 / u64::from(format.fps),
+                    timestamp_micros: since.elapsed().as_micros() as u64,
                     sequence: n, keyframe: u.keyframe, format, bytes: u.bytes.clone(),
                 });
                 std::thread::sleep(Duration::from_micros(1_000_000 / u64::from(format.fps)));
             }
         });
-        Ok(Box::new(Playing(format, stop)))
+        let wishes = *self.wishes.lock().unwrap_or_else(PoisonError::into_inner);
+        let extended = wishes.mode == DisplayMode::Extend;
+        let (width, height) = if extended && wishes.desktop != (0, 0) { wishes.desktop } else { (format.width, format.height) };
+        let fps = if wishes.fps == 0 { format.fps } else { wishes.fps };
+        Ok(Box::new(Playing(format, stop, DisplayState { extended, width, height, fps, note: String::new() })))
     }
 }
 
@@ -95,7 +139,8 @@ fn main() -> Result<()> {
     let format = VideoFormat {
         width: width.parse()?, height: height.parse()?, fps: fps.parse()?, bitrate_bps: 0, codec: Codec::H264,
     };
-    let mac = FileMac { params, units: Arc::new(units), format };
+    let deaf = options.iter().any(|o| o == "--deaf");
+    let mac = FileMac { params, units: Arc::new(units), format, since: Instant::now(), wishes: Mutex::default(), deaf };
     let dir = std::path::Path::new(dir);
     let identity = Identity::load_or_create(&dir.join("identity.json"))?;
     let trusted = TrustStore::open(&dir.join("trusted.json"), &identity);

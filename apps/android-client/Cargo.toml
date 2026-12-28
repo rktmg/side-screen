@@ -9,6 +9,7 @@ name = "sidescreen_android_client"
 crate-type = ["cdylib"]
 
 [dependencies]
+sidescreen-audio    = { path = "../../crates/sidescreen-audio" }
 sidescreen-base     = { path = "../../crates/sidescreen-base" }
 sidescreen-core     = { path = "../../crates/sidescreen-core" }
 sidescreen-diagnostics = { path = "../../crates/sidescreen-diagnostics" }

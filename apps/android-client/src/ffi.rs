@@ -9,7 +9,7 @@ macro_rules! opaque {
 }
 opaque!(
     ANativeWindow, AInputQueue, AInputEvent, ALooper, AMediaCodec, AMediaFormat, AImageReader,
-    AImage, AHardwareBuffer
+    AImage, AHardwareBuffer, AAudioStreamBuilder, AAudioStream
 );
 
 // ── native_activity.h ─────────────────────────────────────────────────────
@@ -206,4 +206,28 @@ extern "C" {
     pub fn AImage_delete(i: *mut AImage);
     pub fn AImage_getCropRect(i: *const AImage, out: *mut AImageCropRect) -> i32;
     pub fn AImage_getHardwareBuffer(i: *const AImage, out: *mut *mut AHardwareBuffer) -> i32;
+}
+
+// ── libaaudio (API 26) ────────────────────────────────────────────────────
+
+pub const AAUDIO_FORMAT_PCM_I16: i32 = 1;
+pub const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
+
+#[link(name = "aaudio")]
+extern "C" {
+    pub fn AAudio_createStreamBuilder(out: *mut *mut AAudioStreamBuilder) -> i32;
+    pub fn AAudioStreamBuilder_setFormat(b: *mut AAudioStreamBuilder, format: i32);
+    pub fn AAudioStreamBuilder_setSampleRate(b: *mut AAudioStreamBuilder, rate: i32);
+    pub fn AAudioStreamBuilder_setChannelCount(b: *mut AAudioStreamBuilder, channels: i32);
+    pub fn AAudioStreamBuilder_setPerformanceMode(b: *mut AAudioStreamBuilder, mode: i32);
+    pub fn AAudioStreamBuilder_openStream(b: *mut AAudioStreamBuilder, out: *mut *mut AAudioStream) -> i32;
+    pub fn AAudioStreamBuilder_delete(b: *mut AAudioStreamBuilder) -> i32;
+    pub fn AAudioStream_getSampleRate(s: *mut AAudioStream) -> i32;
+    pub fn AAudioStream_getChannelCount(s: *mut AAudioStream) -> i32;
+    pub fn AAudioStream_requestStart(s: *mut AAudioStream) -> i32;
+    pub fn AAudioStream_requestStop(s: *mut AAudioStream) -> i32;
+    pub fn AAudioStream_close(s: *mut AAudioStream) -> i32;
+    pub fn AAudioStream_write(s: *mut AAudioStream, buffer: *const c_void, frames: i32, timeout_ns: i64) -> i32;
+    pub fn AAudioStream_getFramesWritten(s: *mut AAudioStream) -> i64;
+    pub fn AAudioStream_getFramesRead(s: *mut AAudioStream) -> i64;
 }

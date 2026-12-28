@@ -154,7 +154,7 @@ void *eglGetProcAddress(const char *n) {
 /* ── Decoder ─────────────────────────────────────────────────────────── */
 typedef struct { void *ctx; void (*cb)(void *, void *); } Listener;
 typedef struct { int w, h, pending, images; Listener l; } Reader;
-typedef struct { Reader *r; int queued; char buf[1 << 20]; } Codec;
+typedef struct { Reader *r; int queued; uint64_t time; char buf[1 << 20]; } Codec;
 int AImageReader_newWithUsage(int w, int h, int f, uint64_t u, int m, Reader **o) { (void)f; (void)u; (void)m; *o = calloc(1, sizeof(Reader)); (*o)->w = w; (*o)->h = h; return 0; }
 void AImageReader_delete(Reader *r) { CHECK(r->images == 0); free(r); }
 int AImageReader_getWindow(Reader *r, void **o) { *o = r; return 0; }
@@ -175,14 +175,43 @@ int AMediaCodec_stop(Codec *c) { (void)c; return 0; }
 int AMediaCodec_delete(Codec *c) { free(c); return 0; }
 ssize_t AMediaCodec_dequeueInputBuffer(Codec *c, int64_t t) { (void)c; (void)t; return 0; }
 char *AMediaCodec_getInputBuffer(Codec *c, size_t i, size_t *s) { (void)i; *s = sizeof c->buf; return c->buf; }
-int AMediaCodec_queueInputBuffer(Codec *c, size_t i, long o, size_t s, uint64_t t, unsigned f) { (void)i; (void)o; (void)s; (void)t; (void)f; __atomic_add_fetch(&c->queued, 1, __ATOMIC_SEQ_CST); return 0; }
-ssize_t AMediaCodec_dequeueOutputBuffer(Codec *c, int *info, int64_t t) { (void)t; if (__atomic_load_n(&c->queued, __ATOMIC_SEQ_CST) > 0) { __atomic_sub_fetch(&c->queued, 1, __ATOMIC_SEQ_CST); info[1] = 1; return 0; } usleep(2000); return -1; }
+int AMediaCodec_queueInputBuffer(Codec *c, size_t i, long o, size_t s, uint64_t t, unsigned f) { (void)i; (void)o; (void)s; (void)f; c->time = t; __atomic_add_fetch(&c->queued, 1, __ATOMIC_SEQ_CST); return 0; }
+ssize_t AMediaCodec_dequeueOutputBuffer(Codec *c, int *info, int64_t t) { (void)t; if (__atomic_load_n(&c->queued, __ATOMIC_SEQ_CST) > 0) { __atomic_sub_fetch(&c->queued, 1, __ATOMIC_SEQ_CST); info[1] = 1; memcpy(info + 2, &c->time, sizeof c->time); return 0; } usleep(2000); return -1; }
 int AMediaCodec_releaseOutputBuffer(Codec *c, size_t i, _Bool render) { (void)i; if (render) { pthread_mutex_lock(&lock); c->r->pending++; pthread_mutex_unlock(&lock); c->r->l.cb(c->r->l.ctx, c->r); } return 0; }
 void *AMediaFormat_new(void) { return malloc(1); }
 int AMediaFormat_delete(void *f) { free(f); return 0; }
 void AMediaFormat_setString(void *f, const char *n, const char *v) { (void)f; (void)n; (void)v; }
 void AMediaFormat_setInt32(void *f, const char *n, int v) { (void)f; (void)n; (void)v; }
 void AMediaFormat_setBuffer(void *f, const char *n, const void *d, size_t s) { (void)f; (void)n; (void)d; (void)s; }
+
+/* ── Sound ───────────────────────────────────────────────────────────── */
+/* An output that takes sound as fast as a real one plays it, and says what it
+ * was given: when it is opened and closed, and how loud that was. */
+typedef struct { int64_t written; int level; } Sound;
+int AAudio_createStreamBuilder(void **o) { *o = malloc(1); return 0; }
+void AAudioStreamBuilder_setFormat(void *b, int v) { (void)b; CHECK(v == 1); }
+void AAudioStreamBuilder_setSampleRate(void *b, int v) { (void)b; CHECK(v == 48000); }
+void AAudioStreamBuilder_setChannelCount(void *b, int v) { (void)b; CHECK(v == 2); }
+void AAudioStreamBuilder_setPerformanceMode(void *b, int v) { (void)b; (void)v; }
+int AAudioStreamBuilder_openStream(void *b, Sound **o) { (void)b; *o = calloc(1, sizeof(Sound)); (*o)->level = -1; printf("SOUND open\n"); fflush(stdout); return 0; }
+int AAudioStreamBuilder_delete(void *b) { free(b); return 0; }
+int AAudioStream_getSampleRate(Sound *s) { (void)s; return 48000; }
+int AAudioStream_getChannelCount(Sound *s) { (void)s; return 2; }
+int AAudioStream_requestStart(Sound *s) { (void)s; return 0; }
+int AAudioStream_requestStop(Sound *s) { (void)s; return 0; }
+int AAudioStream_close(Sound *s) { printf("SOUND closed\n"); fflush(stdout); free(s); return 0; }
+int AAudioStream_write(Sound *s, const int16_t *samples, int frames, int64_t timeout) {
+    (void)timeout;
+    int level = 0;
+    for (int i = 0; i < frames * 2; i++) { int v = abs(samples[i]); if (v > level) level = v; }
+    /* The test Mac's sound is one loudness, so each change is worth a line. */
+    if (level != s->level) { s->level = level; printf("SOUND level %d\n", level); fflush(stdout); }
+    usleep(frames * 1000000LL / 48000);
+    s->written += frames;
+    return frames;
+}
+int64_t AAudioStream_getFramesWritten(Sound *s) { return s->written; }
+int64_t AAudioStream_getFramesRead(Sound *s) { return s->written > 960 ? s->written - 960 : 0; }
 
 /* ── Java ────────────────────────────────────────────────────────────── */
 /* The flags of the app's window, which Android 9 and 10 also change:

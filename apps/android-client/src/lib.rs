@@ -13,6 +13,7 @@ mod gl;
 mod immersive;
 mod jni;
 mod keystore;
+mod sound;
 mod system;
 mod video;
 

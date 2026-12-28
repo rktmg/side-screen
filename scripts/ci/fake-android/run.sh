@@ -8,7 +8,7 @@ DIR="$PWD/target/fake-android"; mkdir -p "$DIR/lib"
 # `()` for "any parameters" is an error since C23, the default of newer compilers.
 gcc -O2 -Wall -Wextra -Werror=strict-prototypes -Wno-cast-function-type -rdynamic -o "$DIR/phone" scripts/ci/fake-android/android.c -lpthread -ldl
 # The app links to these names; `phone` itself provides the functions.
-for lib in android EGL GLESv2 mediandk; do gcc -shared -o "$DIR/lib/lib$lib.so" -xc /dev/null; done
+for lib in android EGL GLESv2 mediandk aaudio; do gcc -shared -o "$DIR/lib/lib$lib.so" -xc /dev/null; done
 RUSTFLAGS="-L $DIR/lib -C link-arg=-Wl,--unresolved-symbols=ignore-all" \
     cargo build -q --release --locked -p sidescreen-android-client --target-dir "$DIR"
 cargo build -q --release --locked -p sidescreen-session --example replay

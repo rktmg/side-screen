@@ -32,13 +32,13 @@ def ppm(path):
 class Mac:
     """The real session code of the Mac app, with a file as its screen."""
 
-    def __init__(self, name, pictures=True):
+    def __init__(self, name, pictures=True, deaf=False):
         video = os.path.join(OUT, "video.h264" if pictures else "empty.h264")
         nal = lambda kind, body: b"\0\0\0\1" + bytes([kind, 0x80]) + body
         units = [nal(0x65 if i % 30 == 0 else 0x41, bytes([i + 1]) * 400) for i in range(60)] if pictures else []
         open(video, "wb").write(nal(0x67, b"\1\2") + nal(0x68, b"\3\4") + b"".join(units))
         self.log = open(os.path.join(OUT, "mac.txt"), "ab")
-        command = ["stdbuf", "-oL", REPLAY, os.path.join(DATA, "mac-" + name), video, "1920", "1080", "30", "--ask"]
+        command = ["stdbuf", "-oL", REPLAY, os.path.join(DATA, "mac-" + name), video, "1920", "1080", "30", "--ask", *(["--deaf"] if deaf else [])]
         self.p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         children.append(self.p)
         self.lines = []
@@ -399,11 +399,14 @@ def settings():
     name = "settings"
     phone, mac = Phone(name), Mac(name)
     file = os.path.join(phone.private, "no_backup", "settings.json")
-    result(phone.says("PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd }"), f"{name}: the first start uses the defaults")
+    result(phone.says("PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd,"), f"{name}: the first start uses the defaults")
     result(not os.path.exists(file), f"{name}: and saves nothing")
     result(not any(l.startswith("ORIENTATION") for l in phone.log), f"{name}: nor asks Android to turn")
     get_to_know(phone, mac)
     phone.shows("streaming")
+    # What a connected Mac says, as the settings page shows it.
+    phone.known.update(RENDER_SHOWN="1920x1080@30", RENDER_SOUND="playing")
+    phone.render()
     streams = lambda: sum("STREAMING" in l for l in mac.lines)
     limits = lambda: [l.split()[1] for l in mac.lines if l.startswith("LIMIT")]
     result(limits() == ["1920x1080"], f"{name}: the phone asks for 1080p at first")
@@ -420,15 +423,22 @@ def settings():
         phone.do("key 4")
         phone.do("key 4")
 
+    # A picture that does not fit adds a preview and a way back, which moves
+    # what follows: then the places are those of the changed page.
+    layout = ["page-settings"]
+
     def choose(button):
         """On whichever leaf the button is."""
-        for leaf in (1, 2, 3):
-            if (f"page-settings-{leaf}", button) in phone.at:
+        for leaf in range(1, 13):
+            screen = f"{layout[0]}-{leaf}"
+            if (screen, button) in phone.at:
                 for _ in range(leaf - 1):
                     phone.tap("page-settings-1", "next")
-                phone.tap(f"page-settings-{leaf}", button)
+                phone.tap(screen, button)
                 for _ in range(leaf - 1):
-                    phone.tap(f"page-settings-{leaf}", "previous")
+                    phone.tap(screen, "previous")
+                if button in ("fit", "fill"):
+                    layout[0] = "page-settings" if button == "fit" else "page-settings-changed"
                 return
         result(False, f"{name}: no button '{button}'")
 
@@ -447,7 +457,8 @@ def settings():
     choose("720p")
     result(wait(lambda: limits()[-1] == "1280x720", 5), f"{name}: 720p reaches the Mac while it streams")
     phone.shows("page-settings-changed-1", save="settings-page-changed")
-    result(json.load(open(file)) == {"rotation": "landscape", "touch": False, "scaling": "fill", "resolution": "720p"}, f"{name}: all of it is saved")
+    saved = json.load(open(file))
+    result([saved[k] for k in ("rotation", "touch", "scaling", "resolution")] == ["landscape", False, "fill", "720p"], f"{name}: all of it is saved")
     phone.do("key 4")
     phone.do("key 4")
     phone.shows("streaming-fill", save="settings-fill")
@@ -513,7 +524,7 @@ def settings():
     result(not pointers(n), f"{name}: touch stays off after leaving the app")
     phone.end()
     phone = Phone(name, w=2400, h=1080)
-    result(phone.says("PhoneSettings { rotation: Landscape, touch: false, scaling: Fit, resolution: Qhd }"), f"{name}: kept over a restart")
+    result(phone.says("PhoneSettings { rotation: Landscape, touch: false, scaling: Fit, resolution: Qhd,"), f"{name}: kept over a restart")
     result(phone.says("ORIENTATION 6"), f"{name}: the rotation, too, from the start")
     phone.shows("available", 12)
     phone.tap("available", "mac")
@@ -530,9 +541,9 @@ def settings():
     # A damaged file, and values from another version.
     trusted = open(os.path.join(phone.private, "no_backup", "trusted.json")).read()
     for text, expected in [
-        ('{"rotation": "portr', "PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd }"),
-        ("\0\1\2", "PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd }"),
-        ('{"rotation": "diagonal", "touch": false, "scaling": 3}', "PhoneSettings { rotation: Auto, touch: false, scaling: Fit, resolution: FullHd }"),
+        ('{"rotation": "portr', "PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd,"),
+        ("\0\1\2", "PhoneSettings { rotation: Auto, touch: true, scaling: Fit, resolution: FullHd,"),
+        ('{"rotation": "diagonal", "touch": false, "scaling": 3}', "PhoneSettings { rotation: Auto, touch: false, scaling: Fit, resolution: FullHd,"),
     ]:
         open(file, "w").write(text)
         phone = Phone(name)
@@ -992,6 +1003,81 @@ def screen_reader():
 with socket.socket() as s:
     if s.connect_ex(("127.0.0.1", 54321)) == 0:
         sys.exit("FAIL  another program uses port 54321, for example SideScreen or an earlier test")
+def sound():
+    """The Mac's sound is asked for, played, turned down, stopped and resumed."""
+    name = "sound"
+    phone, mac = Phone(name), Mac(name)
+    get_to_know(phone, mac)
+    phone.shows("streaming")
+    phone.known.update(RENDER_SHOWN="1920x1080@30", RENDER_SOUND="playing")
+    phone.render()
+    count = lambda what: sum(what in l for l in phone.log)
+    result(mac.saw("WISHES audio=true mode=mac desktop=0x0 fps=0"), f"{name}: sound is wished for, and the Mac's choice of screen")
+    result(mac.saw("SOUND started"), f"{name}: the Mac captures")
+    result(phone.says("SOUND level 10000"), f"{name}: it is played at full volume")
+
+    def choose(button, layout="page-settings"):
+        for leaf in range(1, 13):
+            screen = f"{layout}-{leaf}"
+            if (screen, button) in phone.at:
+                for _ in range(leaf - 1):
+                    phone.tap("page-settings-1", "next")
+                phone.tap(screen, button)
+                for _ in range(leaf - 1):
+                    phone.tap(screen, "previous")
+                return
+        result(False, f"{name}: no button '{button}'")
+
+    phone.do("key 4")
+    phone.tap("menu", "open-menu")
+    phone.tap("page-menu-connected", "settings")
+    choose("quieter")
+    result(phone.says("SOUND level 8100"), f"{name}: quieter")
+    n = len(phone.log)
+    choose("mute")
+    result(wait(lambda: any(l.endswith("SOUND level 0") for l in phone.log[n:]), 5), f"{name}: muted")
+    choose("mute")  # the same button, which now says Unmute
+    result(wait(lambda: any("SOUND level 8100" in l for l in phone.log[n:]), 5), f"{name}: muted and heard again")
+    stops = sum("SOUND stopped" in l for l in mac.lines)
+    choose("audio-off")
+    result(wait(lambda: sum("SOUND stopped" in l for l in mac.lines) > stops, 5), f"{name}: off stops the capture")
+    result(wait(lambda: count("SOUND closed") == 1, 8), f"{name}: and gives the output back")
+    choose("audio-on", "page-settings-silent")
+    result(wait(lambda: count("SOUND open") == 2, 8), f"{name}: on again plays again")
+    streams = sum("STREAMING" in l for l in mac.lines)
+    choose("extend")
+    result(mac.saw("mode=extend desktop=1920x1080"), f"{name}: Extend asks for a desktop of its own")
+    result(wait(lambda: sum("STREAMING" in l for l in mac.lines) == streams + 1, 5), f"{name}: the picture starts anew")
+    choose("as-on-mac")
+    phone.do("key 4")
+    phone.do("key 4")
+
+    opened, closed = count("SOUND open"), count("SOUND closed")
+    phone.do("hide")
+    result(wait(lambda: count("SOUND closed") > closed, 5), f"{name}: quiet while the app is not on screen")
+    phone.do("show")
+    result(wait(lambda: count("SOUND open") > opened, 5), f"{name}: and back with it")
+
+    closed = count("SOUND closed")
+    mac.kill()
+    result(wait(lambda: count("SOUND closed") > closed, 8), f"{name}: the cable pulled: the output is closed")
+    mac = Mac(name)
+    result(mac.saw("SOUND started", 15), f"{name}: reconnected, the sound comes back")
+    result(wait(lambda: count("SOUND open") > opened + 1, 8), f"{name}: and is played")
+    phone.end()
+    mac.kill()
+
+    # A Mac that cannot capture: no output is opened, and it is said.
+    phone, mac = Phone(name), Mac(name, deaf=True)
+    phone.shows("available", 12)
+    phone.tap("available", "mac")
+    result(phone.says("This test Mac has no sound.", 8), f"{name}: the reason arrives")
+    time.sleep(0.5)
+    result(not phone.says("SOUND open", 0), f"{name}: nothing pretends to play")
+    phone.end()
+    mac.kill()
+
+
 shutil.rmtree(DATA, ignore_errors=True)
 open(os.path.join(OUT, "mac.txt"), "w").close()
 whole_visit("portrait", w=1080, h=2400)
@@ -1000,6 +1086,7 @@ whole_visit("small-large-text", w=720, h=1280, density=2.0, font=1.3, cutout=(0,
 pages("pages", w=1080, h=2400)
 pages("pages-large-text", w=720, h=1280, density=2.0, font=1.3)
 settings()
+sound()
 diagnostics()
 refusals()
 guidance()

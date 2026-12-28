@@ -3,6 +3,8 @@
 //! are never copied by the CPU.
 
 use crate::ffi::*;
+use crate::sound::{now_micros, Controls, Speaker};
+use sidescreen_audio::{Packet, VideoClock};
 use sidescreen_base::{bail, info, warn, Context, Result};
 use sidescreen_protocol::VideoConfig;
 use sidescreen_session::client::VideoSink;
@@ -10,7 +12,7 @@ use sidescreen_video::{mediacodec_csd, Codec};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -136,7 +138,7 @@ impl Drop for Decoder {
 }
 
 impl Decoder {
-    fn new(codec: Codec, width: u32, height: u32, annexb: &[u8], looper: *mut ALooper) -> Result<Self> {
+    fn new(codec: Codec, width: u32, height: u32, annexb: &[u8], looper: *mut ALooper, clock: Arc<Mutex<VideoClock>>) -> Result<Self> {
         let (csd0, csd1) = mediacodec_csd(codec, annexb);
         if csd0.is_empty() {
             bail!("the Mac sent no decoder parameters");
@@ -190,7 +192,7 @@ impl Decoder {
         decoder.output = Some(
             std::thread::Builder::new()
                 .name("sidescreen-video".into())
-                .spawn(move || output_loop(&codec_ptr, &stop, &failed))?,
+                .spawn(move || output_loop(&codec_ptr, &stop, &failed, &clock))?,
         );
         info!("Decoder ready: {}x{height} {}", width, codec.as_str());
         Ok(decoder)
@@ -229,13 +231,18 @@ impl Decoder {
     }
 }
 
-/// Pass every decoded picture on to the image reader right away.
-fn output_loop(codec: &CodecPtr, stop: &AtomicBool, failed: &AtomicBool) {
+/// Pass every decoded picture on to the image reader right away, and tell the
+/// sound which moment of the Mac's time is on the screen.
+fn output_loop(codec: &CodecPtr, stop: &AtomicBool, failed: &AtomicBool, clock: &Mutex<VideoClock>) {
     while !stop.load(Ordering::Acquire) {
         let mut info = AMediaCodecBufferInfo::default();
         match unsafe { AMediaCodec_dequeueOutputBuffer(codec.0, &mut info, 100_000) } {
             i if i >= 0 => {
                 unsafe { AMediaCodec_releaseOutputBuffer(codec.0, i as usize, info.size > 0) };
+                if info.size > 0 && info.presentation_time_us >= 0 {
+                    let mut clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
+                    clock.observe(info.presentation_time_us as u64, now_micros());
+                }
             }
             -3..=-1 => {} // timeout, format change, buffers changed
             e => {
@@ -255,18 +262,23 @@ pub struct Player<F: Fn(Arc<FrameSource>)> {
     /// Tells the render thread about a new picture source.
     pub on_source: F,
     decoder: Option<Decoder>,
+    /// Shared by the decoder, which sets it, and the speaker.
+    clock: Arc<Mutex<VideoClock>>,
+    speaker: Speaker,
 }
 
 impl<F: Fn(Arc<FrameSource>)> Player<F> {
-    pub fn new(looper: *mut ALooper, on_source: F) -> Self {
-        Self { looper, on_source, decoder: None }
+    pub fn new(looper: *mut ALooper, sound: Arc<Controls>, on_source: F) -> Self {
+        let clock = Arc::new(Mutex::new(VideoClock::default()));
+        let speaker = Speaker::new(crate::Looper(looper), Arc::clone(&clock), sound);
+        Self { looper, on_source, decoder: None, clock, speaker }
     }
 }
 
 impl<F: Fn(Arc<FrameSource>)> VideoSink for Player<F> {
     fn configure(&mut self, config: &VideoConfig, codec: Codec, annexb: &[u8]) -> Result<()> {
         self.decoder = None; // free the old hardware codec first
-        let decoder = Decoder::new(codec, config.width, config.height, annexb, self.looper)?;
+        let decoder = Decoder::new(codec, config.width, config.height, annexb, self.looper, Arc::clone(&self.clock))?;
         (self.on_source)(Arc::clone(&decoder.source));
         self.decoder = Some(decoder);
         Ok(())
@@ -274,5 +286,9 @@ impl<F: Fn(Arc<FrameSource>)> VideoSink for Player<F> {
 
     fn decode(&mut self, unit: &[u8], timestamp_micros: u64, keyframe: bool) -> Result<()> {
         self.decoder.as_ref().context("no decoder")?.decode(unit, timestamp_micros, keyframe)
+    }
+
+    fn sound(&mut self, packet: Packet) {
+        self.speaker.play(&packet);
     }
 }

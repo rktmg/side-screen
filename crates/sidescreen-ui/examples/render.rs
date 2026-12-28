@@ -4,9 +4,11 @@
 //!
 //! Also writes `positions.txt` with the middle of the buttons a test taps on.
 //! `RENDER_NUMBER` is the number to compare, `RENDER_MAC` the Mac's name.
-use sidescreen_core::phone::{PhoneSettings, Resolution, Rotation, Scaling};
+//! `RENDER_SHOWN` (like `1920x1080@30`) and `RENDER_SOUND=playing` say what a
+//! connected Mac shows and sends.
+use sidescreen_core::phone::{Change, PhoneSettings, Resolution, Rotation, Scaling, ScreenMode};
 use sidescreen_input::Placement;
-use sidescreen_ui::{About, Button, Canvas, Font, Mac, Metrics, Missing, Page, Rect, Status, Tone, TrustedMac, Ui};
+use sidescreen_ui::{About, Button, Canvas, Font, Mac, Metrics, Missing, Page, Rect, Shown, Sound, Status, Tone, TrustedMac, Ui};
 use std::time::{Duration, Instant};
 
 const VIDEO: (u32, u32) = (1920, 1080);
@@ -43,6 +45,16 @@ fn main() {
     let key = env("RENDER_KEY", "1a2b3c4d");
     let since = Some(env("RENDER_SINCE", "25 Dec 2026")).filter(|s| !s.is_empty());
 
+    let shown = std::env::var("RENDER_SHOWN").ok().and_then(|s| {
+        let (size, fps) = s.split_once('@')?;
+        let (w, h) = size.split_once('x')?;
+        Some(Shown { extended: false, width: w.parse().ok()?, height: h.parse().ok()?, fps: fps.parse().ok()?, note: String::new() })
+    });
+    let sound = match env("RENDER_SOUND", "").as_str() {
+        "playing" => Sound::Playing,
+        _ => Sound::Unknown,
+    };
+
     let mut positions = String::new();
     let mut save = |file: &str, setup: &dyn Fn(&mut Ui)| {
         let mut ui = Ui::new();
@@ -50,6 +62,7 @@ fn main() {
         ui.set_metrics(metrics);
         ui.set_font(&mut fonts.borrow_mut());
         ui.set_about(about.clone());
+        ui.set_live(shown.clone(), sound.clone());
         setup(&mut ui);
         for (label, button) in [
             ("mac", Button::Mac([1; 32])),
@@ -79,6 +92,14 @@ fn main() {
             ("fit", Button::Scaling(Scaling::Fit)),
             ("fill", Button::Scaling(Scaling::Fill)),
             ("home", Button::Home),
+            ("extend", Button::Change(Change::Mode(ScreenMode::Extend))),
+            ("as-on-mac", Button::Change(Change::Mode(ScreenMode::Mac))),
+            ("audio-on", Button::Change(Change::Audio(true))),
+            ("audio-off", Button::Change(Change::Audio(false))),
+            ("quieter", Button::Change(Change::Volume(-10))),
+            ("mute", Button::Change(Change::Muted(true))),
+            ("unmute", Button::Change(Change::Muted(false))),
+            ("reset-all", Button::Change(Change::ResetAll)),
             ("up", Button::Up),
             ("next", Button::NextLeaf),
             ("previous", Button::PreviousLeaf),
@@ -92,6 +113,7 @@ fn main() {
         let mut out = format!("P6 {w} {h} 255\n").into_bytes();
         out.extend(c.pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
         std::fs::write(format!("{dir}/{file}.ppm"), out).expect("write");
+        ui.position_of(Button::NextLeaf).is_some()
     };
     let list = |ui: &mut Ui, status, trusted| {
         ui.set_macs(vec![Mac { id: [1; 32], name: name.into(), status, trusted }], Missing::Unknown);
@@ -203,13 +225,19 @@ fn main() {
     }
     // Every leaf of the settings, before and after changing all of them.
     let changed = PhoneSettings { rotation: Rotation::Landscape, touch: false, scaling: Scaling::Fill, resolution: Resolution::Hd, ..PhoneSettings::default() };
-    for (label, settings) in [("page-settings", PhoneSettings::default()), ("page-settings-changed", changed)] {
-        for leaf in 0..3 {
-            save(&format!("{label}-{}", leaf + 1), &|ui| {
+    for (label, settings) in [("page-settings", PhoneSettings::default()), ("page-settings-changed", changed), ("page-settings-silent", PhoneSettings { audio: false, ..PhoneSettings::default() })] {
+        for leaf in 0.. {
+            let more = save(&format!("{label}-{}", leaf + 1), &|ui| {
                 ui.set_settings(settings);
+                if shown.is_some() {
+                    streaming(ui); // the settings of a connected phone
+                }
                 page(ui, Page::Settings);
                 (0..leaf).for_each(|_| drop(ui.press(Button::NextLeaf)));
             });
+            if !more {
+                break;
+            }
         }
     }
     save("page-settings-not-saved", &|ui| {
