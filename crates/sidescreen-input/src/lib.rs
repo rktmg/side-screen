@@ -86,6 +86,42 @@ impl Placement {
         Ok(Self { x: 0.0, y: 0.0, w: disp_w as f32, h: disp_h as f32, part: [dx, dy, 1.0 - dx, 1.0 - dy] })
     }
 
+    /// The picture at this place and size on a screen; what lies outside the
+    /// screen is cut off.
+    fn clipped(x: f64, y: f64, w: f64, h: f64, disp_w: u32, disp_h: u32) -> Self {
+        let (left, top) = (x.max(0.0), y.max(0.0));
+        let (right, bottom) = ((x + w).min(f64::from(disp_w)), (y + h).min(f64::from(disp_h)));
+        let part = [(left - x) / w, (top - y) / h, (right - x) / w, (bottom - y) / h].map(|v| v as f32);
+        Self { x: left as f32, y: top as f32, w: (right - left) as f32, h: (bottom - top) as f32, part }
+    }
+
+    /// Where `position` percent from the middle puts something of `size` in
+    /// `room`: -100 at the start, 100 at the end.
+    fn offset(room: u32, size: f64, position: i16) -> f64 {
+        ((f64::from(room) - size) / 2.0 * (1.0 + f64::from(position.clamp(-100, 100)) / 100.0)).floor()
+    }
+
+    /// One pixel of the picture on one pixel of the screen, in the middle.
+    pub fn one_to_one(stream_w: u32, stream_h: u32, disp_w: u32, disp_h: u32) -> Result<Self, InputError> {
+        fit_viewport(stream_w, stream_h, disp_w, disp_h)?; // no empty sizes
+        let (w, h) = (f64::from(stream_w), f64::from(stream_h));
+        Ok(Self::clipped(Self::offset(disp_w, w, 0), Self::offset(disp_h, h, 0), w, h, disp_w, disp_h))
+    }
+
+    /// `zoom` percent of the size that fits, or of the whole screen if the
+    /// picture may be `stretch`ed; moved by `across` and `down`, see
+    /// [`offset`](Self::offset).
+    pub fn custom(
+        (zoom, across, down, stretch): (u16, i16, i16, bool),
+        stream_w: u32, stream_h: u32, disp_w: u32, disp_h: u32,
+    ) -> Result<Self, InputError> {
+        let (_, _, fit_w, fit_h) = fit_viewport(stream_w, stream_h, disp_w, disp_h)?;
+        let (base_w, base_h) = if stretch { (disp_w, disp_h) } else { (fit_w, fit_h) };
+        let zoom = f64::from(zoom.clamp(25, 400)) / 100.0;
+        let (w, h) = ((f64::from(base_w) * zoom).max(1.0), (f64::from(base_h) * zoom).max(1.0));
+        Ok(Self::clipped(Self::offset(disp_w, w, across), Self::offset(disp_h, h, down), w, h, disp_w, disp_h))
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
@@ -393,5 +429,60 @@ mod tests {
         assert_eq!(android_to_macos_vk(117), Some(0x37));
         assert_eq!(android_to_macos_vk(66), Some(0x24));
         assert_eq!(android_to_macos_vk(9999), None);
+    }
+}
+
+#[cfg(test)]
+mod arrange_tests {
+    use super::*;
+
+    fn close(a: (f32, f32), b: (f32, f32)) -> bool {
+        (a.0 - b.0).abs() < 0.002 && (a.1 - b.1).abs() < 0.002
+    }
+
+    #[test]
+    fn one_to_one_shows_the_middle_of_a_large_picture_and_all_of_a_small_one() {
+        let large = Placement::one_to_one(2560, 1440, 1280, 720).unwrap();
+        assert_eq!((large.x, large.y, large.w, large.h, large.part), (0.0, 0.0, 1280.0, 720.0, [0.25, 0.25, 0.75, 0.75]));
+        assert!(close(large.to_picture(0.0, 0.0), (0.25, 0.25)));
+        let small = Placement::one_to_one(640, 360, 1280, 720).unwrap();
+        assert_eq!((small.x, small.y, small.w, small.h, small.part), (320.0, 180.0, 640.0, 360.0, [0.0, 0.0, 1.0, 1.0]));
+        assert!(close(small.to_picture(640.0, 360.0), (0.5, 0.5)));
+        assert!(!small.contains(10.0, 10.0));
+        assert!(Placement::one_to_one(0, 1, 1, 1).is_err());
+    }
+
+    #[test]
+    fn a_custom_picture_is_touched_where_it_is_seen() {
+        let at = |zoom, across, down, stretch| Placement::custom((zoom, across, down, stretch), 1600, 900, 1000, 1000).unwrap();
+        // As Fit.
+        assert_eq!(at(100, 0, 0, false), Placement::new(false, 1600, 900, 1000, 1000).unwrap());
+        // Moved to the bottom: the finger in the middle of it is the middle.
+        let low = at(100, 0, 100, false);
+        assert_eq!((low.y + low.h).round(), 1000.0);
+        assert!(close(low.to_picture(500.0, low.y + low.h / 2.0), (0.5, 0.5)));
+        // Twice as large and all to the right: its right half is seen.
+        let right = at(200, 100, 0, false);
+        assert!(close((right.part[0], right.part[2]), (0.5, 1.0)));
+        assert!(close(right.to_picture(1000.0, 500.0), (1.0, 0.5)));
+        // Stretched: every corner of the screen is a corner of the picture.
+        let all = at(100, 0, 0, true);
+        assert!(close(all.to_picture(0.0, 0.0), (0.0, 0.0)) && close(all.to_picture(1000.0, 1000.0), (1.0, 1.0)));
+    }
+
+    #[test]
+    fn no_choice_moves_the_picture_off_the_screen() {
+        for zoom in [0, 25, 100, 400, u16::MAX] {
+            for across in [i16::MIN, -100, 0, 100, i16::MAX] {
+                for stretch in [false, true] {
+                    for screen in [(1080, 2340), (2340, 1080), (320, 240)] {
+                        let p = Placement::custom((zoom, across, across, stretch), 1920, 1080, screen.0, screen.1).unwrap();
+                        assert!(p.w >= 1.0 && p.h >= 1.0, "{p:?}");
+                        assert!(p.x >= 0.0 && p.y >= 0.0 && p.x + p.w <= screen.0 as f32 + 0.5 && p.y + p.h <= screen.1 as f32 + 0.5);
+                        assert!(p.part[0] < p.part[2] && p.part[1] < p.part[3] && p.part.iter().all(|v| (-0.001..=1.001).contains(v)));
+                    }
+                }
+            }
+        }
     }
 }

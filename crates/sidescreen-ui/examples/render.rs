@@ -202,7 +202,7 @@ fn main() {
         });
     }
     // Every leaf of the settings, before and after changing all of them.
-    let changed = PhoneSettings { rotation: Rotation::Landscape, touch: false, scaling: Scaling::Fill, resolution: Resolution::Hd };
+    let changed = PhoneSettings { rotation: Rotation::Landscape, touch: false, scaling: Scaling::Fill, resolution: Resolution::Hd, ..PhoneSettings::default() };
     for (label, settings) in [("page-settings", PhoneSettings::default()), ("page-settings-changed", changed)] {
         for leaf in 0..3 {
             save(&format!("{label}-{}", leaf + 1), &|ui| {

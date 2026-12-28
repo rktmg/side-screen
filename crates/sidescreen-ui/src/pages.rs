@@ -7,7 +7,8 @@
 use crate::canvas::Rect;
 use crate::layout::{Area, TOUCH_TARGET};
 use crate::{Button, Font, MacId, Missing, Status, Tone, Ui};
-use sidescreen_core::phone::{Resolution, Rotation, Scaling};
+use sidescreen_core::phone::{is_supported_size, Change, PhoneSettings, Resolution, Rotation, Scaling, ScreenMode};
+use sidescreen_input::Placement;
 
 /// The menu and what it leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,6 +66,33 @@ pub struct Diagnostics {
     pub last_connection: Option<String>,
 }
 
+/// What the Mac says that it shows.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Shown {
+    pub extended: bool,
+    /// The size of that screen.
+    pub width: u32,
+    pub height: u32,
+    /// Pictures per second at most.
+    pub fps: u16,
+    /// Why something that was asked for is not so.
+    pub note: String,
+}
+
+/// What is known about the Mac's sound.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Sound {
+    /// Not connected, so nothing is known.
+    #[default]
+    Unknown,
+    /// Asked for, not heard yet.
+    Waiting,
+    /// It is being played now.
+    Playing,
+    /// Why it cannot be.
+    Failed(String),
+}
+
 /// One part of a page.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Item {
@@ -78,8 +106,30 @@ pub(crate) enum Item {
     Link { button: Button, title: &'static str, note: String },
     Mac { id: MacId, name: String, lines: Vec<String> },
     /// One of several; `true` marks the one in use.
-    Choice { title: &'static str, note: &'static str, options: Vec<(Button, &'static str, bool)> },
+    Choice { title: &'static str, note: String, options: Vec<(Button, &'static str, bool)> },
+    /// Where the picture will be on the phone's screen: the screen's width by
+    /// height, and the picture in parts of it (left, top, width, height).
+    Preview { screen: (f32, f32), picture: [f32; 4] },
+    /// A level from 0 to 100 that a finger can drag.
+    Slider { title: &'static str, percent: u8 },
 }
+
+/// Buttons beside each other in a choice.
+pub(crate) fn columns(options: usize) -> usize {
+    match options {
+        0..=3 => options.max(1),
+        4 => 2,
+        _ => 3,
+    }
+}
+
+/// Height of the buttons of a choice, in dp.
+fn choice_height(options: usize) -> f32 {
+    let rows = options.div_ceil(columns(options)) as f32;
+    rows * TOUCH_TARGET + (rows - 1.0).max(0.0) * 4.0
+}
+
+const PREVIEW: f32 = 120.0;
 
 /// Sizes in dp at normal text size.
 pub(crate) const TEXT: f32 = 17.0;
@@ -195,11 +245,14 @@ impl PageLayout {
                 }
                 Item::Link { .. } => (rect, vec![rect]),
                 Item::Choice { options, .. } => {
-                    let n = options.len() as f32;
-                    let bw = inner / n;
-                    let top = y + heights[i] - TOUCH_TARGET;
-                    let buttons = (0..options.len()).map(|b| px(left + b as f32 * bw, top, bw, TOUCH_TARGET)).collect();
-                    (px(left, y, inner, heights[i] - TOUCH_TARGET - 8.0), buttons)
+                    let across = columns(options.len());
+                    let bw = inner / across as f32;
+                    let grid = choice_height(options.len());
+                    let top = y + heights[i] - grid;
+                    let buttons = (0..options.len())
+                        .map(|b| px(left + (b % across) as f32 * bw, top + (b / across) as f32 * (TOUCH_TARGET + 4.0), bw, TOUCH_TARGET))
+                        .collect();
+                    (px(left, y, inner, heights[i] - grid - 8.0), buttons)
                 }
                 _ => (rect, Vec::new()),
             };
@@ -283,7 +336,9 @@ impl Item {
             }
             Item::Link { .. } if is_wide(width) => TOUCH_TARGET,
             Item::Link { .. } => 48.0 * f + 14.0,
-            Item::Choice { note, .. } => 28.0 * f + lines(note, width) + 8.0 + TOUCH_TARGET,
+            Item::Choice { note, options, .. } => 28.0 * f + lines(note, width) + 8.0 + choice_height(options.len()),
+            Item::Preview { .. } => PREVIEW,
+            Item::Slider { .. } => 28.0 * f + TOUCH_TARGET,
             Item::Mac { lines, .. } => (28.0 + 22.0 * lines.len() as f32) * f + 24.0,
         }
     }
@@ -297,6 +352,8 @@ impl Item {
             Item::Link { title, note, .. } => format!("{title}, {note}, button"),
             Item::Mac { name, lines, .. } => format!("{name}, {}", lines.join(", ")),
             Item::Choice { title, note, .. } => format!("{title}. {note}"),
+            Item::Preview { .. } => "Preview of the picture on this phone".into(),
+            Item::Slider { title, percent } => format!("{title}, {percent} percent"),
         }
     }
 
@@ -381,41 +438,7 @@ impl Ui {
                     out.extend(body.iter().map(|t| text(t)));
                 }
             }
-            Page::Settings => {
-                let s = self.settings;
-                let rotation = |r| (Button::Rotation(r), match r {
-                    Rotation::Auto => "Auto",
-                    Rotation::Portrait => "Portrait",
-                    Rotation::Landscape => "Landscape",
-                }, s.rotation == r);
-                out.push(Item::Choice {
-                    title: "Resolution",
-                    note: if self.connected && !self.host_limits {
-                        "Update SideScreen on the Mac to choose this. The picture is 1080p."
-                    } else {
-                        "Higher is sharper, lower is smoother. Never more than the Mac's own screen has."
-                    },
-                    options: Resolution::ALL.map(|r| (Button::Resolution(r), r.name(), s.resolution == r)).into(),
-                });
-                out.push(Item::Choice {
-                    title: "Screen rotation",
-                    note: "Auto follows the way you hold this phone.",
-                    options: [Rotation::Auto, Rotation::Portrait, Rotation::Landscape].map(rotation).into(),
-                });
-                out.push(Item::Choice {
-                    title: "Touch controls the Mac",
-                    note: "When off, the picture goes on, but touches and pointers on it do nothing. A keyboard still works.",
-                    options: vec![(Button::TouchInput(true), "On", s.touch), (Button::TouchInput(false), "Off", !s.touch)],
-                });
-                out.push(Item::Choice {
-                    title: "Picture size",
-                    note: "Fit shows all of the Mac's screen. Fill leaves no black bars, but cuts off edges.",
-                    options: vec![
-                        (Button::Scaling(Scaling::Fit), "Fit", s.scaling == Scaling::Fit),
-                        (Button::Scaling(Scaling::Fill), "Fill", s.scaling == Scaling::Fill),
-                    ],
-                });
-            }
+            Page::Settings => self.settings_page(&mut out),
             Page::Diagnostics => out.extend(self.diagnosis()),
             Page::About => {
                 let about = &self.about;
@@ -437,6 +460,187 @@ impl Ui {
 }
 
 impl Ui {
+    /// Display mode, resolution, frame rate, picture size, rotation, touch,
+    /// sound and the rest, in this order.
+    fn settings_page(&self, out: &mut Vec<Item>) {
+        let s = self.settings;
+        let set = |change: Change, name: &'static str| (Button::Change(change), name, s.with(change) == s);
+        // A step, which is never shown as chosen.
+        let step = |change: Change, name: &'static str| (Button::Change(change), name, false);
+        let choice = |title, note: String, options| Item::Choice { title, note, options };
+        let shown = self.shown.as_ref().filter(|_| self.connected);
+
+        let now = match shown {
+            Some(d) if d.extended => " Now: a desktop of its own.",
+            Some(_) => " Now: a copy of a screen of the Mac.",
+            None => "",
+        };
+        out.push(choice(
+            "Display mode",
+            format!("Extend adds a second desktop to the Mac. Mirror shows what its screen shows.{now}"),
+            ScreenMode::ALL.map(|m| set(Change::Mode(m), m.name())).into(),
+        ));
+
+        let (w, h) = s.size(self.screen_size());
+        let mut note = match s.resolution {
+            Resolution::Native => format!("This phone's screen: {w} × {h}."),
+            _ => format!("Asks for {w} × {h}."),
+        };
+        if let Some(d) = shown {
+            note.push_str(&format!(" The Mac shows {} × {}.", d.width, d.height));
+            if !d.note.is_empty() {
+                note.push(' ');
+                note.push_str(&d.note);
+            }
+        }
+        if self.connected && !self.host_limits {
+            note.push_str(" Update SideScreen on the Mac to choose this.");
+        }
+        if s.mode != ScreenMode::Extend {
+            note.push_str(" Without Extend, never more than the Mac's screen has.");
+        }
+        // 4K only where something has that many pixels.
+        let has_4k = self.screen_size().0.max(self.screen_size().1) >= 3840
+            || shown.is_some_and(|d| d.width.max(d.height) >= 3840)
+            || s.resolution == Resolution::Uhd;
+        let options = Resolution::ALL.into_iter().filter(|r| *r != Resolution::Uhd || has_4k);
+        out.push(choice("Resolution", note, options.map(|r| (Button::Resolution(r), r.name(), s.resolution == r)).collect()));
+        if s.resolution == Resolution::Custom {
+            let note = |name: &str, value: u32| {
+                let support = if is_supported_size(s.custom) {
+                    "Supported."
+                } else {
+                    "Not supported: 1080p is used. The longer side is 640 to 3840, the shorter 360 to 2160."
+                };
+                format!("{name}: {value}. {support}")
+            };
+            for (title, value, change) in [
+                ("Custom width", s.custom.0, Change::Width as fn(i32) -> Change),
+                ("Custom height", s.custom.1, Change::Height as fn(i32) -> Change),
+            ] {
+                let options = [(-100, "−100"), (-10, "−10"), (-2, "−2"), (100, "+100"), (10, "+10"), (2, "+2")];
+                out.push(choice(title, note(title, value), options.map(|(by, name)| step(change(by), name)).into()));
+            }
+        }
+
+        let now = shown.map_or(String::new(), |d| format!(" Now: at most {}.", d.fps));
+        out.push(choice(
+            "Frame rate",
+            format!("Pictures per second, at most.{now}"),
+            vec![set(Change::Fps(0), "As on Mac"), set(Change::Fps(30), "30"), set(Change::Fps(60), "60")],
+        ));
+
+        let how = match s.scaling {
+            Scaling::Fit => "All of the Mac's screen, with black bars where the shapes differ.",
+            Scaling::Fill => "No black bars; the edges are cut off.",
+            Scaling::Native => "One pixel of the picture on one pixel of the phone.",
+            Scaling::Custom => "Your own size and place.",
+        };
+        out.push(choice("Picture size", how.into(), Scaling::ALL.map(|c| (Button::Scaling(c), c.name(), s.scaling == c)).into()));
+        if s.scaling != Scaling::Fit {
+            out.push(self.preview());
+        }
+        if s.scaling == Scaling::Custom {
+            let p = s.picture;
+            out.push(choice(
+                "Zoom",
+                format!("{}% of the size that fits.", p.zoom),
+                [(-25, "−25"), (-5, "−5"), (5, "+5"), (25, "+25")].map(|(by, n)| step(Change::Zoom(by), n)).into(),
+            ));
+            out.push(choice(
+                "Position",
+                format!("Across {}, down {}. 0 is the middle.", p.across, p.down),
+                vec![
+                    step(Change::Across(-10), "Left"),
+                    step(Change::Down(-10), "Up"),
+                    step(Change::Across(10), "Right"),
+                    step(Change::Down(10), "Down"),
+                    step(Change::Center, "Center"),
+                ],
+            ));
+            out.push(choice(
+                "Shape",
+                "Keep the picture's shape, or stretch it to the phone's.".into(),
+                vec![set(Change::Stretch(false), "Keep"), set(Change::Stretch(true), "Stretch")],
+            ));
+        }
+        if s.scaling != Scaling::Fit {
+            out.push(choice("Reset picture", "Back to Fit.".into(), vec![step(Change::ResetPicture, "Reset picture")]));
+        }
+
+        let rotation = |r| {
+            let name = match r {
+                Rotation::Auto => "Auto",
+                Rotation::Portrait => "Portrait",
+                Rotation::Landscape => "Landscape",
+            };
+            (Button::Rotation(r), name, s.rotation == r)
+        };
+        out.push(choice(
+            "Screen rotation",
+            "Auto follows the way you hold this phone.".into(),
+            [Rotation::Auto, Rotation::Portrait, Rotation::Landscape].map(rotation).into(),
+        ));
+        out.push(choice(
+            "Touch controls the Mac",
+            "When off, the picture goes on, but touches and pointers on it do nothing. A keyboard still works.".into(),
+            vec![(Button::TouchInput(true), "On", s.touch), (Button::TouchInput(false), "Off", !s.touch)],
+        ));
+
+        out.push(choice(
+            "Audio",
+            format!("The sound of the Mac on this phone. {}", self.sound_text()),
+            vec![set(Change::Audio(true), "On"), set(Change::Audio(false), "Off")],
+        ));
+        if s.audio {
+            out.push(Item::Slider { title: "Volume", percent: s.volume });
+            out.push(choice(
+                "Volume steps",
+                "On top of this phone's media volume.".into(),
+                vec![
+                    step(Change::Volume(-10), "Quieter"),
+                    (Button::Change(Change::Muted(!s.muted)), if s.muted { "Unmute" } else { "Mute" }, s.muted),
+                    step(Change::Volume(10), "Louder"),
+                ],
+            ));
+        }
+
+        out.push(Item::Heading("Advanced"));
+        out.push(choice(
+            "All settings",
+            "Forget every choice on this page. Trusted Macs stay.".into(),
+            vec![(Button::Change(Change::ResetAll), "Reset to default", s == PhoneSettings::default())],
+        ));
+    }
+
+    /// The sound in one sentence. "Audio active" only while it is heard.
+    fn sound_text(&self) -> String {
+        let s = self.settings;
+        match &self.sound {
+            _ if !s.audio => "Audio off.".into(),
+            _ if !self.connected => "Connect to hear it.".into(),
+            Sound::Failed(why) => format!("Audio unavailable. {why}"),
+            Sound::Playing if s.muted || s.volume == 0 => "Audio muted.".into(),
+            Sound::Playing => "Audio active.".into(),
+            Sound::Unknown | Sound::Waiting => "Waiting for the Mac's sound.".into(),
+        }
+    }
+
+    /// The phone's screen as the picture sees it.
+    fn screen_size(&self) -> (u32, u32) {
+        (self.size.0.max(1.0) as u32, self.size.1.max(1.0) as u32)
+    }
+
+    fn preview(&self) -> Item {
+        let s = self.settings;
+        let screen = self.screen_size();
+        let stream = self.video.map_or_else(|| s.size(screen), |(_, size)| size);
+        let picture = arrange(s, stream, screen).map_or([0.0, 0.0, 1.0, 1.0], |p| {
+            [p.x / screen.0 as f32, p.y / screen.1 as f32, p.w / screen.0 as f32, p.h / screen.1 as f32]
+        });
+        Item::Preview { screen: (screen.0 as f32, screen.1 as f32), picture }
+    }
+
     /// Only what is known; nothing is estimated.
     fn diagnosis(&self) -> Vec<Item> {
         let d = &self.diagnostics;
@@ -477,6 +681,18 @@ impl Ui {
 }
 
 pub(crate) const USB_ONLY: &str = "SideScreen uses USB only. Wi-Fi and network connections are not supported.";
+
+/// Where a picture of size `stream` goes on a screen of size `screen`.
+pub fn arrange(s: PhoneSettings, stream: (u32, u32), screen: (u32, u32)) -> Option<Placement> {
+    let ((w, h), (sw, sh), p) = (stream, screen, s.picture);
+    match s.scaling {
+        Scaling::Fit => Placement::new(false, w, h, sw, sh),
+        Scaling::Fill => Placement::new(true, w, h, sw, sh),
+        Scaling::Native => Placement::one_to_one(w, h, sw, sh),
+        Scaling::Custom => Placement::custom((p.zoom, p.across, p.down, p.stretch), w, h, sw, sh),
+    }
+    .ok()
+}
 
 const HELP: [(&str, &[&str]); 9] = [
     ("USB only", &[USB_ONLY]),

@@ -18,11 +18,11 @@ mod pages;
 pub use canvas::{rgb, Align, Canvas, Color, Rect};
 pub use font::Font;
 pub use layout::Metrics;
-pub use pages::{About, Diagnostics, Page, TrustedMac};
+pub use pages::{arrange, About, Diagnostics, Page, Shown, Sound, TrustedMac};
 
-use layout::{Area, CardLayout, DevicesLayout, StreamLayout};
+use layout::{Area, CardLayout, DevicesLayout, StreamLayout, TOUCH_TARGET};
 use pages::{Item, PageLayout, Widths};
-use sidescreen_core::phone::{PhoneSettings, Resolution, Rotation, Scaling};
+use sidescreen_core::phone::{Change, PhoneSettings, Resolution, Rotation, Scaling};
 use std::time::{Duration, Instant};
 
 /// How long the name of the Mac stays on top of the video.
@@ -94,6 +94,8 @@ pub enum Button {
     TouchInput(bool),
     Scaling(Scaling),
     Resolution(Resolution),
+    /// Any other change on the page of settings.
+    Change(Change),
     /// Turn to another leaf of a page.
     NextLeaf,
     PreviousLeaf,
@@ -185,6 +187,10 @@ pub struct Ui {
     trusted: Vec<TrustedMac>,
     about: About,
     settings: PhoneSettings,
+    shown: Option<Shown>,
+    sound: Sound,
+    /// A finger drags the volume.
+    dragging: bool,
     diagnostics: Diagnostics,
     /// Which leaf of the page is shown.
     leaf: usize,
@@ -236,6 +242,9 @@ impl Ui {
             trusted: Vec::new(),
             about: About::default(),
             settings: PhoneSettings::default(),
+            shown: None,
+            sound: Sound::default(),
+            dragging: false,
             diagnostics: Diagnostics::default(),
             leaf: 0,
             swipe: None,
@@ -360,6 +369,19 @@ impl Ui {
         if self.host_limits != limits {
             self.host_limits = limits;
             self.dirty = true;
+        }
+    }
+
+    /// What the Mac says that it shows, and how its sound is.
+    pub fn set_live(&mut self, shown: Option<Shown>, sound: Sound) {
+        if (&self.shown, &self.sound) != (&shown, &sound) {
+            if let Sound::Failed(_) = &sound {
+                if self.sound != sound {
+                    self.announcement = Some("Audio unavailable".into());
+                }
+            }
+            (self.shown, self.sound) = (shown, sound);
+            self.dirty |= matches!(self.screen, Screen::Page(Page::Settings));
         }
     }
 
@@ -605,6 +627,9 @@ impl Ui {
     /// Handle a touch on the app's own controls. Buttons act on release, and
     /// only if the finger is still on them.
     pub fn touch(&mut self, phase: Touch, x: f32, y: f32) -> Option<Action> {
+        if let Some(action) = self.drag_volume(phase, x, y) {
+            return action;
+        }
         let over = self.button_at(x, y);
         match phase {
             Touch::Down => {
@@ -647,6 +672,33 @@ impl Ui {
         }
     }
 
+    /// The volume follows a finger that starts on its bar. `Some` if the
+    /// touch belongs to it.
+    fn drag_volume(&mut self, phase: Touch, x: f32, y: f32) -> Option<Option<Action>> {
+        if phase == Touch::Down {
+            self.dragging = self.slider().is_some_and(|r| r.contains(x, y));
+        }
+        if !self.dragging {
+            return None;
+        }
+        if matches!(phase, Touch::Up | Touch::Cancel) {
+            self.dragging = false;
+        }
+        let Some(bar) = self.slider().filter(|_| phase != Touch::Cancel) else { return Some(None) };
+        let percent = (((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u8;
+        Some(self.choose(self.settings.with(Change::SetVolume(percent))))
+    }
+
+    /// Where the volume's bar is, if it is on the screen.
+    pub fn slider(&self) -> Option<Rect> {
+        let Screen::Page(page @ Page::Settings) = self.screen else { return None };
+        let (items, l) = self.page_layout(page);
+        let place = l.places.iter().find(|p| matches!(items[p.item], Item::Slider { .. }))?;
+        let r = place.rect;
+        let h = TOUCH_TARGET * l.scale;
+        Some(Rect::new(r.x, r.y + r.h - h, r.w, h))
+    }
+
     /// Activate a control (also used for hardware keyboards).
     pub fn press(&mut self, button: Button) -> Option<Action> {
         self.dirty = true;
@@ -674,6 +726,7 @@ impl Ui {
             (Button::TouchInput(touch), Screen::Page(Page::Settings)) => self.choose(PhoneSettings { touch, ..self.settings }),
             (Button::Scaling(scaling), Screen::Page(Page::Settings)) => self.choose(PhoneSettings { scaling, ..self.settings }),
             (Button::Resolution(resolution), Screen::Page(Page::Settings)) => self.choose(PhoneSettings { resolution, ..self.settings }),
+            (Button::Change(change), Screen::Page(Page::Settings)) => self.choose(self.settings.with(change)),
             (Button::NextLeaf, Screen::Page(_)) => {
                 self.turn(1);
                 None
@@ -1026,7 +1079,7 @@ impl Button {
             Button::Dismiss => "Dismiss this message, button".into(),
             Button::Open(page) => format!("{}, button", page.title()),
             Button::Home => "Home, button".into(),
-            Button::Rotation(_) | Button::TouchInput(_) | Button::Scaling(_) | Button::Resolution(_) => "button".into(),
+            Button::Rotation(_) | Button::TouchInput(_) | Button::Scaling(_) | Button::Resolution(_) | Button::Change(_) => "button".into(),
             Button::Up => "Back, button".into(),
             Button::NextLeaf => "Next page, button".into(),
             Button::PreviousLeaf => "Previous page, button".into(),
@@ -1062,7 +1115,7 @@ fn status_text(mac: &Mac) -> (bool, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layout::TOUCH_TARGET;
+    use sidescreen_core::phone::ScreenMode;
 
     /// Everything `show_devices` is called with, at its longest.
     pub(crate) const MESSAGES: [&str; 12] = [
@@ -1600,20 +1653,22 @@ mod tests {
     fn settings_show_what_is_used_and_report_every_change() {
         let mut u = phone();
         u.go_to(Screen::Page(Page::Settings));
+        let text = read(&mut u, Page::Settings);
         for label in ["Screen rotation: Auto, selected, button", "Screen rotation: Portrait, button", "Touch controls the Mac: On, selected, button", "Picture size: Fit, selected, button"] {
-            assert!(u.nodes().iter().any(|n| n.label == label), "{label:?} is missing in {:?}", u.nodes());
+            assert!(text.lines().any(|l| l == label), "{label:?} is missing in {text}");
         }
         let start = PhoneSettings::default();
-        assert_eq!(tap(&mut u, Button::Rotation(Rotation::Auto)), None, "nothing changes");
+        assert_eq!(tap_setting(&mut u, Button::Rotation(Rotation::Auto)), None, "nothing changes");
         let portrait = PhoneSettings { rotation: Rotation::Portrait, ..start };
-        assert_eq!(tap(&mut u, Button::Rotation(Rotation::Portrait)), Some(Action::Set(portrait)));
-        assert!(says(&u, "Screen rotation: Portrait, selected") && !says(&u, "Auto, selected"));
-        assert_eq!(tap(&mut u, Button::TouchInput(false)), Some(Action::Set(PhoneSettings { touch: false, ..portrait })));
-        let all = PhoneSettings { rotation: Rotation::Portrait, touch: false, scaling: Scaling::Fill, resolution: Resolution::FullHd };
-        assert_eq!(tap(&mut u, Button::Scaling(Scaling::Fill)), Some(Action::Set(all)));
+        assert_eq!(tap_setting(&mut u, Button::Rotation(Rotation::Portrait)), Some(Action::Set(portrait)));
+        let text = read(&mut u, Page::Settings);
+        assert!(text.contains("Screen rotation: Portrait, selected") && !text.contains("Screen rotation: Auto, selected"));
+        assert_eq!(tap_setting(&mut u, Button::TouchInput(false)), Some(Action::Set(PhoneSettings { touch: false, ..portrait })));
+        let all = PhoneSettings { rotation: Rotation::Portrait, touch: false, scaling: Scaling::Fill, ..start };
+        assert_eq!(tap_setting(&mut u, Button::Scaling(Scaling::Fill)), Some(Action::Set(all)));
         for resolution in [Resolution::Qhd, Resolution::Hd, Resolution::FullHd] {
-            assert_eq!(tap(&mut u, Button::Resolution(resolution)), Some(Action::Set(PhoneSettings { resolution, ..all })));
-            assert!(says(&u, &format!("Resolution: {}, selected", resolution.name())));
+            assert_eq!(tap_setting(&mut u, Button::Resolution(resolution)), Some(Action::Set(PhoneSettings { resolution, ..all })));
+            assert!(read(&mut u, Page::Settings).contains(&format!("Resolution: {}, selected", resolution.name())));
         }
         u.back();
         assert!(says(&u, "Settings, Touch is off, button"));
@@ -1628,15 +1683,104 @@ mod tests {
         // An older Mac app does not know the choice, and the phone says so.
         let mut u = streaming((1080.0, 2400.0), Metrics { density: 2.625, ..Metrics::default() });
         u.go_to(Screen::Page(Page::Settings));
-        assert!(!says(&u, "Update SideScreen on the Mac"));
+        assert!(!read(&mut u, Page::Settings).contains("Update SideScreen on the Mac"));
         u.set_host_limits(false);
-        assert!(says(&u, "Update SideScreen on the Mac"));
+        assert!(read(&mut u, Page::Settings).contains("Update SideScreen on the Mac"));
         // Loaded settings are shown, not reported as a change.
         let mut u = phone();
         u.set_settings(all);
         u.go_to(Screen::Page(Page::Settings));
-        assert!(says(&u, "Fill, selected") && says(&u, "Off, selected"));
+        let text = read(&mut u, Page::Settings);
+        assert!(text.contains("Picture size: Fill, selected") && text.contains("Touch controls the Mac: Off, selected"));
     }
+
+    /// Turn to the leaf of the settings that has this button, and tap it.
+    fn tap_setting(u: &mut Ui, b: Button) -> Option<Action> {
+        while u.position_of(Button::PreviousLeaf).is_some() {
+            u.press(Button::PreviousLeaf);
+        }
+        while u.position_of(b).is_none() && u.position_of(Button::NextLeaf).is_some() {
+            u.press(Button::NextLeaf);
+        }
+        tap(u, b)
+    }
+
+    #[test]
+    fn every_new_setting_can_be_reached_and_changed() {
+        for (size, metrics) in [((1080.0, 2400.0), 2.625), ((720.0, 1280.0), 2.0), ((1280.0, 720.0), 2.0), ((2560.0, 1600.0), 2.0)].map(|(s, d)| (s, Metrics { density: d, ..Metrics::default() })) {
+            let mut u = sized(size, metrics);
+            u.go_to(Screen::Page(Page::Settings));
+            let mut expected = PhoneSettings::default();
+            for change in [
+                Change::Mode(ScreenMode::Extend),
+                Change::Resolution(Resolution::Custom),
+                Change::Width(-100),
+                Change::Height(10),
+                Change::Fps(30),
+                Change::Scaling(Scaling::Custom),
+                Change::Zoom(25),
+                Change::Across(10),
+                Change::Down(-10),
+                Change::Stretch(true),
+                Change::Volume(-10),
+                Change::Muted(true),
+                Change::Audio(false),
+                Change::ResetAll,
+            ] {
+                let button = match change {
+                    Change::Resolution(r) => Button::Resolution(r),
+                    Change::Scaling(c) => Button::Scaling(c),
+                    other => Button::Change(other),
+                };
+                expected = expected.with(change);
+                assert_eq!(tap_setting(&mut u, button), Some(Action::Set(expected)), "{change:?} on {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn audio_is_only_called_active_while_it_is_heard() {
+        let mut u = streaming((1080.0, 2400.0), Metrics { density: 2.625, ..Metrics::default() });
+        u.go_to(Screen::Page(Page::Settings));
+        for (sound, said) in [
+            (Sound::Unknown, "Waiting for the Mac's sound."),
+            (Sound::Waiting, "Waiting for the Mac's sound."),
+            (Sound::Failed("No output.".into()), "Audio unavailable. No output."),
+            (Sound::Playing, "Audio active."),
+        ] {
+            u.set_live(None, sound);
+            let text = read(&mut u, Page::Settings);
+            assert!(text.contains(said), "{said:?} in {text}");
+            assert_eq!(text.contains("Audio active"), said == "Audio active.");
+        }
+        u.set_settings(PhoneSettings { muted: true, ..PhoneSettings::default() });
+        assert!(read(&mut u, Page::Settings).contains("Audio muted."));
+        u.set_live(None, Sound::Failed("Gone.".into()));
+        assert!(read(&mut u, Page::Settings).contains("Audio unavailable"), "muted does not hide a failure");
+    }
+
+    #[test]
+    fn the_volume_follows_a_dragging_finger() {
+        let mut u = phone();
+        u.go_to(Screen::Page(Page::Settings));
+        while u.slider().is_none() {
+            assert!(u.position_of(Button::NextLeaf).is_some(), "no volume bar");
+            u.press(Button::NextLeaf);
+        }
+        let bar = u.slider().unwrap();
+        let y = bar.center().1;
+        let volume = |a: Option<Action>| match a {
+            Some(Action::Set(s)) => Some(s.volume),
+            _ => None,
+        };
+        assert_eq!(volume(u.touch(Touch::Down, bar.x + bar.w / 2.0, y)), Some(50));
+        assert_eq!(volume(u.touch(Touch::Move, bar.x - 50.0, y - 500.0)), Some(0));
+        assert_eq!(volume(u.touch(Touch::Move, bar.x + bar.w * 2.0, y)), Some(100));
+        assert_eq!(u.touch(Touch::Up, bar.x + bar.w, y), None, "was chosen already");
+        assert_eq!(u.screen, Screen::Page(Page::Settings));
+    }
+
+
 
     #[test]
     fn diagnostics_never_make_anything_up() {

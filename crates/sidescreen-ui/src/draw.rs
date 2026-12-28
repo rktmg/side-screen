@@ -585,6 +585,26 @@ impl Ui {
                         p.button("Forget", *b, 17.0, &OUTLINED, self.is_pressed(Button::Options(*id)));
                     }
                 }
+                Item::Preview { screen, picture } => {
+                    let scale = (r.w / screen.0).min(r.h / screen.1);
+                    let (w, h) = (screen.0 * scale, screen.1 * scale);
+                    let phone = Rect::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h);
+                    p.c.round_rect(phone, 6.0 * s, PANEL);
+                    let [x, y, pw, ph] = *picture;
+                    p.c.round_rect(Rect::new(phone.x + x * w, phone.y + y * h, pw * w, ph * h), 3.0 * s, BORDER);
+                    p.c.round_rect_outline(phone, 6.0 * s, 1.5 * s, TEXT);
+                }
+                Item::Slider { title, percent } => {
+                    p.strong(title, Rect { h: 28.0 * l.text, ..r }, HEADING, Align::Left, TEXT);
+                    p.line(&format!("{percent}%"), Rect { x: r.x + r.w - 80.0 * s, w: 80.0 * s, h: 28.0 * l.text, ..r }, TEXT_SIZE, Align::Center, MUTED);
+                    let y = r.y + r.h - 24.0 * s;
+                    let track = Rect::new(r.x + 12.0 * s, y - 4.0 * s, r.w - 24.0 * s, 8.0 * s);
+                    p.c.round_rect(track, 4.0 * s, PANEL);
+                    p.c.round_rect_outline(track, 4.0 * s, 1.2 * s, BORDER);
+                    let done = track.w * f32::from(*percent) / 100.0;
+                    p.c.round_rect(Rect { w: done, ..track }, 4.0 * s, ACCENT);
+                    p.dot(track.x + done, y, 22.0 * s, ACCENT_TEXT);
+                }
                 Item::Choice { title, note, options } => {
                     let (w, head) = (place.words, 28.0 * l.text);
                     p.strong(title, Rect { h: head, ..w }, HEADING, Align::Left, TEXT);
@@ -802,7 +822,7 @@ mod tests {
                         let Rect { x, y, w, h } = p.words;
                         let texts = match &items[p.item] {
                             Item::Text(t) | Item::Message(t, _) => vec![(t.as_str(), p.words)],
-                            Item::Choice { note, .. } => vec![(*note, Rect::new(x, y, w, h - 28.0 * l.text))],
+                            Item::Choice { note, .. } => vec![(note.as_str(), Rect::new(x, y, w, h - 28.0 * l.text))],
                             Item::Fact(name, value) => {
                                 let [(_, a), (_, b)] = fact_columns(w / l.scale).map(|(x, w)| (x * l.scale, w * l.scale));
                                 vec![(*name, Rect::new(x, y, a, h)), (value, Rect::new(x, y, b, h))]
