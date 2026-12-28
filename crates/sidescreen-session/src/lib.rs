@@ -1,4 +1,4 @@
-//! Platform-neutral session logic (protocol v5) for both ends of the cable.
+//! Platform-neutral session logic (protocol v6) for both ends of the cable.
 //!
 //! ```text
 //! phone -> Mac   Hello{e}                            (plaintext)
@@ -17,8 +17,10 @@
 //!
 //! when the user taps the Mac's name:
 //! phone -> Mac   StreamLimit                        how large, also later
+//! phone -> Mac   Wishes                             sound, mode, also later
 //! phone -> Mac   StartStream
 //! Mac   -> phone VideoConfig, StreamStarted, CodecConfig, VideoFrame...
+//! Mac   -> phone DisplayState, AudioState, AudioData
 //! phone -> Mac   InputEvent / Ping / StreamReset / Goodbye
 //! ```
 //!

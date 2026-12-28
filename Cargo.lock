@@ -18,6 +18,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sidescreen-audio"
+version = "0.6.0"
+
+[[package]]
 name = "sidescreen-base"
 version = "0.6.0"
 
@@ -102,6 +106,7 @@ dependencies = [
 name = "sidescreen-session"
 version = "0.6.0"
 dependencies = [
+ "sidescreen-audio",
  "sidescreen-base",
  "sidescreen-diagnostics",
  "sidescreen-display",

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sidescreen-audio = { path = "../sidescreen-audio" }
 sidescreen-base = { path = "../sidescreen-base" }
 sidescreen-protocol = { path = "../sidescreen-protocol" }
 sidescreen-security = { path = "../sidescreen-security" }

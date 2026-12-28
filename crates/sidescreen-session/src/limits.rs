@@ -60,7 +60,7 @@ pub fn is_size_right(kind: MessageKind, size: usize) -> bool {
         MessageKind::TrustRequest | MessageKind::StartStream | MessageKind::Goodbye => size == 0,
         MessageKind::TrustNonce => size == 32,
         MessageKind::StreamLimit => size == StreamLimit::WIRE_LEN,
-        MessageKind::TrustAnswer => size <= SMALL_ANSWER,
+        MessageKind::TrustAnswer | MessageKind::Wishes => size <= SMALL_ANSWER,
         MessageKind::Ping | MessageKind::Pong => size <= PING_LIMIT,
         _ => false,
     }

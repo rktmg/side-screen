@@ -8,12 +8,13 @@ use crate::{
     clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_LOBBY_MESSAGE, MAX_PHONE_MESSAGE, MAX_SMALL_MESSAGE,
     PEER_SILENCE_LIMIT, PING_INTERVAL, PING_LIMIT, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
 };
+use sidescreen_audio::{Packet, MAX_FRAMES};
 use sidescreen_base::{bail, info, warn, Context, Error, Result};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{
     codec_config_payload, json_payload, parse_json, read_frame_limited, split_video_payload, write_frame,
-    DeviceInfo, Hello, HelloAck, HostInfo, InputEvent, MessageKind, ProtocolErrorMessage, StreamLimit, TrustAnswer, VideoConfig,
-    VideoFrameHeader, PROTOCOL_VERSION,
+    AudioState, DeviceInfo, DisplayState, Hello, HelloAck, HostInfo, InputEvent, MessageKind, ProtocolErrorMessage,
+    StreamLimit, TrustAnswer, VideoConfig, VideoFrameHeader, Wishes, PROTOCOL_VERSION,
 };
 use sidescreen_security::trust::{commitment, Comparison, Nonce, Side, PASSES};
 use sidescreen_security::{generate_nonce, handshake, Identity, PublicKey, Secured, TrustStore};
@@ -35,6 +36,9 @@ const LOBBY_TICK: Duration = Duration::from_millis(300);
 /// before capture skips frames. This bounds the delay on a slow phone: without
 /// it, socket buffers would fill with seconds of old video.
 const MAX_FRAMES_IN_FLIGHT: usize = 4;
+/// Pieces of sound that may wait to be written; more are left out. A fifth of a
+/// second of the usual pieces, so that a stuck cable does not collect sound.
+const MAX_SOUND_WAITING: usize = 20;
 
 // ── What the platform provides ────────────────────────────────────────────
 
@@ -49,7 +53,14 @@ pub trait VideoStream {
     fn format(&self) -> VideoFormat;
     /// Produce a keyframe soon, even if the screen is not changing.
     fn request_keyframe(&self);
+    /// What is shown, if the platform can tell.
+    fn display(&self) -> Option<DisplayState> {
+        None
+    }
 }
+
+/// A running capture of the computer's sound. Dropping it stops the capture.
+pub trait AudioStream {}
 
 pub trait Platform: Send + Sync + 'static {
     fn host_name(&self) -> String;
@@ -59,6 +70,40 @@ pub trait Platform: Send + Sync + 'static {
     fn start(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>>;
     /// Input for one session. It must follow display changes by itself.
     fn input(&self) -> Box<dyn InputSink>;
+    /// What the phone that streams wants. Followed by `start` if the picture is
+    /// affected, and by the default when that phone has left.
+    fn wishes(&self, _wishes: &Wishes) {}
+    /// Start capturing what the computer plays (never a microphone). The error
+    /// is shown to the user.
+    fn audio(&self, _out: AudioOutput) -> Result<Box<dyn AudioStream>> {
+        Err(Error::new("This computer cannot send its sound."))
+    }
+}
+
+/// Where the platform delivers the sound. Cheap to clone.
+#[derive(Clone)]
+pub struct AudioOutput {
+    tx: Queue<Event>,
+    waiting: Arc<AtomicUsize>,
+    /// Tells apart the captures of one session.
+    capture: usize,
+}
+
+impl AudioOutput {
+    /// Never blocks. Sound that the cable cannot take in time is left out.
+    pub fn packet(&self, packet: Packet) {
+        if packet.samples.is_empty() || packet.frames() > MAX_FRAMES {
+            return;
+        }
+        if self.waiting.fetch_add(1, Ordering::AcqRel) >= MAX_SOUND_WAITING || self.tx.send(Event::Sound(self.capture, packet)).is_err() {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The capture ended by itself.
+    pub fn failed(&self, reason: String) {
+        let _ = self.tx.send(Event::SoundFailed(self.capture, reason));
+    }
 }
 
 /// Where the platform's encoder delivers its output. Cheap to clone.
@@ -130,7 +175,10 @@ enum Event {
     Start(mpsc::Sender<Option<Box<dyn InputSink>>>),
     /// Before or while streaming.
     Limit(StreamLimit),
+    Wishes(Wishes),
     // While streaming
+    Sound(usize, Packet),
+    SoundFailed(usize, String),
     Restart,
     CodecConfig(CodecConfig),
     Frame(EncodedFrame),
@@ -383,6 +431,7 @@ fn read_messages(mut receiver: Receiver, tx: &Queue<Event>, pass: &Pass) -> Resu
             MessageKind::TrustNonce => Event::TrustNonce(payload),
             MessageKind::TrustAnswer => Event::PhoneAnswer(parse_json(&payload)?),
             MessageKind::StreamLimit => limit(&payload)?,
+            MessageKind::Wishes => Event::Wishes(parse_json(&payload)?),
             MessageKind::StartStream => {
                 let (answer, wait) = mpsc::channel();
                 if tx.send_from_peer(Event::Start(answer)).is_err() {
@@ -431,7 +480,7 @@ fn lobby<P: Platform>(
     phone: (&str, PublicKey, &[u8; 32]),
     pass: &Pass,
     shared: &Shared<P>,
-    limit: &mut StreamLimit,
+    (limit, wishes): (&mut StreamLimit, &mut Wishes),
 ) -> Result<Option<Slot>> {
     let (name, key, transcript) = phone;
     let security = &shared.security;
@@ -528,6 +577,7 @@ fn lobby<P: Platform>(
                 _ => bail!("a confirmation out of turn"),
             },
             Ok(Event::Limit(new)) => *limit = new,
+            Ok(Event::Wishes(new)) => *wishes = new,
             Ok(Event::Start(answer)) => {
                 let phone = ActivePhone { name: name.into(), key, stream: sender.stream.try_clone()?, events: tx.clone() };
                 let slot = security.admit(&shared.active, phone).filter(|_| pass.streaming(&key));
@@ -571,11 +621,12 @@ fn session<P: Platform>(stream: TcpStream, shared: &Shared<P>, pass: &Arc<Pass>)
             let _ = tx.send(Event::PeerGone(end));
         })?
     };
-    let mut limit = StreamLimit::default();
-    let result = match lobby(&mut sender, &rx, &tx, (&name, key, &transcript), pass, shared, &mut limit) {
+    let (mut limit, mut wishes) = (StreamLimit::default(), Wishes::default());
+    let asked = (&mut limit, &mut wishes);
+    let result = match lobby(&mut sender, &rx, &tx, (&name, key, &transcript), pass, shared, asked) {
         Ok(Some(slot)) => {
             info!("{name} ({key}) gets the screen");
-            let result = stream_to_phone(&mut sender, (&tx, &rx), &key, shared, limit);
+            let result = stream_to_phone(&mut sender, (&tx, &rx), &key, shared, (limit, wishes));
             // Only now may another phone begin.
             finish(&mut sender, rx, reader);
             drop(slot);
@@ -601,14 +652,17 @@ fn stream_to_phone<P: Platform>(
     (tx, rx): (&Queue<Event>, &Incoming<Event>),
     key: &PublicKey,
     shared: &Shared<P>,
-    mut limit: StreamLimit,
+    (mut limit, mut wishes): (StreamLimit, Wishes),
 ) -> Result<()> {
     shared.diagnostics.reconnected();
 
     let mut progress = Progress { sent: 0, acked: 0, in_flight: Arc::new(AtomicUsize::new(0)) };
     shared.restart.set(Some(tx.clone()));
+    let start_sound = |out| shared.platform.audio(out);
+    let mut sound = Sound { start: &start_sound, tx: tx.clone(), waiting: Arc::default(), stream: None, wanted: false, capture: 0 };
 
     let result = loop {
+        shared.platform.wishes(&wishes);
         let output = VideoOutput { tx: tx.clone(), in_flight: Arc::clone(&progress.in_flight) };
         let video = match shared.platform.start(output, limit) {
             Ok(v) => v,
@@ -618,12 +672,13 @@ fn stream_to_phone<P: Platform>(
             }
         };
         let is_trusted = || shared.security.trusted.is_trusted(key);
-        let outcome = stream_loop(sender, video.as_ref(), rx, &mut progress, &shared.diagnostics, &is_trusted, &mut limit);
+        let asked = (&mut limit, &mut wishes, &mut sound);
+        let outcome = stream_loop(sender, video.as_ref(), rx, &mut progress, &shared.diagnostics, &is_trusted, asked);
         drop(video);
         match outcome {
             Ok(Outcome::Ended) => break Ok(()),
             Ok(Outcome::Restart) => {
-                if let Some(end) = discard_old_video(rx, &mut progress, &mut limit) {
+                if let Some(end) = discard_old_video(rx, &mut progress, (&mut limit, &mut wishes), &mut sound) {
                     break end;
                 }
             }
@@ -634,8 +689,64 @@ fn stream_to_phone<P: Platform>(
         }
     };
 
+    drop(sound);
+    shared.platform.wishes(&Wishes::default());
     shared.restart.set(None);
     result
+}
+
+/// The sound of one session. It goes on while the video is started anew.
+struct Sound<'a> {
+    start: &'a dyn Fn(AudioOutput) -> Result<Box<dyn AudioStream>>,
+    tx: Queue<Event>,
+    waiting: Arc<AtomicUsize>,
+    stream: Option<Box<dyn AudioStream>>,
+    wanted: bool,
+    capture: usize,
+}
+
+impl Sound<'_> {
+    /// Start or stop as the phone wishes, and tell it what happened. A capture
+    /// that failed is only tried again when the phone asks anew.
+    fn follow(&mut self, wanted: bool, sender: &mut Sender) -> Result<()> {
+        if std::mem::replace(&mut self.wanted, wanted) == wanted {
+            return Ok(());
+        }
+        self.stream = None;
+        let mut state = AudioState::default();
+        if wanted {
+            self.capture += 1;
+            let out = AudioOutput { tx: self.tx.clone(), waiting: Arc::clone(&self.waiting), capture: self.capture };
+            match (self.start)(out) {
+                Ok(stream) => {
+                    self.stream = Some(stream);
+                    state.capturing = true;
+                }
+                Err(e) => {
+                    warn!("sound: {e}");
+                    state.reason = e.to_string();
+                }
+            }
+        }
+        sender.send(MessageKind::AudioState, &json_payload(&state)?)?;
+        Ok(())
+    }
+
+    fn send(&mut self, sender: &mut Sender, capture: usize, packet: &Packet) -> Result<()> {
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        if capture == self.capture && self.stream.is_some() {
+            sender.send(MessageKind::AudioData, &packet.encode())?;
+        }
+        Ok(())
+    }
+
+    fn failed(&mut self, sender: &mut Sender, capture: usize, reason: String) -> Result<()> {
+        if capture == self.capture && self.stream.take().is_some() {
+            warn!("sound: {reason}");
+            sender.send(MessageKind::AudioState, &json_payload(&AudioState { capturing: false, reason })?)?;
+        }
+        Ok(())
+    }
 }
 
 fn send_error(sender: &mut Sender, code: &str, message: &str) -> Result<()> {
@@ -668,12 +779,22 @@ impl Progress {
 
 /// Forget frames of a pipeline that has been stopped. Returns the ending if
 /// the phone left meanwhile.
-fn discard_old_video(rx: &Incoming<Event>, progress: &mut Progress, limit: &mut StreamLimit) -> Option<Result<()>> {
+fn discard_old_video(
+    rx: &Incoming<Event>,
+    progress: &mut Progress,
+    (limit, wishes): (&mut StreamLimit, &mut Wishes),
+    sound: &mut Sound,
+) -> Option<Result<()>> {
     while let Some(event) = rx.try_recv() {
         match event {
             Event::Frame(_) => progress.dropped(),
             Event::Ack(n) => progress.on_ack(n),
             Event::Limit(new) => *limit = new,
+            // The sound is followed when the new video begins.
+            Event::Wishes(new) => *wishes = new,
+            Event::Sound(..) => {
+                sound.waiting.fetch_sub(1, Ordering::AcqRel);
+            }
             Event::PeerGone(end) => return Some(end),
             _ => {}
         }
@@ -707,6 +828,7 @@ fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &Queue<E
             MessageKind::Ping if payload.len() <= PING_LIMIT => Event::Pong(payload),
             MessageKind::StreamReset => Event::ResetRequested,
             MessageKind::StreamLimit => limit(&payload)?,
+            MessageKind::Wishes => Event::Wishes(parse_json(&payload)?),
             MessageKind::FrameAck => match payload.as_slice().try_into() {
                 Ok(n) => Event::Ack(u64::from_be_bytes(n)),
                 Err(_) => bail!("malformed FrameAck"),
@@ -733,7 +855,7 @@ fn stream_loop(
     progress: &mut Progress,
     diagnostics: &Diagnostics,
     is_trusted: &dyn Fn() -> bool,
-    limit: &mut StreamLimit,
+    (limit, wishes, sound): (&mut StreamLimit, &mut Wishes, &mut Sound),
 ) -> Result<Outcome> {
     let format = video.format();
     let config = VideoConfig {
@@ -745,6 +867,10 @@ fn stream_loop(
     };
     sender.send(MessageKind::VideoConfig, &json_payload(&config)?)?;
     sender.send(MessageKind::StreamStarted, &[])?;
+    if let Some(display) = video.display() {
+        sender.send(MessageKind::DisplayState, &json_payload(&display)?)?;
+    }
+    sound.follow(wishes.audio, sender)?;
     video.request_keyframe();
     info!("Streaming {}x{} {}", format.width, format.height, format.codec.as_str());
 
@@ -782,6 +908,15 @@ fn stream_loop(
                     return Ok(Outcome::Restart);
                 }
             }
+            Ok(Event::Wishes(new)) => {
+                let old = std::mem::replace(wishes, new);
+                sound.follow(new.audio, sender)?;
+                if (old.mode, old.desktop, old.fps) != (new.mode, new.desktop, new.fps) {
+                    return Ok(Outcome::Restart);
+                }
+            }
+            Ok(Event::Sound(capture, packet)) => sound.send(sender, capture, &packet)?,
+            Ok(Event::SoundFailed(capture, reason)) => sound.failed(sender, capture, reason)?,
             Ok(Event::ResetRequested) => {
                 info!("Phone asked for a fresh stream");
                 config_sent = false;

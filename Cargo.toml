@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "apps/android-client",
     "apps/macos-host",
+    "crates/sidescreen-audio",
     "crates/sidescreen-base",
     "crates/sidescreen-core",
     "crates/sidescreen-crypto",

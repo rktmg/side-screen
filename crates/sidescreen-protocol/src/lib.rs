@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 
 /// v4: CPace pairing (code never on the wire), key confirmation, dedicated
 /// CodecConfig message, hex-encoded byte fields.
-pub const PROTOCOL_VERSION:  u16   = 5;
+pub const PROTOCOL_VERSION:  u16   = 6;
 /// Frame version of [`Hello`] and [`HelloAck`]. It stays the same for ever, so
 /// that apps of any two versions can tell each other that they do not match.
 const GREETING_VERSION:      u16   = 4;
@@ -77,6 +77,14 @@ pub enum MessageKind {
     /// stream or during it. Only for a Mac whose [`HostInfo`] says that it knows
     /// this message; an older one would end the connection.
     StreamLimit     = 27,
+    /// Phone -> Mac: [`Wishes`], before the stream or during it.
+    Wishes          = 28,
+    /// Mac -> phone: [`DisplayState`], what is shown now.
+    DisplayState    = 29,
+    /// Mac -> phone: [`AudioState`], whether the Mac's sound is being sent.
+    AudioState      = 30,
+    /// Mac -> phone: a piece of the Mac's sound, see `sidescreen_audio::Packet`.
+    AudioData       = 31,
 }
 
 impl MessageKind {
@@ -98,6 +106,8 @@ impl TryFrom<u8> for MessageKind {
             21 => Self::TrustRequest, 22 => Self::TrustCommit, 23 => Self::TrustNonce,
             24 => Self::TrustReveal, 25 => Self::TrustAnswer, 26 => Self::StartStream,
             27 => Self::StreamLimit,
+            28 => Self::Wishes, 29 => Self::DisplayState, 30 => Self::AudioState,
+            31 => Self::AudioData,
             _  => return Err(ProtocolError::UnknownKind(v)),
         })
     }
@@ -338,6 +348,143 @@ impl StreamLimit {
         let is_right = (Self::SMALLEST.width..=Self::LARGEST.width).contains(&limit.width)
             && (Self::SMALLEST.height..=Self::LARGEST.height).contains(&limit.height);
         is_right.then_some(limit)
+    }
+}
+
+/// Which screen the phone wants to see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DisplayMode {
+    /// What is chosen on the Mac.
+    #[default]
+    Mac,
+    /// A desktop of its own.
+    Extend,
+    /// What the Mac's main screen shows.
+    Mirror,
+}
+
+impl DisplayMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mac => "mac",
+            Self::Extend => "extend",
+            Self::Mirror => "mirror",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Mac, Self::Extend, Self::Mirror].into_iter().find(|m| m.name() == name)
+    }
+}
+
+/// What else the phone wants, besides the largest picture ([`StreamLimit`]).
+/// The Mac does what it can and says what it did in [`DisplayState`] and
+/// [`AudioState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Wishes {
+    /// Send the Mac's sound.
+    pub audio:   bool,
+    pub mode:    DisplayMode,
+    /// The size of an extended desktop; zero for the Mac's choice.
+    pub desktop: (u32, u32),
+    /// 30 or 60 pictures per second at most; zero for the Mac's choice.
+    pub fps:     u16,
+}
+
+impl Wishes {
+    /// Whether a desktop of this size may be asked for.
+    pub fn is_desktop_size((w, h): (u32, u32)) -> bool {
+        let long = w.max(h);
+        let short = w.min(h);
+        (640..=3840).contains(&long) && (360..=2160).contains(&short) && w % 2 == 0 && h % 2 == 0
+    }
+}
+
+impl ToJson for Wishes {
+    fn to_json(&self) -> Value {
+        Value::object(vec![
+            ("audio", self.audio.into()),
+            ("mode", self.mode.name().into()),
+            ("width", self.desktop.0.into()),
+            ("height", self.desktop.1.into()),
+            ("fps", self.fps.into()),
+        ])
+    }
+}
+
+impl FromJson for Wishes {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
+        let desktop = (uint_field(v, "width")?, uint_field(v, "height")?);
+        if desktop != (0, 0) && !Self::is_desktop_size(desktop) {
+            return Err(SchemaError("width"));
+        }
+        let fps = uint_field(v, "fps")?;
+        if !matches!(fps, 0 | 30 | 60) {
+            return Err(SchemaError("fps"));
+        }
+        Ok(Self {
+            audio: bool_field(v, "audio")?,
+            mode: DisplayMode::from_name(&str_field(v, "mode")?).ok_or(SchemaError("mode"))?,
+            desktop,
+            fps,
+        })
+    }
+}
+
+/// What the Mac shows the phone.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DisplayState {
+    /// A desktop of its own, not a copy of another screen.
+    pub extended: bool,
+    /// The size of that screen in pixels.
+    pub width:    u32,
+    pub height:   u32,
+    /// Pictures per second at most.
+    pub fps:      u16,
+    /// Why something that was asked for is not so; empty if all is.
+    pub note:     String,
+}
+
+impl ToJson for DisplayState {
+    fn to_json(&self) -> Value {
+        Value::object(vec![
+            ("extended", self.extended.into()),
+            ("width", self.width.into()),
+            ("height", self.height.into()),
+            ("fps", self.fps.into()),
+            ("note", self.note.as_str().into()),
+        ])
+    }
+}
+
+impl FromJson for DisplayState {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
+        Ok(Self {
+            extended: bool_field(v, "extended")?,
+            width:    uint_field(v, "width")?,
+            height:   uint_field(v, "height")?,
+            fps:      uint_field(v, "fps")?,
+            note:     str_field(v, "note")?,
+        })
+    }
+}
+
+/// Whether sound is on its way, and if not although it was asked for, why.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AudioState {
+    pub capturing: bool,
+    pub reason:    String,
+}
+
+impl ToJson for AudioState {
+    fn to_json(&self) -> Value {
+        Value::object(vec![("capturing", self.capturing.into()), ("reason", self.reason.as_str().into())])
+    }
+}
+
+impl FromJson for AudioState {
+    fn from_json(v: &Value) -> Result<Self, SchemaError> {
+        Ok(Self { capturing: bool_field(v, "capturing")?, reason: str_field(v, "reason")? })
     }
 }
 
@@ -964,12 +1111,12 @@ mod tests {
     }
     #[test]
     fn only_greetings_may_have_the_old_frame_version() {
-        for (kind, version) in [(MessageKind::Hello, 4), (MessageKind::HelloAck, 4), (MessageKind::Handshake, 5), (MessageKind::VideoFrame, 5)] {
+        for (kind, version) in [(MessageKind::Hello, 4), (MessageKind::HelloAck, 4), (MessageKind::Handshake, 6), (MessageKind::VideoFrame, 6)] {
             let mut frame = Vec::new();
             write_frame(&mut frame, kind, &[]).unwrap();
             assert_eq!(frame[5], version, "{kind:?}");
             assert_eq!(read_frame(&mut frame.as_slice()).unwrap().0, kind);
-            frame[5] ^= 1; // 4 <-> 5
+            frame[5] ^= 1; // a version that this kind does not have
             assert!(matches!(read_frame(&mut frame.as_slice()), Err(ProtocolError::UnsupportedVersion(_))));
         }
     }
@@ -1010,10 +1157,10 @@ mod tests {
     }
     #[test]
     fn new_kinds_roundtrip() {
-        for n in (1..=27).filter(|n| ![14, 16].contains(n)) {
+        for n in (1..=31).filter(|n| ![14, 16].contains(n)) {
             assert_eq!(MessageKind::try_from(n).unwrap() as u8, n);
         }
-        for n in [0, 14, 16, 28, 255] {
+        for n in [0, 14, 16, 32, 255] {
             assert!(MessageKind::try_from(n).is_err(), "{n}");
         }
     }
@@ -1044,5 +1191,38 @@ mod tests {
     fn an_older_mac_does_not_claim_to_know_limits() {
         let old: HostInfo = parse_json(br#"{"name":"Mac","trusted":true,"busy":false}"#).unwrap();
         assert!(!old.limits);
+    }
+}
+
+#[cfg(test)]
+mod wishes_tests {
+    use super::*;
+
+    #[test]
+    fn wishes_and_answers_survive_the_cable() {
+        let w = Wishes { audio: true, mode: DisplayMode::Extend, desktop: (1080, 1920), fps: 60 };
+        assert_eq!(parse_json::<Wishes>(&json_payload(&w).unwrap()).unwrap(), w);
+        assert_eq!(parse_json::<Wishes>(&json_payload(&Wishes::default()).unwrap()).unwrap(), Wishes::default());
+        let d = DisplayState { extended: true, width: 2560, height: 1440, fps: 30, note: "n".into() };
+        assert_eq!(parse_json::<DisplayState>(&json_payload(&d).unwrap()).unwrap(), d);
+        let a = AudioState { capturing: false, reason: "why".into() };
+        assert_eq!(parse_json::<AudioState>(&json_payload(&a).unwrap()).unwrap(), a);
+    }
+
+    #[test]
+    fn wishes_that_no_app_has_are_refused() {
+        let text = |mode, w: u32, h: u32, fps: u32| format!(r#"{{"audio":true,"mode":"{mode}","width":{w},"height":{h},"fps":{fps}}}"#);
+        assert!(parse_json::<Wishes>(text("mirror", 0, 0, 0).as_bytes()).is_ok());
+        for bad in [
+            text("window", 0, 0, 0),
+            text("mac", 100, 100, 0),
+            text("mac", 1921, 1080, 0),
+            text("mac", 7680, 4320, 0),
+            text("mac", 0, 1080, 0),
+            text("mac", 0, 0, 120),
+            "{}".into(),
+        ] {
+            assert!(parse_json::<Wishes>(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

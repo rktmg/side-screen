@@ -4,11 +4,12 @@ use crate::{
     clean_name, split, Receiver, Sender, Until, HANDSHAKE_TIMEOUT, MAX_MAC_MESSAGE, MAX_SMALL_MESSAGE,
     PEER_SILENCE_LIMIT, PING_INTERVAL, PING_LIMIT, TRUST_REPLY_TIMEOUT, TRUST_TIMEOUT,
 };
-use crate::limits::BEFORE_STREAMING;
+use crate::limits::{Rate, BEFORE_STREAMING};
+use sidescreen_audio::Packet;
 use sidescreen_base::{info, warn, Context, Error, Result};
 use sidescreen_protocol::{
     json_payload, parse_codec_config, parse_json, read_frame_limited, write_frame, DeviceInfo, Hello, HelloAck,
-    InputEvent, MessageKind, ProtocolErrorMessage, StreamResetMessage, TrustAnswer, VideoChunkAssembler,
+    AudioState, DisplayState, InputEvent, MessageKind, ProtocolErrorMessage, Wishes, StreamResetMessage, TrustAnswer, VideoChunkAssembler,
     StreamLimit, VideoChunkHeader, VideoConfig, VideoFrameHeader, VideoStreamReceiver, PROTOCOL_VERSION,
 };
 use sidescreen_security::trust::{commitment_matches, Comparison, Nonce, Side};
@@ -27,6 +28,8 @@ pub trait VideoSink {
     /// (Re)create the decoder. `annexb` holds the parameter sets.
     fn configure(&mut self, config: &VideoConfig, codec: Codec, annexb: &[u8]) -> Result<()>;
     fn decode(&mut self, access_unit: &[u8], timestamp_micros: u64, keyframe: bool) -> Result<()>;
+    /// A piece of the Mac's sound, if it was asked for.
+    fn sound(&mut self, _packet: Packet) {}
 }
 
 /// Why there is no connection (any more), for deciding what to do next.
@@ -133,6 +136,10 @@ pub enum Event {
     },
     /// The Mac accepted the request to show its screen.
     Streaming,
+    /// What it shows now.
+    Display(DisplayState),
+    /// Whether its sound is coming.
+    Sound(AudioState),
 }
 
 /// Controls a connection from another thread. Cheap to clone.
@@ -205,6 +212,11 @@ impl Remote {
     /// whose `HostInfo` says that it knows this.
     pub fn limit(&self, limit: StreamLimit) {
         self.control(MessageKind::StreamLimit, limit.encode());
+    }
+
+    /// Sound, display mode and so on, now or once the screen is asked for.
+    pub fn wishes(&self, wishes: Wishes) {
+        self.control(MessageKind::Wishes, json_payload(&wishes).unwrap_or_default());
     }
 
     /// Never blocks. Moves may be dropped when the queue is full; presses and
@@ -526,6 +538,8 @@ fn read_loop(
     };
     let mut trust = Trust::Idle;
     let mut rate = BEFORE_STREAMING;
+    // A genuine Mac sends some hundred pieces of sound per second.
+    let mut sound_rate = Rate::new(200, 200);
     let mut streaming = false;
     let mut last = Instant::now();
     loop {
@@ -549,6 +563,13 @@ fn read_loop(
         };
         last = Instant::now();
         let is_video = matches!(kind, MessageKind::VideoConfig | MessageKind::CodecConfig | MessageKind::VideoFrame);
+        if started && kind == MessageKind::AudioData {
+            // After a stall many arrive at once; what is too much is left out.
+            if sound_rate.allow(last) {
+                sink.sound(Packet::decode(&payload).ok_or_else(|| breach("a malformed piece of sound"))?);
+            }
+            continue;
+        }
         if !(is_video && started) && !rate.allow(last) {
             return Err(breach("too many messages"));
         }
@@ -566,6 +587,16 @@ fn read_loop(
                 if !remote.shared.started.load(Ordering::Acquire) =>
             {
                 warn!("the Mac sent video that was not asked for");
+            }
+            MessageKind::DisplayState if started => {
+                let mut state: DisplayState = parse_json(&payload).map_err(Error::from)?;
+                state.note = clean_message(&state.note);
+                events(Event::Display(state));
+            }
+            MessageKind::AudioState if started => {
+                let mut state: AudioState = parse_json(&payload).map_err(Error::from)?;
+                state.reason = clean_message(&state.reason);
+                events(Event::Sound(state));
             }
             MessageKind::VideoConfig => {
                 let config: VideoConfig = parse_json(&payload).map_err(Error::from)?;
