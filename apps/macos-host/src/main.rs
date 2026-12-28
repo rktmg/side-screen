@@ -8,6 +8,7 @@
 //! particular one.
 
 mod approval;
+mod audio;
 mod capture;
 mod cf;
 mod encoder;

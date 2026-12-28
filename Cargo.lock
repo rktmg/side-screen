@@ -72,6 +72,7 @@ version = "0.6.0"
 name = "sidescreen-macos-host"
 version = "0.6.0"
 dependencies = [
+ "sidescreen-audio",
  "sidescreen-base",
  "sidescreen-core",
  "sidescreen-diagnostics",

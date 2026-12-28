@@ -17,12 +17,13 @@ use crate::surface::Surface;
 use sidescreen_base::{bail, info, warn, Context as _, Result};
 use sidescreen_display::CaptureConfig;
 use sidescreen_diagnostics::Diagnostics;
+use sidescreen_protocol::DisplayState;
 use sidescreen_session::host::{VideoOutput, VideoStream};
 use sidescreen_video::{Codec, VideoFormat};
 use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -80,13 +81,20 @@ unsafe extern "C" fn on_frame(block: *mut Block, status: i32, _time: u64, surfac
             inner.stopped_signal.notify_all();
         }
         FRAME_COMPLETE if !surface.is_null() && !inner.quit.load(Ordering::Acquire) => {
-            if let Some(s) = unsafe { Surface::new(surface, inner.now()) } {
+            if let Some(s) = unsafe { Surface::new(surface, now_micros()) } {
                 inner.diagnostics.frame_received();
                 inner.new_picture(Arc::new(s));
             }
         }
         _ => {}
     }
+}
+
+/// The one clock of picture and sound, in microseconds. It goes on when the
+/// capture is started anew, so that the phone can keep the two together.
+pub fn now_micros() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -108,7 +116,6 @@ struct Inner {
     encoder: Encoder,
     out: VideoOutput,
     diagnostics: Arc<Diagnostics>,
-    start: Instant,
     pacing: Mutex<Pacing>,
     keyframe: AtomicBool,
     quit: AtomicBool,
@@ -117,10 +124,6 @@ struct Inner {
 }
 
 impl Inner {
-    fn now(&self) -> u64 {
-        self.start.elapsed().as_micros() as u64
-    }
-
     fn new_picture(&self, s: Arc<Surface>) {
         let mut p = lock(&self.pacing);
         p.last = Some(s);
@@ -134,7 +137,7 @@ impl Inner {
     fn encode(&self, p: &mut Pacing) {
         let Some(s) = p.last.clone() else { return };
         let keyframe = self.keyframe.swap(false, Ordering::AcqRel);
-        p.last_pts = self.now().max(p.last_pts + 1);
+        p.last_pts = now_micros().max(p.last_pts + 1);
         p.pending = false;
         p.encoded_at = Instant::now();
         if let Err(e) = self.encoder.encode(&s, p.last_pts, keyframe) {
@@ -167,6 +170,8 @@ pub struct Capture {
     queue: Queue,
     block: *mut Block,
     pacer: Option<JoinHandle<()>>,
+    /// What the phone is told that it sees.
+    pub shown: DisplayState,
 }
 
 impl VideoStream for Capture {
@@ -175,6 +180,9 @@ impl VideoStream for Capture {
     }
     fn request_keyframe(&self) {
         self.inner.keyframe.store(true, Ordering::Release);
+    }
+    fn display(&self) -> Option<DisplayState> {
+        Some(self.shown.clone())
     }
 }
 
@@ -209,7 +217,6 @@ impl Capture {
             encoder: Encoder::new(format, &out)?,
             out,
             diagnostics,
-            start: Instant::now(),
             pacing: Mutex::new(Pacing {
                 last: None,
                 pending: false,
@@ -232,7 +239,7 @@ impl Capture {
             descriptor: &DESCRIPTOR,
             context: Arc::clone(&inner),
         }));
-        let mut capture = Self { inner, stream: None, stop, queue, block, pacer: None };
+        let mut capture = Self { inner, stream: None, stop, queue, block, pacer: None, shown: DisplayState::default() };
 
         let frame_time = cf::double(1.0 / f64::from(config.fps.max(1)));
         let properties = cf::dictionary(&[

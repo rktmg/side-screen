@@ -63,6 +63,18 @@ impl Packet {
     }
 }
 
+/// The channels of a block of sound as macOS describes it: either one buffer
+/// per channel, or buffers that hold `n` channels in turn.
+pub fn channels_of(buffers: &[(usize, &[f32])]) -> Vec<Vec<f32>> {
+    let mut out = Vec::new();
+    for &(n, samples) in buffers {
+        for c in 0..n.min(samples.len()) {
+            out.push(samples.iter().skip(c).step_by(n).copied().collect());
+        }
+    }
+    out
+}
+
 /// From the floating point samples that macOS delivers, one slice per channel,
 /// at any rate, to the one format. Keeps its place between calls.
 #[derive(Debug, Default)]
@@ -171,6 +183,14 @@ mod tests {
         }
         assert!(Converter::default().convert(0, &[&[1.0]]).is_empty());
         assert!(Converter::default().convert(RATE, &[]).is_empty());
+    }
+
+    #[test]
+    fn planar_and_interleaved_blocks_give_the_same_channels() {
+        let expected = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
+        assert_eq!(channels_of(&[(1, &[1.0, 2.0]), (1, &[3.0, 4.0])]), expected);
+        assert_eq!(channels_of(&[(2, &[1.0, 3.0, 2.0, 4.0])]), expected);
+        assert!(channels_of(&[(0, &[1.0]), (1, &[])]).is_empty());
     }
 
     #[test]
