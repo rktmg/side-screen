@@ -13,6 +13,7 @@
 
 use crate::cf::{self, optional_symbol, CFTypeRef, Cf};
 use crate::encoder::Encoder;
+use crate::platform::Selection;
 use crate::surface::Surface;
 use sidescreen_base::{bail, info, warn, Context as _, Result};
 use sidescreen_display::{CaptureConfig, InUse};
@@ -175,6 +176,9 @@ pub struct Capture {
     /// Keeps the extended display while this reads it. Given up after `drop`
     /// has stopped the capture.
     pub uses: Option<InUse>,
+    /// Where the phone's own reason for asking for a fresh stream is kept,
+    /// for the window to show.
+    selection: Selection,
 }
 
 impl VideoStream for Capture {
@@ -187,12 +191,19 @@ impl VideoStream for Capture {
     fn display(&self) -> Option<DisplayState> {
         Some(self.shown.clone())
     }
+    fn phone_reset(&self, reason: &str) {
+        self.selection.phone_reset(reason);
+    }
 }
 
 impl Capture {
     /// `display_changed` is polled; when it returns true, a restart is
     /// requested once so that the platform can choose and measure again.
-    pub fn start(config: &CaptureConfig, bitrate_bps: u32, out: VideoOutput, diagnostics: Arc<Diagnostics>, mut display_changed: impl FnMut() -> bool + Send + 'static) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        config: &CaptureConfig, bitrate_bps: u32, out: VideoOutput, diagnostics: Arc<Diagnostics>,
+        mut display_changed: impl FnMut() -> bool + Send + 'static, selection: Selection,
+    ) -> Result<Self> {
         type Create = unsafe extern "C" fn(u32, usize, usize, i32, CFTypeRef, Queue, *const Block) -> CFTypeRef;
         // Looked up at run time: Apple has announced the removal of this API,
         // and the app should then explain that instead of failing to launch.
@@ -242,7 +253,7 @@ impl Capture {
             descriptor: &DESCRIPTOR,
             context: Arc::clone(&inner),
         }));
-        let mut capture = Self { inner, stream: None, stop, queue, block, pacer: None, shown: DisplayState::default(), uses: None };
+        let mut capture = Self { inner, stream: None, stop, queue, block, pacer: None, shown: DisplayState::default(), uses: None, selection };
 
         let frame_time = cf::double(1.0 / f64::from(config.fps.max(1)));
         let properties = cf::dictionary(&[

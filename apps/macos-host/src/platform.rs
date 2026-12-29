@@ -55,6 +55,9 @@ struct Choice {
     wishes: Wishes,
     /// What is wrong with the extended display, for the window.
     problem: Option<String>,
+    /// The phone's own last reason for asking for a fresh stream, for the
+    /// window to show when there is no more pressing display problem.
+    phone_note: Option<String>,
 }
 
 const NOT_REMOVED: &str = "The Mac has not removed the second screen yet. Look in System Preferences → Displays.";
@@ -109,6 +112,18 @@ impl Selection {
 
     pub fn problem(&self) -> Option<String> {
         self.lock().problem.clone()
+    }
+
+    /// The phone's own last reason for asking for a fresh stream, if any.
+    pub fn phone_note(&self) -> Option<String> {
+        self.lock().phone_note.clone()
+    }
+
+    /// The phone asked for a fresh stream and said why. An empty reason — the
+    /// phone sent none, or it could not be read — clears any previous note
+    /// rather than showing nothing new.
+    pub fn phone_reset(&self, reason: &str) {
+        self.lock().phone_note = (!reason.is_empty()).then(|| reason.to_owned());
     }
 
     fn report(&self, problem: Option<String>) {
@@ -340,7 +355,7 @@ impl Mac {
         drop(screen);
         let (selection, mut detector) = (self.selection.clone(), ChangeDetector::new(&d));
         let changed = move || detector.observe(selection.display().as_ref());
-        let mut capture = Capture::start(&config, bitrate(limit), out, Arc::clone(&self.diagnostics), changed)?;
+        let mut capture = Capture::start(&config, bitrate(limit), out, Arc::clone(&self.diagnostics), changed, self.selection.clone())?;
         capture.uses = uses;
         capture.shown = DisplayState { extended: d.is_virtual, width: d.width, height: d.height, fps, note };
         Ok(Box::new(capture))
