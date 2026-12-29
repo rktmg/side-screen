@@ -32,13 +32,13 @@ def ppm(path):
 class Mac:
     """The real session code of the Mac app, with a file as its screen."""
 
-    def __init__(self, name, pictures=True, deaf=False):
+    def __init__(self, name, pictures=True, deaf=False, screen=(1920, 1080), fit=False):
         video = os.path.join(OUT, "video.h264" if pictures else "empty.h264")
         nal = lambda kind, body: b"\0\0\0\1" + bytes([kind, 0x80]) + body
         units = [nal(0x65 if i % 30 == 0 else 0x41, bytes([i + 1]) * 400) for i in range(60)] if pictures else []
         open(video, "wb").write(nal(0x67, b"\1\2") + nal(0x68, b"\3\4") + b"".join(units))
         self.log = open(os.path.join(OUT, "mac.txt"), "ab")
-        command = ["stdbuf", "-oL", REPLAY, os.path.join(DATA, "mac-" + name), video, "1920", "1080", "30", "--ask", *(["--deaf"] if deaf else [])]
+        command = ["stdbuf", "-oL", REPLAY, os.path.join(DATA, "mac-" + name), video, *map(str, screen), "30", "--ask", *(["--deaf"] if deaf else []), *(["--fit"] if fit else [])]
         self.p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         children.append(self.p)
         self.lines = []
@@ -1078,6 +1078,106 @@ def sound():
     mac.kill()
 
 
+def sizes():
+    """A picture size that the decoder cannot play is not asked for twice."""
+    name = "sizes"
+    big = dict(screen=(3840, 2160), fit=True)
+
+    def limits(mac):
+        return [l.split()[1] for l in mac.lines if l.startswith("LIMIT")]
+
+    def visit(decoder):
+        """Start the app with this setting and decoder, and tap the Mac."""
+        phone = Phone(name)
+        phone.do(f"decoder {decoder}")
+        phone.shows("available", 12)
+        phone.tap("available", "mac")
+        return phone
+
+    def played(phone, size, seconds=15):
+        result(phone.says(f"Decoder ready: {size} ", seconds), f"{name}: {size} plays")
+
+    def stored():
+        path = os.path.join(DATA, "phone-" + name, "no_backup", "sizes.json")
+        return json.load(open(path)) if os.path.exists(path) else {}
+
+    def settings(resolution, mode="mac"):
+        with open(os.path.join(DATA, "phone-" + name, "no_backup", "settings.json"), "w") as f:
+            json.dump({"resolution": resolution, "mode": mode, "audio": False}, f)
+        os.chmod(f.name, 0o600)  # as the app keeps it
+
+    # Trust first, at the usual size.
+    phone, mac = Phone(name), Mac(name, **big)
+    get_to_know(phone, mac)
+    played(phone, "1920x1080")
+    result(wait(lambda: stored().get("confirmed") == {"width": 1920, "height": 1080}, 5), f"{name}: a size is confirmed by a picture")
+    phone.end()
+    mac.kill()
+
+    # 4K fails: back to the size that worked, by itself.
+    settings("4K")
+    mac = Mac(name, **big)
+    phone = visit(1920)
+    played(phone, "1920x1080")
+    result(limits(mac) == ["3840x2160", "1920x1080"], f"{name}: 4K is asked for once, then what worked ({limits(mac)})")
+    result(not phone.says("Decoder ready: 3840x2160 ", 0), f"{name}: 4K was never ready")
+    result(stored()["failed"] == [{"width": 3840, "height": 2160}], f"{name}: and remembered as failed")
+    # The cable pulled: the same size again.
+    mac.kill()
+    mac = Mac(name, **big)
+    result(wait(lambda: limits(mac), 20), f"{name}: it reconnects")
+    result(limits(mac) == ["1920x1080"], f"{name}: without trying 4K again ({limits(mac)})")
+    phone.end()
+    mac.kill()
+
+    # A new start of the app remembers it, too.
+    mac = Mac(name, **big)
+    phone = visit(1920)
+    played(phone, "1920x1080")
+    result(limits(mac) == ["1920x1080"], f"{name}: remembered after a restart ({limits(mac)})")
+    phone.end()
+    mac.kill()
+
+    # A desktop of its own has the size of the picture that can be played.
+    os.remove(os.path.join(DATA, "phone-" + name, "no_backup", "sizes.json"))
+    settings("1440p", "extend")
+    mac = Mac(name, **big)
+    phone = visit(1920)
+    played(phone, "1920x1080")
+    result(mac.saw("mode=extend desktop=2560x1440"), f"{name}: the wished desktop first")
+    result(mac.saw("mode=extend desktop=1920x1080"), f"{name}: then one that can be played")
+    result([l for l in mac.lines if l.startswith("PICTURE")][-1] == "PICTURE 1920x1080", f"{name}: picture and desktop agree")
+    phone.end()
+    mac.kill()
+
+    # Nothing but 720p works: step by step.
+    os.remove(os.path.join(DATA, "phone-" + name, "no_backup", "sizes.json"))
+    settings("1440p")
+    mac = Mac(name, **big)
+    phone = visit(1280)
+    played(phone, "1280x720", 30)
+    result(limits(mac) == ["2560x1440", "1920x1080", "1280x720"], f"{name}: 1440p, 1080p, 720p ({limits(mac)})")
+    phone.end()
+    mac.kill()
+
+    # The decoder cannot be set up at all: stop, and say it.
+    os.remove(os.path.join(DATA, "phone-" + name, "no_backup", "sizes.json"))
+    mac = Mac(name, **big)
+    phone = visit(0)
+    result(wait(lambda: len(limits(mac)) == 3, 30), f"{name}: each size once")
+    time.sleep(4)
+    result(limits(mac) == ["2560x1440", "1920x1080", "1280x720"], f"{name}: and then no further attempt ({limits(mac)})")
+    result("confirmed" not in stored(), f"{name}: nothing is marked as working")
+    phone.shot()
+    os.replace(os.path.join(OUT, "now.ppm"), os.path.join(OUT, "sizes-nothing-left.ppm"))
+    n = len(limits(mac))
+    phone.tap("available", "mac")
+    time.sleep(2)
+    result(len(limits(mac)) == n, f"{name}: a tap does not try a failed size either")
+    phone.end()
+    mac.kill()
+
+
 shutil.rmtree(DATA, ignore_errors=True)
 open(os.path.join(OUT, "mac.txt"), "w").close()
 whole_visit("portrait", w=1080, h=2400)
@@ -1087,6 +1187,7 @@ pages("pages", w=1080, h=2400)
 pages("pages-large-text", w=720, h=1280, density=2.0, font=1.3)
 settings()
 sound()
+sizes()
 diagnostics()
 refusals()
 guidance()

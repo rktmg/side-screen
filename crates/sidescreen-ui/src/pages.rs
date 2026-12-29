@@ -77,6 +77,8 @@ pub struct Shown {
     pub fps: u16,
     /// Why something that was asked for is not so.
     pub note: String,
+    /// The size of the picture that the decoder plays, or zeroes.
+    pub video: (u32, u32),
 }
 
 /// What is known about the Mac's sound.
@@ -488,6 +490,9 @@ impl Ui {
         };
         if let Some(d) = shown {
             note.push_str(&format!(" The Mac shows {} × {}.", d.width, d.height));
+            if d.video != (0, 0) {
+                note.push_str(&format!(" The picture is {} × {}.", d.video.0, d.video.1));
+            }
             if !d.note.is_empty() {
                 note.push(' ');
                 note.push_str(&d.note);

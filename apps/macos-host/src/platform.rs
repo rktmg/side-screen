@@ -6,7 +6,10 @@ use crate::input::Injector;
 use sidescreen_base::{bail, info, warn, Context, Result};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{DisplayMode as Wished, DisplayState, StreamLimit, Wishes};
-use sidescreen_display::{fit_stream_size, CaptureConfig, ChangeDetector, DisplayBackend, DisplayDescriptor, DisplayMode, Idle, NativeDisplayBackend, Preferences, Source};
+use sidescreen_display::{
+    fit_stream_size, Asked, CaptureConfig, ChangeDetector, DisplayBackend, DisplayDescriptor, NativeDisplayBackend, Preferences,
+    Removal, Screen, Source, Spec, Want,
+};
 use sidescreen_session::host::{AudioOutput, AudioStream, InputSink, Platform, VideoOutput, VideoStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -32,43 +35,33 @@ pub fn follow_display_changes() {
 }
 
 /// The user's display choice, shared by the window and running sessions.
+///
+/// Whoever makes or removes the extended display holds `screen`, and takes
+/// `choice` after it, never the other way round. The rules themselves are in
+/// `sidescreen_display::Screen`.
 #[derive(Clone, Default)]
-pub struct Selection(Arc<Mutex<Choice>>);
+pub struct Selection {
+    choice: Arc<Mutex<Choice>>,
+    screen: Arc<Mutex<Screen<NativeDisplayBackend>>>,
+}
 
 #[derive(Default)]
 struct Choice {
-    source: Source,
+    want: Want,
     preferences: Preferences,
     /// Where the preferences are kept. `None`: they are not.
     file: Option<PathBuf>,
-    idle: Idle,
     /// What the phone that streams asks for.
     wishes: Wishes,
-    /// A mode that the phone asked for and the user of the Mac has overruled.
-    overruled: Wished,
-    /// Width, height and speed of the extended display that was made.
-    made: (u32, u32, u16),
-    /// The extended display was made for a phone, not chosen on the Mac.
-    borrowed: bool,
+    /// What is wrong with the extended display, for the window.
+    problem: Option<String>,
 }
 
+const NOT_REMOVED: &str = "The Mac has not removed the second screen yet. Look in System Preferences → Displays.";
+
 impl Choice {
-    fn mode(&self) -> Wished {
-        if self.wishes.mode == self.overruled { Wished::Mac } else { self.wishes.mode }
-    }
-
-    /// What to show now: the Mac's choice unless the phone asks otherwise.
-    fn effective(&self) -> Source {
-        match self.mode() {
-            Wished::Mac => self.source,
-            Wished::Extend => Source::Extra,
-            Wished::Mirror if self.source == Source::Extra => Source::Main,
-            Wished::Mirror => self.source,
-        }
-    }
-
     /// The extended display as it should be now.
-    fn extended_spec(&self) -> (u32, u32, u16) {
+    fn extended_spec(&self) -> Spec {
         let (w, h) = match self.wishes.desktop {
             (0, 0) => self.preferences.size.pixels(),
             wished => wished,
@@ -94,27 +87,43 @@ impl Selection {
     pub fn remembered(file: PathBuf) -> Self {
         let preferences: Preferences = sidescreen_storage::load_json(&file).unwrap_or_default();
         let source = if preferences.extended { Source::Extra } else { Source::Main };
-        Self(Arc::new(Mutex::new(Choice { source, preferences, file: Some(file), ..Choice::default() })))
+        let choice = Choice { want: Want::new(source), preferences, file: Some(file), ..Choice::default() };
+        Self { choice: Arc::new(Mutex::new(choice)), ..Self::default() }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Choice> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.choice.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn screen(&self) -> std::sync::MutexGuard<'_, Screen<NativeDisplayBackend>> {
+        self.screen.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn get(&self) -> Source {
-        self.lock().source
+        self.lock().want.source()
     }
 
     pub fn preferences(&self) -> Preferences {
         self.lock().preferences
     }
 
+    pub fn problem(&self) -> Option<String> {
+        self.lock().problem.clone()
+    }
+
+    fn report(&self, problem: Option<String>) {
+        let mut choice = self.lock();
+        if choice.problem != problem {
+            if let Some(problem) = &problem {
+                warn!("{problem}");
+            }
+            choice.problem = problem;
+        }
+    }
+
     fn set(&self, source: Source) {
         let mut choice = self.lock();
-        choice.overruled = choice.wishes.mode;
-        choice.borrowed = false;
-        choice.source = source;
-        choice.idle = Idle::default();
+        choice.want.choose(source);
         choice.preferences.extended = source == Source::Extra;
         choice.save();
     }
@@ -122,140 +131,93 @@ impl Selection {
     /// What the streaming phone asks for; the default once it has left.
     pub fn wish(&self, wishes: Wishes) {
         let mut choice = self.lock();
-        if choice.wishes.mode != wishes.mode {
-            choice.overruled = Wished::Mac;
-        }
+        choice.want.ask(match wishes.mode {
+            Wished::Mac => Asked::Mac,
+            Wished::Extend => Asked::Extend,
+            Wished::Mirror => Asked::Mirror,
+        });
         choice.wishes = wishes;
-        choice.idle = Idle::default();
     }
 
     /// The display to stream right now.
     pub fn display(&self) -> Option<DisplayDescriptor> {
         let displays = NativeDisplayBackend.enumerate().ok()?;
-        let source = self.lock().effective();
+        let source = self.lock().want.effective();
         source.choose(&displays).cloned()
     }
 
     /// Switch to another display, creating or removing the extended one.
     pub fn switch(&self, source: Source) -> Result<()> {
+        let mut screen = self.screen();
         if source == Source::Extra {
-            // Not inside the call: the lock would still be held there.
-            let spec = self.lock().extended_spec();
-            self.create_extended(spec)?;
+            make(&mut screen, self.lock().extended_spec(), self.preferences().origin)?;
             self.set(source);
         } else {
-            // Leave the extended display before it disappears.
+            // Leave the extended display before it disappears. The capture
+            // that is still reading it, if any, is almost always still alive
+            // at this point: the restart that actually drops it only follows
+            // once this call returns. So `InUse` here is the ordinary case,
+            // not a problem: `start_once` removes the display once that
+            // capture is really gone. Only a longer-standing block is worth
+            // failing this switch over.
             self.set(source);
-            remove_extended()?;
+            match screen.remove_and_wait()? {
+                Removal::Gone | Removal::InUse => {}
+                other => bail!("{NOT_REMOVED} ({other:?})"),
+            }
         }
+        self.report(None);
         Ok(())
     }
 
-    /// Another size or speed. An extended display that exists is made anew.
+    /// Another size or speed. An extended display that exists is made anew,
+    /// at once or, while it is being captured, when the video starts again.
     pub fn change(&self, change: impl FnOnce(&mut Preferences)) -> Result<()> {
+        let mut screen = self.screen();
         let size = self.preferences().size;
         {
             let mut choice = self.lock();
             change(&mut choice.preferences);
             choice.save();
         }
-        if self.preferences().size != size && extended()?.is_some() {
-            remove_extended()?;
-            let spec = self.lock().extended_spec();
-            self.create_extended(spec)?;
+        if self.preferences().size != size && screen.id().is_some() && !screen.is_in_use() {
+            make(&mut screen, self.lock().extended_spec(), self.preferences().origin)?;
         }
         Ok(())
     }
 
     /// Call now and then. Notes where the user put the extended display, and
-    /// removes it when no phone has watched it for a while.
+    /// removes it when no phone has watched it for a while. `watched`: a phone
+    /// is connected.
     pub fn tend(&self, watched: bool) {
-        {
-            let choice = self.lock();
-            // A phone that only borrowed it leaves it behind for a while, so
-            // that a loose cable does not move every window.
-            if choice.source != Source::Extra && (!choice.borrowed || choice.effective() == Source::Extra) {
-                return;
-            }
-        }
-        // Not while it is being made: it is not in its place yet.
-        let Ok(changing) = changing().try_lock() else { return };
-        let Ok(Some(display)) = extended() else { return };
-        let mut choice = self.lock();
-        if choice.idle.should_remove(Instant::now(), watched) {
-            choice.idle = Idle::default();
-            drop((choice, changing));
-            if let Err(e) = remove_extended() {
-                warn!("removing the extended display: {e}");
-            }
-            return;
-        }
-        let origin = display.numeric_id().and_then(|id| NativeDisplayBackend.origin(id));
-        if choice.source == Source::Extra && origin.is_some() && origin != choice.preferences.origin {
-            choice.preferences.origin = origin;
-            choice.save();
-        }
-    }
-
-    /// Make the extended display of this size and speed, unless it is there.
-    fn create_extended(&self, spec: (u32, u32, u16)) -> Result<()> {
-        let _one_at_a_time = lock_extended();
-        if let Some(there) = extended()? {
-            if self.lock().made == spec {
-                return Ok(());
-            }
-            NativeDisplayBackend.remove_virtual(&there.id)?;
-        }
-        let preferences = self.preferences();
-        let (w, h, fps) = spec;
-        let d = NativeDisplayBackend.create_virtual(w, h, fps, false)?;
-        info!("Extended display created: {}", d.id);
-        // The new display takes a moment to come up.
-        let is_up = || NativeDisplayBackend.enumerate().is_ok_and(|all| all.iter().any(|x| x.id == d.id));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !is_up() {
-            if Instant::now() > deadline {
-                NativeDisplayBackend.remove_virtual(&d.id)?;
-                bail!("macOS did not activate the extended display");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if let Ok(id) = d.id.parse() {
-            // macOS may remember an old "mirror" arrangement for it.
-            if let Err(e) = NativeDisplayBackend.set_mode(id, DisplayMode::Extended) {
-                warn!("arranging the extended display: {e}");
-            }
-            if let Some(origin) = preferences.origin {
-                if let Err(e) = NativeDisplayBackend.move_to(id, origin) {
-                    warn!("putting the extended display back: {e}");
+        // Not while it is being made or removed.
+        let Ok(mut screen) = self.screen.try_lock() else { return };
+        match screen.tend(watched, Instant::now()) {
+            Ok(Removal::Kept) => {
+                let Some(id) = screen.id().and_then(|id| id.parse().ok()) else { return };
+                let Some(origin) = NativeDisplayBackend.origin(id) else { return };
+                let listed = NativeDisplayBackend.enumerate().is_ok_and(|all| all.iter().any(|d| d.numeric_id() == Some(id)));
+                let mut choice = self.lock();
+                if listed && choice.want.source() == Source::Extra && choice.preferences.origin != Some(origin) {
+                    choice.preferences.origin = Some(origin);
+                    choice.save();
                 }
             }
+            Ok(Removal::Gone) => self.report(None),
+            Ok(Removal::InUse | Removal::Waiting) => {}
+            Ok(Removal::Stuck | Removal::Blocked) => self.report(Some(NOT_REMOVED.into())),
+            Err(e) => self.report(Some(format!("{NOT_REMOVED} ({e})"))),
         }
-        let mut choice = self.lock();
-        choice.made = spec;
-        choice.borrowed = choice.source != Source::Extra;
-        Ok(())
     }
 }
 
-fn extended() -> Result<Option<DisplayDescriptor>> {
-    Ok(NativeDisplayBackend.enumerate()?.into_iter().find(|d| d.is_virtual))
-}
-
-/// Held while the extended display is made or removed.
-fn changing() -> &'static Mutex<()> {
-    static CHANGING: Mutex<()> = Mutex::new(());
-    &CHANGING
-}
-
-fn lock_extended() -> std::sync::MutexGuard<'static, ()> {
-    changing().lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn remove_extended() -> Result<()> {
-    let _one_at_a_time = lock_extended();
-    if let Some(d) = extended()? {
-        NativeDisplayBackend.remove_virtual(&d.id)?;
+fn make(screen: &mut Screen<NativeDisplayBackend>, spec: Spec, origin: Option<(i32, i32)>) -> Result<()> {
+    let before = screen.id().map(str::to_owned);
+    for warning in screen.make(spec, origin)? {
+        warn!("{warning}");
+    }
+    if let Some(id) = screen.id().filter(|id| before.as_deref() != Some(*id)) {
+        info!("Extended display created: {id}");
     }
     Ok(())
 }
@@ -325,16 +287,19 @@ impl Platform for Mac {
 
 impl Mac {
     fn start_once(&self, out: VideoOutput, limit: StreamLimit) -> Result<Box<dyn VideoStream>> {
+        // Held until the capture has its lease on the display it reads.
+        let mut screen = self.selection.screen();
         let (source, spec, wishes, overruled, fps) = {
             let c = self.selection.lock();
-            (c.effective(), c.extended_spec(), c.wishes, c.mode() != c.wishes.mode, c.fps())
+            (c.want.effective(), c.extended_spec(), c.wishes, c.want.is_overruled(), c.fps())
         };
         let mut note = String::new();
         if overruled {
             note = "Another screen was chosen on the Mac.".into();
         }
         if source == Source::Extra {
-            if let Err(e) = self.selection.create_extended(spec) {
+            let origin = self.selection.preferences().origin;
+            if let Err(e) = make(&mut screen, spec, origin) {
                 let usual = self.selection.preferences();
                 let (w, h) = usual.size.pixels();
                 if (spec.0, spec.1) == (w, h) {
@@ -342,8 +307,23 @@ impl Mac {
                 }
                 // macOS refused the wished size: the usual one instead.
                 warn!("an extended display of {}x{}: {e}", spec.0, spec.1);
-                self.selection.create_extended((w, h, usual.fps))?;
+                make(&mut screen, (w, h, usual.fps), origin)?;
                 note = format!("The Mac cannot make a {} x {} desktop. This is {w} x {h}.", spec.0, spec.1);
+            }
+            self.selection.report(None);
+        } else {
+            // Not wanted any more. The previous capture has stopped by now,
+            // and the windows on it move to the remaining screens with it.
+            match screen.remove_and_wait() {
+                Ok(Removal::Gone) => self.selection.report(None),
+                other => {
+                    let why = match &other {
+                        Ok(removal) => format!(" ({removal:?})"),
+                        Err(e) => format!(" ({e})"),
+                    };
+                    self.selection.report(Some(format!("{NOT_REMOVED}{why}")));
+                    note = NOT_REMOVED.into();
+                }
             }
         }
         let d = self.selection.display().context("No display found")?;
@@ -356,9 +336,12 @@ impl Mac {
             fit_stream_size(d.width, d.height, limit.width, limit.height)
         };
         let config = CaptureConfig { display_id, width, height, fps };
+        let uses = screen.lease(&d.id);
+        drop(screen);
         let (selection, mut detector) = (self.selection.clone(), ChangeDetector::new(&d));
         let changed = move || detector.observe(selection.display().as_ref());
         let mut capture = Capture::start(&config, bitrate(limit), out, Arc::clone(&self.diagnostics), changed)?;
+        capture.uses = uses;
         capture.shown = DisplayState { extended: d.is_virtual, width: d.width, height: d.height, fps, note };
         Ok(Box::new(capture))
     }

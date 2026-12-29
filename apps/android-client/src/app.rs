@@ -9,7 +9,8 @@ use crate::system::Environment;
 use crate::{Glue, Looper, Resources};
 use sidescreen_base::handover::Wake;
 use sidescreen_base::{info, warn, Error};
-use sidescreen_core::phone::{PhoneSettings, Resolution, ScreenMode};
+use sidescreen_core::phone::{PhoneSettings, ScreenMode};
+use sidescreen_core::played::Played;
 use sidescreen_diagnostics::FrameMeter;
 use sidescreen_input::{Gesture, Gestures, Placement};
 use sidescreen_protocol::{AudioState, DisplayMode, InputEvent, PointerAction, DEFAULT_PORT, StreamLimit, Wishes};
@@ -38,6 +39,7 @@ const DRAWS_AFTER_RESIZE: u32 = 3;
 
 /// How often the values on the diagnostics page are read again.
 const DIAGNOSE_EVERY: Duration = Duration::from_secs(1);
+const NO_SIZE: &str = "This phone cannot play the picture at this size or any smaller one. Choose Reset all in Settings to try again.";
 const NOT_SAVED: &str = "This phone could not save the settings. Is its storage full?";
 
 /// How far a finger may tremble and still tap, in dp.
@@ -110,8 +112,13 @@ struct App {
     shown: Option<Shown>,
     /// The phone's screen, longer side first.
     screen_size: (u32, u32),
-    /// The resolution that was last streamed.
-    worked: (Resolution, (u32, u32)),
+    /// Which picture sizes this phone can and cannot play.
+    played: Played,
+    played_file: Option<PathBuf>,
+    /// The size last handed to the decoder of this connection.
+    attempted: (u32, u32),
+    /// A picture has come out of the present decoder.
+    proven: bool,
     /// For the user, with the time.
     last_error: Option<String>,
     last_connection: Option<String>,
@@ -152,6 +159,9 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
 
     let directory = own_directory(activity);
     let (me, trusted) = open_identity(activity, directory.as_deref());
+    let played_file = directory.as_ref().map(|d| d.join("sizes.json"));
+    let device = format!("{} {}", property(c"ro.build.fingerprint").unwrap_or_default(), env!("CARGO_PKG_VERSION"));
+    let played = played_file.as_deref().map_or_else(|| Played::new(&*device), |f| Played::load(f, &device));
     let settings_file = directory.map(|d| d.join("settings.json"));
     let settings = open_settings(settings_file.as_deref());
     let (tx, rx) = mpsc::channel();
@@ -185,7 +195,10 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         mac_sound: None,
         shown: None,
         screen_size: (1920, 1080),
-        worked: (Resolution::FullHd, settings.custom),
+        played,
+        played_file,
+        attempted: (0, 0),
+        proven: false,
         last_error: None,
         last_connection: None,
         diagnose_at: None,
@@ -226,7 +239,7 @@ pub(crate) fn run(glue: &Glue, activity: *mut ANativeActivity) {
         }
         app.look_after_link();
         app.sound.set_paused(!app.is_visible());
-        app.ui.set_live(app.shown.clone(), app.sound_state());
+        app.ui.set_live(app.live_display(), app.sound_state());
         glue.set_rotation(app.settings.rotation);
         app.diagnose(glue);
         if app.retry_window_at.is_some_and(|t| Instant::now() >= t) {
@@ -386,6 +399,12 @@ impl App {
         let new_picture = self.source.as_ref().and_then(|s| s.latest());
         let mut redraw = new_picture.is_some();
         if let Some(p) = new_picture {
+            // Only now is this size known to work.
+            if let Some(source) = self.source.as_ref().filter(|_| !std::mem::replace(&mut self.proven, true)) {
+                if self.played.confirm((source.width, source.height)) {
+                    self.save_played();
+                }
+            }
             let previous = self.pictures[0].replace(p);
             self.pictures[1] = previous;
             if self.renderer.is_some() {
@@ -453,6 +472,11 @@ impl App {
             self.release_video_touch(); // while that may still be sent
         }
         let before = (self.wishes(), self.limit());
+        // "Reset all" also means: try every size again.
+        if new == PhoneSettings::default() && self.settings != new {
+            self.played.forget();
+            self.save_played();
+        }
         self.settings = new;
         self.sound.set_volume(new.volume, new.muted);
         // Also in the middle of a stream.
@@ -474,10 +498,49 @@ impl App {
         }
     }
 
-    /// The largest picture to ask for, longer side first.
-    fn limit(&self) -> StreamLimit {
+    /// The size that the user wants, longer side first.
+    fn wanted(&self) -> (u32, u32) {
         let (w, h) = self.settings.size(self.screen_size);
-        StreamLimit { width: w.max(h).clamp(640, 3840), height: w.min(h).clamp(360, 2160) }
+        (w.max(h).clamp(640, 3840), w.min(h).clamp(360, 2160))
+    }
+
+    /// The largest picture to ask for: what the user wants, unless this phone
+    /// could not play that.
+    fn limit(&self) -> StreamLimit {
+        let wanted = self.wanted();
+        let (width, height) = self.played.choose(wanted).unwrap_or(wanted);
+        StreamLimit { width, height }
+    }
+
+    /// The size of a desktop made for this phone, the way round that the user
+    /// wants and no larger than [`limit`](Self::limit).
+    fn desktop(&self) -> (u32, u32) {
+        let (wanted, limit) = (self.settings.size(self.screen_size), self.limit());
+        if (limit.width, limit.height) == self.wanted() {
+            wanted
+        } else if wanted.1 > wanted.0 {
+            (limit.height, limit.width)
+        } else {
+            (limit.width, limit.height)
+        }
+    }
+
+    fn save_played(&self) {
+        if let Some(Err(e)) = self.played_file.as_ref().map(|f| self.played.save(f)) {
+            warn!("the picture sizes are not saved: {e}");
+        }
+    }
+
+    /// What the Mac shows, what of it is played, and why that may be less.
+    fn live_display(&self) -> Option<Shown> {
+        let mut shown = self.shown.clone()?;
+        shown.video = self.source.as_ref().filter(|_| self.proven).map_or((0, 0), |s| (s.width, s.height));
+        let wanted = self.wanted();
+        if self.played.choose(wanted) != Some(wanted) {
+            let less = format!("This phone could not play {} × {}.", wanted.0, wanted.1);
+            shown.note = if shown.note.is_empty() { less } else { format!("{} {less}", shown.note) };
+        }
+        Some(shown)
     }
 
     /// What to ask of the Mac besides the size of the picture.
@@ -485,7 +548,7 @@ impl App {
         let s = &self.settings;
         let (mode, desktop) = match s.mode {
             ScreenMode::Mac => (DisplayMode::Mac, (0, 0)),
-            ScreenMode::Extend => (DisplayMode::Extend, Some(s.size(self.screen_size)).filter(|&d| Wishes::is_desktop_size(d)).unwrap_or((0, 0))),
+            ScreenMode::Extend => (DisplayMode::Extend, Some(self.desktop()).filter(|&d| Wishes::is_desktop_size(d)).unwrap_or((0, 0))),
             ScreenMode::Mirror => (DisplayMode::Mirror, (0, 0)),
         };
         Wishes { audio: s.audio, mode, desktop, fps: s.fps }
@@ -641,6 +704,8 @@ impl App {
         self.comparison = None;
         self.pictures = [None, None];
         self.source = None;
+        self.attempted = (0, 0);
+        self.proven = false;
         self.meter = FrameMeter::default();
         self.mac_sound = None;
         self.shown = None;
@@ -690,7 +755,7 @@ impl App {
             }
             Event::News(client::Event::Display(d)) => {
                 info!("The Mac shows {d:?}");
-                self.shown = Some(Shown { extended: d.extended, width: d.width, height: d.height, fps: d.fps, note: d.note });
+                self.shown = Some(Shown { extended: d.extended, width: d.width, height: d.height, fps: d.fps, note: d.note, video: (0, 0) });
                 Do::Nothing
             }
             Event::News(client::Event::Sound(state)) => {
@@ -700,15 +765,21 @@ impl App {
             }
             Event::News(client::Event::Streaming) => {
                 self.macs.streaming();
-                self.worked = (self.settings.resolution, self.settings.custom);
                 self.last_connection = local_day(now_since_1970()).zip(local_clock()).map(|(day, time)| format!("{day}, {time}"));
                 Do::Nothing
             }
+            Event::News(client::Event::Picture { width, height }) => {
+                self.attempted = (width, height);
+                Do::Nothing
+            }
             Event::Video(source) => {
+                self.proven = false;
                 self.source = Some(source);
                 Do::Nothing
             }
             Event::Ended(result) => {
+                let key = link.mac.as_ref().map(|m| m.1);
+                let attempted = self.attempted;
                 self.link = None;
                 self.look_at = Instant::now() + if result.is_ok() { RENEW } else { LOOK_AGAIN };
                 if let Err(f) = &result {
@@ -719,15 +790,18 @@ impl App {
                 self.last_end = result.as_ref().map_or_else(|f| f.problem, |()| Problem::NoAnswer);
                 self.connection_gone();
                 self.macs.gone(&result, Instant::now());
-                // Back to the last size that this phone did play.
-                let is_too_large = matches!(&result, Err(f) if f.problem == Problem::Picture);
-                if is_too_large && self.worked != (self.settings.resolution, self.settings.custom) {
-                    let (refused, (resolution, custom)) = (self.settings.resolution.name(), self.worked);
-                    self.set_settings(PhoneSettings { resolution, custom, ..self.settings });
-                    self.ui.set_settings(self.settings);
-                    let back = resolution.name();
-                    self.macs.complain(format!("This phone cannot play {refused}. The resolution is {back} again. Please connect once more."));
-                    self.worked = (resolution, custom);
+                // Never the same size again: ask for less, or stop.
+                if matches!(&result, Err(f) if f.problem == Problem::Picture) && attempted != (0, 0) {
+                    let learned = self.played.refuse(attempted);
+                    self.save_played();
+                    let (w, h) = attempted;
+                    match key.filter(|_| learned).zip(self.played.choose(self.wanted())) {
+                        Some((key, (width, height))) => {
+                            let why = format!("This phone cannot play {w} × {h}. Trying {width} × {height}.");
+                            self.macs.try_again(&key, why, Instant::now());
+                        }
+                        None => self.macs.give_up(NO_SIZE),
+                    }
                 }
                 if self.macs.phase() == Phase::Reconnecting {
                     info!("Trying to reconnect");
@@ -744,6 +818,7 @@ impl App {
         match next {
             Do::Nothing => {}
             Do::RequestTrust => remote.request_trust(),
+            Do::Start if self.played.choose(self.wanted()).is_none() => self.macs.give_up(NO_SIZE),
             Do::Start => {
                 if self.macs.host_limits() {
                     remote.limit(self.limit());

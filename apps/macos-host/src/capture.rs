@@ -15,7 +15,7 @@ use crate::cf::{self, optional_symbol, CFTypeRef, Cf};
 use crate::encoder::Encoder;
 use crate::surface::Surface;
 use sidescreen_base::{bail, info, warn, Context as _, Result};
-use sidescreen_display::CaptureConfig;
+use sidescreen_display::{CaptureConfig, InUse};
 use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::DisplayState;
 use sidescreen_session::host::{VideoOutput, VideoStream};
@@ -172,6 +172,9 @@ pub struct Capture {
     pacer: Option<JoinHandle<()>>,
     /// What the phone is told that it sees.
     pub shown: DisplayState,
+    /// Keeps the extended display while this reads it. Given up after `drop`
+    /// has stopped the capture.
+    pub uses: Option<InUse>,
 }
 
 impl VideoStream for Capture {
@@ -239,7 +242,7 @@ impl Capture {
             descriptor: &DESCRIPTOR,
             context: Arc::clone(&inner),
         }));
-        let mut capture = Self { inner, stream: None, stop, queue, block, pacer: None, shown: DisplayState::default() };
+        let mut capture = Self { inner, stream: None, stop, queue, block, pacer: None, shown: DisplayState::default(), uses: None };
 
         let frame_time = cf::double(1.0 / f64::from(config.fps.max(1)));
         let properties = cf::dictionary(&[
@@ -301,6 +304,13 @@ impl Drop for Capture {
             if !*guard {
                 warn!("screen capture did not confirm that it stopped");
                 std::mem::forget(self.stream.take());
+                // Whether this capture may still be reading the extended
+                // display is now unknown. Keeping the lease, instead of
+                // letting it drop normally, tells `Screen` not to remove or
+                // remake that display: losing it under a capture that may
+                // still be running could strand windows on it, or hand the
+                // same display to a second capture at once.
+                std::mem::forget(self.uses.take());
                 return;
             }
         }

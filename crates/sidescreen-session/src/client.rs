@@ -136,6 +136,8 @@ pub enum Event {
     },
     /// The Mac accepted the request to show its screen.
     Streaming,
+    /// A picture of this size is about to go to the decoder.
+    Picture { width: u32, height: u32 },
     /// What it shows now.
     Display(DisplayState),
     /// Whether its sound is coming.
@@ -504,17 +506,27 @@ struct VideoState {
     receiver: VideoStreamReceiver,
     assembler: VideoChunkAssembler,
     decoder_ready: bool,
-    /// When decoding failed, recently.
+    /// When decoding failed, or the decoder took too long, recently.
     errors: Vec<Instant>,
+    /// Set once the decoder is configured; cleared by its first picture. Past
+    /// this moment with nothing shown, the decoder is presumed stuck rather
+    /// than waited on forever.
+    awaiting_picture: Option<Instant>,
 }
 
-/// Every phone that runs the app can play as much.
-const EASY_PIXELS: u64 = 1920 * 1088;
+/// A decoder that fails this often in the same stretch has had a fair chance;
+/// one bad moment does not condemn a resolution that may simply need a retry.
 const TOO_MANY_ERRORS: usize = 3;
 const ERRORS_WITHIN: Duration = Duration::from_secs(20);
 
-fn is_large(c: &VideoConfig) -> bool {
-    u64::from(c.width) * u64::from(c.height) > EASY_PIXELS
+/// How long a freshly configured decoder gets to show a first picture, before
+/// it is treated the same as a decode error. Grows with repeated trouble
+/// (bounded by `TOO_MANY_ERRORS`), so a slow but genuine start is not punished
+/// as harshly as a decoder that is truly stuck.
+const FIRST_PICTURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn picture_timeout(failures_so_far: usize) -> Duration {
+    FIRST_PICTURE_TIMEOUT * (failures_so_far.min(TOO_MANY_ERRORS) as u32 + 1)
 }
 
 fn cannot_play(e: &Error) -> Failure {
@@ -535,6 +547,7 @@ fn read_loop(
         assembler: VideoChunkAssembler::default(),
         decoder_ready: false,
         errors: Vec::new(),
+        awaiting_picture: None,
     };
     let mut trust = Trust::Idle;
     let mut rate = BEFORE_STREAMING;
@@ -549,6 +562,13 @@ fn read_loop(
         }
         if trust.check(remote, events) == Next::End {
             return Ok(());
+        }
+        // A socket read returns at least this often even with nothing to
+        // read, so a decoder that never shows anything is still caught.
+        if video.awaiting_picture.is_some_and(|t| Instant::now() >= t) {
+            if let Some(failure) = video.fail(remote, "the decoder produced no picture in time".into()) {
+                return Err(failure);
+            }
         }
         let started = remote.shared.started.load(Ordering::Acquire);
         if started {
@@ -604,6 +624,7 @@ fn read_loop(
                 if !std::mem::replace(&mut streaming, true) {
                     events(Event::Streaming);
                 }
+                events(Event::Picture { width: config.width, height: config.height });
                 video.receiver.on_config(config.clone());
                 video.config = Some(config);
                 video.decoder_ready = false;
@@ -612,10 +633,15 @@ fn read_loop(
                 let config = video.config.as_ref().context("CodecConfig before VideoConfig")?;
                 let (id, annexb) = parse_codec_config(&payload).map_err(Error::from)?;
                 let codec = Codec::from_wire_id(id).context("unknown codec")?;
-                sink.configure(config, codec, annexb).map_err(|e| if is_large(config) { cannot_play(&e) } else { e.into() })?;
+                // The decoder flatly refusing this configuration is strong
+                // evidence against the resolution itself, so it is not given
+                // the bounded retries that a decode error or a timeout are:
+                // trying again would most likely fail the same way.
+                sink.configure(config, codec, annexb).map_err(|e| cannot_play(&e))?;
                 video.receiver.on_reset();
                 video.assembler.reset();
                 video.decoder_ready = true;
+                video.awaiting_picture = Some(Instant::now() + picture_timeout(video.errors.len()));
             }
             MessageKind::VideoFrame => {
                 let result = video.on_chunk(&payload, sink);
@@ -624,19 +650,20 @@ fn read_loop(
                 if let Some(n) = last_chunk_of(&payload) {
                     let _ = remote.tx.send(Outgoing::FrameAck(n));
                 }
-                if let Err(e) = result {
-                    warn!("video: {e}; requesting a fresh stream");
-                    // A large picture may simply be too much for the phone.
-                    let now = Instant::now();
-                    video.errors.retain(|t| now - *t < ERRORS_WITHIN);
-                    video.errors.push(now);
-                    if video.config.as_ref().is_some_and(is_large) && video.errors.len() >= TOO_MANY_ERRORS {
-                        return Err(cannot_play(&e));
+                match result {
+                    Ok(true) => {
+                        // A picture came out: whatever trouble came before is
+                        // behind the decoder now, not evidence against it.
+                        video.awaiting_picture = None;
+                        video.errors.clear();
                     }
-                    video.receiver.on_reset();
-                    video.assembler.reset();
-                    video.decoder_ready = false;
-                    let _ = remote.tx.try_send(Outgoing::Reset(e.to_string()));
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!("video: {e}; requesting a fresh stream");
+                        if let Some(failure) = video.fail(remote, e.to_string()) {
+                            return Err(failure);
+                        }
+                    }
                 }
             }
             MessageKind::Ping => {
@@ -662,20 +689,158 @@ fn last_chunk_of(payload: &[u8]) -> Option<u64> {
 }
 
 impl VideoState {
-    fn on_chunk(&mut self, payload: &[u8], sink: &mut dyn VideoSink) -> Result<()> {
+    /// `true` if an access unit actually reached the decoder: that is the
+    /// best proof from here that it is alive, not merely that this chunk
+    /// happened to be the last piece of a frame.
+    fn on_chunk(&mut self, payload: &[u8], sink: &mut dyn VideoSink) -> Result<bool> {
         // After a reset, ignore frames until new parameter sets arrive.
         if !self.decoder_ready {
-            return Ok(());
+            return Ok(false);
         }
         const DATA: usize = VideoFrameHeader::WIRE_LEN + VideoChunkHeader::WIRE_LEN;
         let header = VideoFrameHeader::decode(payload)?;
         let chunk = VideoChunkHeader::decode(&payload[VideoFrameHeader::WIRE_LEN..])?;
         let Some((header, access_unit)) = self.assembler.push(&header, &chunk, &payload[DATA..])? else {
-            return Ok(());
+            return Ok(false);
         };
         if self.receiver.on_frame(&header)? {
             sink.decode(&access_unit, header.timestamp_micros, header.keyframe)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// A decode error, or a decoder that took too long: ask the Mac for a
+    /// fresh stream unless this has happened often enough lately to call the
+    /// resolution itself the problem rather than a bad moment.
+    fn fail(&mut self, remote: &Remote, why: String) -> Option<Failure> {
+        let now = Instant::now();
+        self.errors.retain(|t| now - *t < ERRORS_WITHIN);
+        self.errors.push(now);
+        self.awaiting_picture = None;
+        if self.errors.len() >= TOO_MANY_ERRORS {
+            return Some(Failure::new(Problem::Picture, format!("This phone cannot play the picture: {why}")));
+        }
+        self.receiver.on_reset();
+        self.assembler.reset();
+        self.decoder_ready = false;
+        let _ = remote.tx.try_send(Outgoing::Reset(why));
+        None
+    }
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::*;
+    use sidescreen_protocol::split_video_payload;
+
+    fn remote() -> (Remote, mpsc::Receiver<Outgoing>) {
+        let (tx, rx) = mpsc::sync_channel(8);
+        (Remote { tx, shared: Arc::default() }, rx)
+    }
+
+    fn ready() -> VideoState {
+        let mut receiver = VideoStreamReceiver::new();
+        receiver.on_config(VideoConfig { width: 1280, height: 720, fps: 60, codec: "h264".into(), bitrate_bps: 0 });
+        VideoState {
+            config: None,
+            receiver,
+            assembler: VideoChunkAssembler::default(),
+            decoder_ready: true,
+            errors: Vec::new(),
+            awaiting_picture: None,
+        }
+    }
+
+    /// Does nothing but remember that it was asked to decode.
+    #[derive(Default)]
+    struct Mute(usize);
+    impl VideoSink for Mute {
+        fn configure(&mut self, _: &VideoConfig, _: Codec, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn decode(&mut self, _: &[u8], _: u64, _: bool) -> Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    fn chunks(keyframe: bool, sequence: u64) -> Vec<Vec<u8>> {
+        let header = VideoFrameHeader { timestamp_micros: 1, sequence, keyframe, width: 1280, height: 720, codec: 0 };
+        split_video_payload(&header, &[7; 10]).unwrap()
+    }
+
+    /// One chunk of a frame that never completes: it truthfully says there is
+    /// a second chunk still coming, which in this test never does — as real
+    /// as a chunk the cable drops.
+    fn one_of_two_chunks(keyframe: bool, sequence: u64) -> Vec<u8> {
+        let header = VideoFrameHeader { timestamp_micros: 1, sequence, keyframe, width: 1280, height: 720, codec: 0 };
+        let meta = VideoChunkHeader { index: 0, count: 2, total_len: 20 };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&header.encode());
+        payload.extend_from_slice(&meta.encode());
+        payload.extend_from_slice(&[7; 10]);
+        payload
+    }
+
+    #[test]
+    fn a_complete_keyframe_reaches_the_decoder() {
+        let mut v = ready();
+        let mut sink = Mute::default();
+        let mut decoded = false;
+        for chunk in chunks(true, 1) {
+            decoded |= v.on_chunk(&chunk, &mut sink).unwrap();
+        }
+        assert!(decoded && sink.0 == 1);
+    }
+
+    /// A frame whose chunks never all arrive: as real as a packet that the
+    /// cable drops. Nothing errors, and nothing ever reaches the decoder
+    /// either, which is exactly the silent stall the timeout is for.
+    #[test]
+    fn an_incomplete_frame_never_reaches_the_decoder() {
+        let mut v = ready();
+        let mut sink = Mute::default();
+        assert_eq!(v.on_chunk(&one_of_two_chunks(true, 1), &mut sink).unwrap(), false);
+        assert_eq!(sink.0, 0, "never decoded: exactly the silent stall the timeout is for");
+    }
+
+    #[test]
+    fn a_bad_moment_is_retried_before_the_resolution_is_blamed() {
+        let (remote, rx) = remote();
+        let mut v = ready();
+        for n in 1..TOO_MANY_ERRORS {
+            v.decoder_ready = true;
+            assert!(v.fail(&remote, format!("try {n}")).is_none(), "retried, not given up");
+            assert!(!v.decoder_ready, "reset for a fresh attempt");
+            assert!(matches!(rx.try_recv(), Ok(Outgoing::Reset(_))), "asked the Mac for a fresh stream");
+        }
+        let failure = v.fail(&remote, "the last straw".into()).expect("evidence enough by now");
+        assert_eq!(failure.problem, Problem::Picture);
+        assert!(rx.try_recv().is_err(), "no further retry once given up");
+    }
+
+    #[test]
+    fn a_picture_leaves_no_evidence_against_the_resolution() {
+        let (remote, _rx) = remote();
+        let mut v = ready();
+        v.fail(&remote, "one bad moment".into());
+        assert!(!v.errors.is_empty());
+        v.decoder_ready = true; // as a fresh CodecConfig would set it
+        let mut sink = Mute::default();
+        for chunk in chunks(true, 1) {
+            if v.on_chunk(&chunk, &mut sink).unwrap() {
+                v.awaiting_picture = None;
+                v.errors.clear();
+            }
+        }
+        assert!(v.errors.is_empty(), "a working picture clears the trouble that came before it");
+    }
+
+    #[test]
+    fn the_wait_for_a_first_picture_is_bounded_and_grows_with_trouble() {
+        assert!(picture_timeout(0) < picture_timeout(1));
+        assert!(picture_timeout(1) < picture_timeout(2));
+        assert_eq!(picture_timeout(TOO_MANY_ERRORS), picture_timeout(TOO_MANY_ERRORS + 50), "capped, not unbounded");
     }
 }

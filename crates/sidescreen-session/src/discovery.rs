@@ -432,6 +432,20 @@ impl Macs {
         renewal.into_iter().chain(reconnect).chain(notice).min()
     }
 
+    /// Connect once more by itself, after the app has changed what it asks for.
+    pub fn try_again(&mut self, key: &PublicKey, why: impl Into<String>, now: Instant) {
+        if self.trust_is_mutual() && self.here.as_ref().is_some_and(|h| h.key == *key) {
+            self.intent = Intent::Reconnect(*key, now + RECONNECT_FOR);
+        }
+        self.complain(why);
+    }
+
+    /// There is no use in going on: say why, and ask for nothing more.
+    pub fn give_up(&mut self, why: impl Into<String>) {
+        self.intent = Intent::Nothing;
+        self.complain(why);
+    }
+
     // ── What the user does ────────────────────────────────────────────────
 
     /// A tap on a Mac in the list.
@@ -938,5 +952,32 @@ mod tests {
         // missing on the Mac, or the question on the phone waits or was refused.
         let usb = Usb { debugging: Some(true), power: Some(true) };
         assert_eq!(Missing::after(Problem::NoCable, usb), Missing::Mac);
+    }
+
+    #[test]
+    fn a_picture_too_large_is_tried_again_smaller_without_a_tap() {
+        let (mut m, now) = connected();
+        m.gone(&fail(Problem::Picture), now);
+        m.try_again(&A, "smaller", now);
+        assert_eq!(m.phase(), Phase::Reconnecting);
+        assert_eq!(m.found(A, host("MacBook", true)), Do::Start);
+    }
+
+    #[test]
+    fn once_nothing_is_left_nothing_more_is_asked_for() {
+        let (mut m, now) = connected();
+        m.gone(&fail(Problem::Picture), now);
+        m.give_up("nothing works");
+        assert_eq!(m.phase(), Phase::List);
+        assert_eq!(m.found(A, host("MacBook", true)), Do::Nothing);
+        assert_eq!(m.notice().map(|n| n.text.as_str()), Some("nothing works"));
+    }
+
+    #[test]
+    fn it_does_not_try_again_with_a_mac_that_is_gone() {
+        let (mut m, now) = connected();
+        m.gone(&fail(Problem::Picture), now);
+        m.try_again(&B, "smaller", now);
+        assert_eq!(m.phase(), Phase::List);
     }
 }

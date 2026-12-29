@@ -48,7 +48,13 @@ fn main() {
     let shown = std::env::var("RENDER_SHOWN").ok().and_then(|s| {
         let (size, fps) = s.split_once('@')?;
         let (w, h) = size.split_once('x')?;
-        Some(Shown { extended: false, width: w.parse().ok()?, height: h.parse().ok()?, fps: fps.parse().ok()?, note: String::new() })
+        Some(Shown { extended: false, width: w.parse().ok()?, height: h.parse().ok()?, fps: fps.parse().ok()?, note: String::new(), video: (0, 0) })
+    });
+    // The picture has the size of the screen unless said otherwise.
+    let shown = shown.map(|mut s| {
+        let video = std::env::var("RENDER_VIDEO").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| w.parse().ok().zip(h.parse().ok())));
+        s.video = video.unwrap_or((s.width, s.height));
+        s
     });
     let sound = match env("RENDER_SOUND", "").as_str() {
         "playing" => Sound::Playing,

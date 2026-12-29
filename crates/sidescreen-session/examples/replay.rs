@@ -33,6 +33,7 @@ struct FileMac {
     /// The one clock of pictures and sound.
     since: Instant,
     wishes: Mutex<Wishes>,
+    fit: bool,
     deaf: bool,
 }
 
@@ -89,7 +90,13 @@ impl Platform for FileMac {
         println!("STREAMING");
         println!("LIMIT {}x{}", limit.width, limit.height);
         let stop = Arc::new(AtomicBool::new(false));
-        let (units, format, stopped, since) = (Arc::clone(&self.units), self.format, Arc::clone(&stop), self.since);
+        let mut format = self.format;
+        if self.fit && (format.width > limit.width.max(limit.height) || format.height > limit.width.min(limit.height)) {
+            let by = (f64::from(limit.width) / f64::from(format.width)).min(f64::from(limit.height) / f64::from(format.height));
+            (format.width, format.height) = ((f64::from(format.width) * by) as u32 & !1, (f64::from(format.height) * by) as u32 & !1);
+        }
+        println!("PICTURE {}x{}", format.width, format.height);
+        let (units, stopped, since) = (Arc::clone(&self.units), Arc::clone(&stop), self.since);
         out.codec_config(CodecConfig { codec: Codec::H264, data: self.params.clone() });
         std::thread::spawn(move || {
             for (n, u) in (0u64..).zip(units.iter().cycle()) {
@@ -140,7 +147,9 @@ fn main() -> Result<()> {
         width: width.parse()?, height: height.parse()?, fps: fps.parse()?, bitrate_bps: 0, codec: Codec::H264,
     };
     let deaf = options.iter().any(|o| o == "--deaf");
-    let mac = FileMac { params, units: Arc::new(units), format, since: Instant::now(), wishes: Mutex::default(), deaf };
+    // Keep the picture within what the phone asks for, as the Mac does.
+    let fit = options.iter().any(|o| o == "--fit");
+    let mac = FileMac { params, units: Arc::new(units), format, since: Instant::now(), wishes: Mutex::default(), deaf, fit };
     let dir = std::path::Path::new(dir);
     let identity = Identity::load_or_create(&dir.join("identity.json"))?;
     let trusted = TrustStore::open(&dir.join("trusted.json"), &identity);

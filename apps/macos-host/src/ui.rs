@@ -598,7 +598,7 @@ impl Window {
                 let size = Size::ALL.iter().position(|s| *s == preferences.size).unwrap_or(1);
                 msg![self.size, "selectItemAtIndex:", size as isize => isize; ()];
                 msg![self.fps, "selectItemAtIndex:", isize::from(preferences.fps == 30) => isize; ()];
-                let error = self.mode_error.lock().ok().and_then(|e| e.clone());
+                let error = self.mode_error.lock().ok().and_then(|e| e.clone()).or_else(|| h.selection.problem());
                 let displays = NativeDisplayBackend.enumerate().unwrap_or_default();
                 let d = h.selection.get().choose(&displays).cloned();
                 let entries = menu(&displays, screen_name);

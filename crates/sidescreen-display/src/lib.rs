@@ -36,8 +36,10 @@
 #![allow(non_camel_case_types, dead_code, clippy::missing_safety_doc)]
 
 mod extra;
+mod lifecycle;
 mod select;
 pub use extra::{Idle, Preferences, Size, KEEP_WITHOUT_PHONE};
+pub use lifecycle::{Asked, InUse, Removal, Screen, Spec, Want, DISPLAY_TIMEOUT};
 pub use select::{menu, menu_index, ChangeDetector, Source};
 
 use sidescreen_json::{
@@ -165,6 +167,7 @@ pub trait DisplayBackend {
     fn move_to(&self, id: u32, origin: (i32, i32)) -> Result<(), DisplayError>;
 }
 
+#[derive(Default)]
 pub struct NativeDisplayBackend;
 
 impl DisplayBackend for NativeDisplayBackend {

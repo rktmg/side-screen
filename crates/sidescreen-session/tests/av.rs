@@ -7,7 +7,7 @@ use sidescreen_audio::{Packet, CHANNELS, PACKET_FRAMES};
 use sidescreen_base::{bail, Result};
 use sidescreen_protocol::{AudioState, DisplayMode, DisplayState, StreamLimit, VideoConfig, Wishes};
 use sidescreen_security::{Identity, TrustStore};
-use sidescreen_session::client::{Event, Remote, VideoSink};
+use sidescreen_session::client::{Event, Problem, Remote, VideoSink};
 use sidescreen_session::host::{
     ActiveDevice, AudioOutput, AudioStream, InputSink, Platform, Restart, Security, VideoOutput, VideoStream,
 };
@@ -30,6 +30,8 @@ struct Log {
     fail: AtomicBool,
     /// Deliver sound as fast as possible.
     flood: AtomicBool,
+    /// Videos started and stopped, in order.
+    video_events: Mutex<Vec<&'static str>>,
 }
 
 struct SoundMac(Arc<Log>);
@@ -40,7 +42,12 @@ impl Drop for Running {
         self.0.store(true, Ordering::Release);
     }
 }
-struct Video(VideoOutput, Wishes);
+struct Video(VideoOutput, Wishes, Arc<Log>);
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.2.video_events.lock().unwrap().push("stop");
+    }
+}
 impl VideoStream for Video {
     fn format(&self) -> VideoFormat {
         FORMAT
@@ -77,7 +84,8 @@ impl Platform for SoundMac {
     fn start(&self, out: VideoOutput, _: StreamLimit) -> Result<Box<dyn VideoStream>> {
         self.0.videos.fetch_add(1, Ordering::AcqRel);
         let wishes = self.0.wishes.lock().unwrap().last().copied().unwrap_or_default();
-        Ok(Box::new(Video(out, wishes)))
+        self.0.video_events.lock().unwrap().push("start");
+        Ok(Box::new(Video(out, wishes, Arc::clone(&self.0))))
     }
     fn input(&self) -> Box<dyn InputSink> {
         Box::new(NoInput)
@@ -286,6 +294,23 @@ fn another_mode_or_desktop_starts_the_picture_anew_and_keeps_the_sound() {
     });
 }
 
+/// The Mac removes the extended display when it starts the mirrored video, so
+/// the video that read it must be gone by then. It must also learn that the
+/// phone has left.
+#[test]
+fn the_old_video_has_stopped_before_the_next_one_starts() {
+    let (addr, security, log) = mac();
+    session(addr, &security, Wishes { mode: DisplayMode::Extend, ..SOUND }, |remote, rx| {
+        until(rx, "extended", |h| matches!(h, Heard::Display(d) if d.extended));
+        remote.wishes(Wishes { mode: DisplayMode::Mirror, ..SOUND });
+        until(rx, "mirrored", |h| matches!(h, Heard::Display(d) if !d.extended));
+        remote.wishes(Wishes { mode: DisplayMode::Extend, ..SOUND });
+        until(rx, "extended again", |h| matches!(h, Heard::Display(d) if d.extended));
+    });
+    eventually("told that the phone left", || log.wishes.lock().unwrap().last() == Some(&Wishes::default()));
+    assert_eq!(*log.video_events.lock().unwrap(), ["start", "stop", "start", "stop", "start", "stop"]);
+}
+
 /// Every connection starts from nothing, as after a cable or a sleeping Mac.
 #[test]
 fn sound_comes_back_on_every_new_connection() {
@@ -297,4 +322,58 @@ fn sound_comes_back_on_every_new_connection() {
         eventually("released", || log.running.load(Ordering::Acquire) == 0);
     }
     assert_eq!(log.captures.load(Ordering::Acquire), 5);
+}
+
+/// A decoder that cannot be set up, or that takes no picture.
+struct Broken {
+    setup: bool,
+    tries: usize,
+}
+impl VideoSink for Broken {
+    fn configure(&mut self, _: &VideoConfig, _: Codec, _: &[u8]) -> Result<()> {
+        self.tries += 1;
+        if self.setup {
+            return Ok(());
+        }
+        bail!("video decoder setup failed: -10000");
+    }
+    fn decode(&mut self, _: &[u8], _: u64, _: bool) -> Result<()> {
+        bail!("decoder error");
+    }
+}
+
+/// How a session with this decoder ends, and the pictures that were announced.
+fn ends_with(setup: bool) -> (Problem, Vec<(u32, u32)>, usize) {
+    let mut sink = Broken { setup, tries: 0 };
+    let (addr, security, _) = mac();
+    let conn = dial(addr, &trusted(&security, "phone")).unwrap();
+    conn.remote.start();
+    let remote = conn.remote.clone();
+    let watchdog = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(10));
+        remote.disconnect();
+    });
+    let mut announced = Vec::new();
+    let failure = conn
+        .run(&mut sink, &mut |e| {
+            if let Event::Picture { width, height } = e {
+                announced.push((width, height));
+            }
+        })
+        .expect_err("a decoder that cannot play must end the connection");
+    drop(watchdog);
+    (failure.problem, announced, sink.tries)
+}
+
+#[test]
+fn a_decoder_that_cannot_be_set_up_is_blamed_on_the_picture_at_any_size() {
+    let size = (FORMAT.width, FORMAT.height);
+    assert!(size.0 <= 1920 && size.1 <= 1080, "an ordinary size");
+    assert_eq!(ends_with(false), (Problem::Picture, vec![size], 1));
+}
+
+#[test]
+fn a_decoder_that_takes_no_picture_is_blamed_on_the_picture_after_a_few_tries() {
+    let size = (FORMAT.width, FORMAT.height);
+    assert_eq!(ends_with(true), (Problem::Picture, vec![size], 3), "set up anew twice before giving up");
 }

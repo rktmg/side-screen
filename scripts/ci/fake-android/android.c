@@ -169,7 +169,9 @@ int AImage_getCropRect(Reader **i, int *o) { o[0] = o[1] = 0; o[2] = (*i)->w; o[
 int AImage_getHardwareBuffer(Reader **i, void **o) { *o = *i; return 0; }
 void AHardwareBuffer_describe(Reader *r, unsigned *o) { o[0] = r->w; o[1] = r->h; }
 void *AMediaCodec_createDecoderByType(const char *m) { (void)m; return calloc(1, sizeof(Codec)); }
-int AMediaCodec_configure(Codec *c, void *f, void *s, void *y, unsigned g) { (void)f; (void)y; (void)g; c->r = s; return 0; }
+/* The longer side that the decoder takes at most, see the command "decoder". */
+static int decoder_max = 1 << 20;
+int AMediaCodec_configure(Codec *c, void *f, void *s, void *y, unsigned g) { (void)f; (void)y; (void)g; c->r = s; return (c->r->w > c->r->h ? c->r->w : c->r->h) > decoder_max ? -10000 : 0; }
 int AMediaCodec_start(Codec *c) { (void)c; return 0; }
 int AMediaCodec_stop(Codec *c) { (void)c; return 0; }
 int AMediaCodec_delete(Codec *c) { free(c); return 0; }
@@ -413,6 +415,7 @@ void ANativeActivity_finish(void *a) { (void)a; printf("FINISH\n"); fflush(stdou
 void ANativeActivity_setWindowFlags(void *a, unsigned add, unsigned rem) { (void)a; (void)rem; printf("KEEP SCREEN ON %d\n", add != 0); fflush(stdout); }
 int __system_property_get(const char *n, char *v) {
     if (!strcmp(n, "ro.product.model")) return sprintf(v, "Fake phone");
+    if (!strcmp(n, "ro.build.fingerprint")) return sprintf(v, "fake/phone:%d", api);
     if (!strcmp(n, "ro.build.version.release")) return sprintf(v, "%d", api == 28 ? 9 : api == 29 ? 10 : 15);
     CHECK(!strcmp(n, "ro.build.version.sdk")); return sprintf(v, "%d", api);
 }
@@ -444,6 +447,7 @@ int main(int argc, char **argv) {
             sscanf(line, "%*s %f %f %d %d %d %d %d", &density, &font_scale, &cut[0], &cut[1], &cut[2], &cut[3], &reader_on);
             if (started) cb.configuration(&a);
         } else if (!strcmp(c, "api")) { sscanf(line, "%*s %d", &api); CHECK(api == 28 || api == 29 || api == 35); }
+        else if (!strcmp(c, "decoder")) sscanf(line, "%*s %d", &decoder_max);
         else if (!strcmp(c, "usb")) sscanf(line, "%*s %d %d", &debugging, &plugged);
         else if (!strcmp(c, "keystore")) sscanf(line, "%*s %15s", keystore);
         else if (!strcmp(c, "start")) { create(&a, NULL, 0); if (cb.resume) cb.resume(&a); cb.queue_created(&a, &queue); cb.window_created(&a, &window_object); cb.focus(&a, 1); started = 1; }
