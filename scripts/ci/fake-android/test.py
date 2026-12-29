@@ -78,7 +78,7 @@ def wait(condition, seconds):
 
 
 class Phone:
-    def __init__(self, name, data=None, w=1080, h=2400, density=2.625, font=1.0, cutout=(0, 0, 0, 0), reader=0, api=28, keystore="ok"):
+    def __init__(self, name, data=None, w=1080, h=2400, density=2.625, font=1.0, cutout=(0, 0, 0, 0), reader=0, api=28, keystore="ok", hide_callback=False):
         self.name, self.settings, self.api, self.known = name, (density, font, *cutout), api, {}
         self.log = []
         private = self.private = os.path.join(DATA, "phone-" + (data or name))
@@ -91,6 +91,8 @@ class Phone:
             threading.Thread(target=self.read, args=(pipe,), daemon=True).start()
         self.do(f"api {api}")
         self.do(f"keystore {keystore}")
+        if hide_callback:
+            self.do("norendercb")  # the NDK of this phone lacks the callback
         self.do("settings " + " ".join(map(str, self.settings)) + f" {reader}")
         self.size(w, h)
         self.do("start")
@@ -122,7 +124,7 @@ class Phone:
         command = [RENDER, FONT, self.expected, *map(str, (self.w, self.h, density, font, *cutout))]
         known = {
             "RENDER_BUILD": os.environ.get("GITHUB_SHA", "")[:7] or "Local build",
-            "RENDER_ANDROID": f"{ {28: 9, 29: 10, 35: 15}[self.api] } (API {self.api})",
+            "RENDER_ANDROID": f"{ {28: 9, 29: 10, 32: 12, 33: 13, 35: 15}[self.api] } (API {self.api})",
             "RENDER_PHONE": "Fake phone",
             **self.known,
         }
@@ -1178,6 +1180,62 @@ def sizes():
     mac.kill()
 
 
+def confirmation():
+    """The API 33 callback, looked up with dlsym. Android 9 to 12 never look it
+    up at all, and a phone of 33 or newer whose NDK lacks it must still work on
+    the weaker evidence alone. Neither may ever be told a picture was confirmed."""
+    name = "confirmation"
+    symbol = "AMediaCodec_setOnFrameRenderedCallback"
+    fallback = lambda api: f"Frame-rendered confirmation: not available (API {api})"
+    for api in (28, 29, 32, 33, 35):
+        phone = Phone(f"{name}-{api}", api=api)
+        mac = Mac(f"{name}-{api}")
+        get_to_know(phone, mac)
+        phone.shows("streaming")
+        looked_up = any(l == "DLSYM " + symbol for l in phone.log)
+        if api >= 33:
+            result(looked_up, f"{name}: API {api} looks the callback up")
+            result(phone.says("Frame-rendered confirmation: available", 0.5), f"{name}: API {api} gets the strong signal")
+            result(phone.says("RENDERED CALLBACK set", 0.5), f"{name}: API {api} registers it")
+            result(not phone.says(fallback(api), 0.5), f"{name}: API {api} does not fall back")
+        else:
+            result(not looked_up, f"{name}: API {api} never looks it up, so it cannot be missing there")
+            result(phone.says(fallback(api), 0.5), f"{name}: API {api} has no strong signal")
+            result(not phone.says("RENDERED CALLBACK set", 0.5), f"{name}: API {api} registers nothing")
+        result(not phone.says("Frame-rendered confirmation: available", 0.5) if api < 33 else True, f"{name}: API {api} never claims one below 33")
+        phone.shows("streaming-later")
+        mac.kill()
+        if api >= 33:
+            # Giving up on the Mac ends the session, and with it the decoder.
+            phone.shows("reconnecting")
+            phone.tap("reconnecting", "cancel")
+            result(wait(lambda: any(l == "RENDERED CALLBACK cleared" for l in phone.log), 5), f"{name}: API {api} clears it again when the decoder ends")
+        phone.end()
+
+    # The NDK of this phone lacks the symbol, at an API that would ask for it.
+    # The lookup returns NULL, nothing is registered, and the picture still works.
+    phone = Phone(f"{name}-missing", api=33, hide_callback=True)
+    mac = Mac(f"{name}-missing")
+    get_to_know(phone, mac)
+    phone.shows("streaming")
+    result(any(l == "DLSYM " + symbol for l in phone.log), f"{name}: a missing symbol is looked up, and not assumed")
+    result(phone.says(fallback(33), 0.5), f"{name}: a missing symbol gives no strong signal")
+    result(not phone.says("RENDERED CALLBACK set", 0.5), f"{name}: and nothing is registered")
+    result(not phone.says("Frame-rendered confirmation: available", 0.5), f"{name}: never a false confirmation")
+    result(not phone.says("could not ask for frame-rendered", 0.5), f"{name}: no error from a missing symbol")
+    phone.shows("streaming-later")
+    mac.kill()
+    phone.end()
+    result("ENDED CLEANLY" in phone.log, f"{name}: shuts down cleanly without the callback")
+
+    # Nothing in the app may need the symbol at load time: a phone lacking it
+    # must not fail to start, so no link to it may be left in the binary.
+    undefined = subprocess.run(["nm", "-D", "--undefined-only", APP], capture_output=True, text=True).stdout
+    result("OnFrameRendered" not in undefined, f"{name}: the library does not link the API 33 callback")
+    result(subprocess.run(["nm", "-D", "--undefined-only", APP], capture_output=True).returncode == 0, f"{name}: the library can be read")
+    result("dlsym" in undefined, f"{name}: the callback is found with dlsym, which is what makes this safe")
+
+
 shutil.rmtree(DATA, ignore_errors=True)
 open(os.path.join(OUT, "mac.txt"), "w").close()
 whole_visit("portrait", w=1080, h=2400)
@@ -1188,6 +1246,7 @@ pages("pages-large-text", w=720, h=1280, density=2.0, font=1.3)
 settings()
 sound()
 sizes()
+confirmation()
 diagnostics()
 refusals()
 guidance()

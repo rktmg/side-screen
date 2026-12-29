@@ -81,6 +81,59 @@ otherwise 1080p is used and the page says so.
 The page shows what the Mac reports it shows, not only what was asked for. A size
 that the phone's decoder refuses is replaced by the last one that worked.
 
+## Rendered-frame confirmation
+
+The phone's retry and fallback logic (above) must know that a picture was
+actually *shown*, not merely that a compressed frame reached the decoder's
+input queue — accepting input proves nothing about what, if anything, came
+out the other side. `sidescreen-session`'s `VideoSink` trait has two methods
+for this: `generation(u64)`, called once whenever the decoder is (re)configured
+(including on every resolution change and reconnect), and `rendered() ->
+Vec<Rendered>`, polled without blocking from the same loop that reads the
+cable, each `Rendered` tagged with the generation it is evidence for. Evidence
+for any generation but the current one — a decoder already replaced by a
+resolution change or a reconnect — is ignored, so a slow or delayed signal
+from a decoder that no longer exists can never be mistaken for proof that the
+current one works.
+
+Two strengths of evidence exist, both available from every output buffer the
+decoder actually releases with `render = true` after producing real output:
+
+- **Every supported Android version (9, API 28, and up):** the decoder's own
+  output thread treats a successful release of a real (non-empty) output
+  buffer as evidence a picture was handed to the surface. This alone is
+  enough to clear a stuck "waiting for a first picture" state and stop the
+  retry/fallback timer.
+- **Android 13 (API 33) and up:** additionally, the real platform confirmation
+  (`AMediaCodec_setOnFrameRenderedCallback`) is asked for. It reports a
+  picture rendered onto the output surface, not a picture seen on a display. This callback is
+  resolved at runtime (`dlsym`) rather than linked, specifically so that the
+  native library still loads on API 28, where the symbol does not exist.
+  When it answers, the evidence is marked *confirmed*; confirmed evidence is
+  remembered once seen and is never downgraded by a later, weaker signal for
+  the same generation.
+
+**Limitation:** even the "confirmed" signal is Android's word that the
+decoder's buffer reached the `AImageReader`-backed virtual surface this app
+renders to — not proof of real, vsync-timed composition onto a physical
+display, since there is no physical display here. No stronger guarantee than
+that exists through the public NDK for this kind of consumer.
+
+A second, older and unrelated mechanism (`apps/android-client/src/app.rs`,
+`Played::confirm`) also exists: it records, for the long-lived
+*remembered working size* feature, the first time `AImageReader`'s own image
+consumer successfully receives a picture after a resolution change. It is
+genuine output-side evidence too, but answers a different, longer-lived
+question ("has this size ever worked, across restarts") than the
+protocol-level retry/timeout logic above ("is the decoder currently
+configured still producing pictures"), so the two are kept deliberately
+separate rather than merged.
+
+When the phone sends a fresh-stream request (`StreamReset`, used when its own
+retry/fallback logic gives up on the decoder), the reason it gives now also
+reaches the Mac's status line, next to the picture size, when there is no more
+pressing display-lifecycle problem to show instead.
+
 ## Picture size
 
 | Choice | Result |

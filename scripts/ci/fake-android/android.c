@@ -151,10 +151,32 @@ void *eglGetProcAddress(const char *n) {
     return target;
 }
 
+/* ── Symbol lookup ───────────────────────────────────────────────────── */
+/* The app finds AMediaCodec_setOnFrameRenderedCallback with dlsym, because a
+ * phone whose NDK lacks it must still load the app. This stand-in exports the
+ * symbol on every API level, so `dlsym` is wrapped: it logs each lookup of that
+ * name ("DLSYM"), and with the command "norendercb" answers NULL for it, as a
+ * real NDK without the symbol would. Every other name is looked up as usual. */
+static int hide_rendered_callback;
+void *dlsym(void *handle, const char *name) {
+    static void *(*real)(void *, const char *);
+    if (!real) {
+        real = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+        if (!real) real = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+    }
+    if (!strcmp(name, "AMediaCodec_setOnFrameRenderedCallback")) {
+        printf("DLSYM %s\n", name); fflush(stdout);
+        if (hide_rendered_callback) return NULL;
+    }
+    return real(handle, name);
+}
+
 /* ── Decoder ─────────────────────────────────────────────────────────── */
 typedef struct { void *ctx; void (*cb)(void *, void *); } Listener;
 typedef struct { int w, h, pending, images; Listener l; } Reader;
-typedef struct { Reader *r; int queued; uint64_t time; char buf[1 << 20]; } Codec;
+typedef void OnFrameRendered(void *, void *, int64_t, int64_t);
+typedef struct { Reader *r; int queued; uint64_t time; char buf[1 << 20]; OnFrameRendered *rendered_cb; void *rendered_ud; } Codec;
+static int api; /* simulated Android API level; set below, read here */
 int AImageReader_newWithUsage(int w, int h, int f, uint64_t u, int m, Reader **o) { (void)f; (void)u; (void)m; *o = calloc(1, sizeof(Reader)); (*o)->w = w; (*o)->h = h; return 0; }
 void AImageReader_delete(Reader *r) { CHECK(r->images == 0); free(r); }
 int AImageReader_getWindow(Reader *r, void **o) { *o = r; return 0; }
@@ -179,7 +201,25 @@ ssize_t AMediaCodec_dequeueInputBuffer(Codec *c, int64_t t) { (void)c; (void)t; 
 char *AMediaCodec_getInputBuffer(Codec *c, size_t i, size_t *s) { (void)i; *s = sizeof c->buf; return c->buf; }
 int AMediaCodec_queueInputBuffer(Codec *c, size_t i, long o, size_t s, uint64_t t, unsigned f) { (void)i; (void)o; (void)s; (void)f; c->time = t; __atomic_add_fetch(&c->queued, 1, __ATOMIC_SEQ_CST); return 0; }
 ssize_t AMediaCodec_dequeueOutputBuffer(Codec *c, int *info, int64_t t) { (void)t; if (__atomic_load_n(&c->queued, __ATOMIC_SEQ_CST) > 0) { __atomic_sub_fetch(&c->queued, 1, __ATOMIC_SEQ_CST); info[1] = 1; memcpy(info + 2, &c->time, sizeof c->time); return 0; } usleep(2000); return -1; }
-int AMediaCodec_releaseOutputBuffer(Codec *c, size_t i, _Bool render) { (void)i; if (render) { pthread_mutex_lock(&lock); c->r->pending++; pthread_mutex_unlock(&lock); c->r->l.cb(c->r->l.ctx, c->r); } return 0; }
+int AMediaCodec_releaseOutputBuffer(Codec *c, size_t i, _Bool render) {
+    (void)i;
+    if (render) {
+        pthread_mutex_lock(&lock); c->r->pending++; pthread_mutex_unlock(&lock); c->r->l.cb(c->r->l.ctx, c->r);
+        /* Real presentation confirmation exists only from API 33 on; a decoder
+         * that never asked for it (older app, or the symbol genuinely missing
+         * on a real API 28 device) gets none, same as production. */
+        if (c->rendered_cb && api >= 33) c->rendered_cb(c, c->rendered_ud, (int64_t)c->time, 0);
+    }
+    return 0;
+}
+/* Added to the NDK in API 33. Present here so a 33+ decoder can ask for it;
+ * an API-28 app must never call it, since a real API-28 `libmediandk.so`
+ * would not export the symbol at all and `dlsym` would find nothing. */
+int AMediaCodec_setOnFrameRenderedCallback(Codec *c, OnFrameRendered *cb, void *ud) {
+    if (api < 33) return -2 /* AMEDIA_ERROR_UNSUPPORTED */;
+    printf(cb ? "RENDERED CALLBACK set\n" : "RENDERED CALLBACK cleared\n"); fflush(stdout);
+    c->rendered_cb = cb; c->rendered_ud = ud; return 0;
+}
 void *AMediaFormat_new(void) { return malloc(1); }
 int AMediaFormat_delete(void *f) { free(f); return 0; }
 void AMediaFormat_setString(void *f, const char *n, const char *v) { (void)f; (void)n; (void)v; }
@@ -416,7 +456,7 @@ void ANativeActivity_setWindowFlags(void *a, unsigned add, unsigned rem) { (void
 int __system_property_get(const char *n, char *v) {
     if (!strcmp(n, "ro.product.model")) return sprintf(v, "Fake phone");
     if (!strcmp(n, "ro.build.fingerprint")) return sprintf(v, "fake/phone:%d", api);
-    if (!strcmp(n, "ro.build.version.release")) return sprintf(v, "%d", api == 28 ? 9 : api == 29 ? 10 : 15);
+    if (!strcmp(n, "ro.build.version.release")) return sprintf(v, "%d", api == 28 ? 9 : api == 29 ? 10 : api == 32 ? 12 : api == 33 ? 13 : 15);
     CHECK(!strcmp(n, "ro.build.version.sdk")); return sprintf(v, "%d", api);
 }
 
@@ -446,11 +486,12 @@ int main(int argc, char **argv) {
         } else if (!strcmp(c, "settings")) {
             sscanf(line, "%*s %f %f %d %d %d %d %d", &density, &font_scale, &cut[0], &cut[1], &cut[2], &cut[3], &reader_on);
             if (started) cb.configuration(&a);
-        } else if (!strcmp(c, "api")) { sscanf(line, "%*s %d", &api); CHECK(api == 28 || api == 29 || api == 35); }
+        } else if (!strcmp(c, "api")) { sscanf(line, "%*s %d", &api); CHECK(api == 28 || api == 29 || api == 32 || api == 33 || api == 35); }
         else if (!strcmp(c, "decoder")) sscanf(line, "%*s %d", &decoder_max);
+        else if (!strcmp(c, "norendercb")) hide_rendered_callback = 1;
         else if (!strcmp(c, "usb")) sscanf(line, "%*s %d %d", &debugging, &plugged);
         else if (!strcmp(c, "keystore")) sscanf(line, "%*s %15s", keystore);
-        else if (!strcmp(c, "start")) { create(&a, NULL, 0); if (cb.resume) cb.resume(&a); cb.queue_created(&a, &queue); cb.window_created(&a, &window_object); cb.focus(&a, 1); started = 1; }
+        else if (!strcmp(c, "start")) { a.sdk = api; create(&a, NULL, 0); if (cb.resume) cb.resume(&a); cb.queue_created(&a, &queue); cb.window_created(&a, &window_object); cb.focus(&a, 1); started = 1; }
         else if (!strcmp(c, "hide")) { if (cb.pause) cb.pause(&a); cb.focus(&a, 0); set_bars(bar_flags & ~CLEARABLE); /* home shows them */ cb.window_destroyed(&a, &window_object); }
         else if (!strcmp(c, "show")) { if (cb.resume) cb.resume(&a); cb.window_created(&a, &window_object); cb.focus(&a, 1); }
         else if (!strcmp(c, "resume")) { if (cb.resume) cb.resume(&a); }
