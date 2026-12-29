@@ -30,6 +30,45 @@ pub trait VideoSink {
     fn decode(&mut self, access_unit: &[u8], timestamp_micros: u64, keyframe: bool) -> Result<()>;
     /// A piece of the Mac's sound, if it was asked for.
     fn sound(&mut self, _packet: Packet) {}
+    /// Called right before `configure`, with a number that no two decoders
+    /// across the whole process ever share. Whatever evidence the decoder
+    /// this `configure` call is about to make goes on to produce should be
+    /// tagged with it, so that `rendered` can be trusted even once the phone
+    /// has moved on to another resolution or reconnected. A sink with no way
+    /// to tell when a picture is really shown can simply ignore this: then
+    /// `rendered` reports nothing, which is read as "not yet", never as
+    /// proof that nothing will ever come.
+    fn generation(&mut self, _generation: u64) {}
+    /// Non-blocking. Real evidence, gathered asynchronously since the last
+    /// call, that a decoded picture reached the screen or was at least
+    /// handed to it successfully. Must never block the caller: it is polled
+    /// from the thread that also reads the USB connection.
+    fn rendered(&mut self) -> Vec<Rendered> {
+        Vec::new()
+    }
+}
+
+/// Real evidence for one decoder generation that a picture it produced
+/// reached, or was confirmed to reach, the screen. Never created from a
+/// decoder merely accepting input: only from its output side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rendered {
+    /// The generation `VideoSink::generation` most recently assigned.
+    pub generation: u64,
+    /// `true`: the platform itself reported the picture rendered onto the
+    /// output surface, the strongest evidence available. `false`: the
+    /// decoder produced a picture and releasing it to the surface succeeded.
+    /// Neither proves the picture reached a physical display.
+    pub confirmed: bool,
+}
+
+/// A number that no two decoder generations, in this process, across every
+/// session and reconnection, ever share. `0` is never handed out, so a sink
+/// that never calls back can safely use it as "nothing yet".
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Why there is no connection (any more), for deciding what to do next.
@@ -508,10 +547,18 @@ struct VideoState {
     decoder_ready: bool,
     /// When decoding failed, or the decoder took too long, recently.
     errors: Vec<Instant>,
-    /// Set once the decoder is configured; cleared by its first picture. Past
-    /// this moment with nothing shown, the decoder is presumed stuck rather
-    /// than waited on forever.
+    /// Set once the decoder is configured; cleared by real evidence of a
+    /// picture (see `Rendered`), never by the decoder merely accepting
+    /// input. Past this moment with nothing shown, the decoder is presumed
+    /// stuck rather than waited on forever.
     awaiting_picture: Option<Instant>,
+    /// The generation `configure`'s sink was last told about. `rendered()`
+    /// evidence tagged with anything else is from a decoder that is no
+    /// longer the one being waited on, and is ignored.
+    generation: u64,
+    /// Whether this generation's evidence, if any arrived, was the platform
+    /// confirming the picture was shown, not only that it was handed over.
+    confirmed: bool,
 }
 
 /// A decoder that fails this often in the same stretch has had a fair chance;
@@ -548,6 +595,8 @@ fn read_loop(
         decoder_ready: false,
         errors: Vec::new(),
         awaiting_picture: None,
+        generation: 0,
+        confirmed: false,
     };
     let mut trust = Trust::Idle;
     let mut rate = BEFORE_STREAMING;
@@ -562,6 +611,11 @@ fn read_loop(
         }
         if trust.check(remote, events) == Next::End {
             return Ok(());
+        }
+        // Non-blocking: the only real proof that anything has actually come
+        // out of the decoder, as opposed to merely having been fed into it.
+        for seen in sink.rendered() {
+            video.absorb(seen);
         }
         // A socket read returns at least this often even with nothing to
         // read, so a decoder that never shows anything is still caught.
@@ -637,6 +691,9 @@ fn read_loop(
                 // evidence against the resolution itself, so it is not given
                 // the bounded retries that a decode error or a timeout are:
                 // trying again would most likely fail the same way.
+                video.generation = next_generation();
+                video.confirmed = false;
+                sink.generation(video.generation);
                 sink.configure(config, codec, annexb).map_err(|e| cannot_play(&e))?;
                 video.receiver.on_reset();
                 video.assembler.reset();
@@ -651,13 +708,10 @@ fn read_loop(
                     let _ = remote.tx.send(Outgoing::FrameAck(n));
                 }
                 match result {
-                    Ok(true) => {
-                        // A picture came out: whatever trouble came before is
-                        // behind the decoder now, not evidence against it.
-                        video.awaiting_picture = None;
-                        video.errors.clear();
-                    }
-                    Ok(false) => {}
+                    // Reaching the decoder is not the same as a picture
+                    // coming out of it: only `sink.rendered()`, polled above,
+                    // is ever allowed to clear `awaiting_picture` or `errors`.
+                    Ok(true) | Ok(false) => {}
                     Err(e) => {
                         warn!("video: {e}; requesting a fresh stream");
                         if let Some(failure) = video.fail(remote, e.to_string()) {
@@ -710,6 +764,19 @@ impl VideoState {
         Ok(false)
     }
 
+    /// Real evidence, if it is for the decoder currently being waited on:
+    /// whatever trouble came before it is behind that decoder now, not
+    /// evidence against it. Evidence for any other generation — a decoder
+    /// already replaced by a resolution change or a reconnect — changes
+    /// nothing here.
+    fn absorb(&mut self, seen: Rendered) {
+        if seen.generation == self.generation {
+            self.awaiting_picture = None;
+            self.errors.clear();
+            self.confirmed |= seen.confirmed;
+        }
+    }
+
     /// A decode error, or a decoder that took too long: ask the Mac for a
     /// fresh stream unless this has happened often enough lately to call the
     /// resolution itself the problem rather than a bad moment.
@@ -749,6 +816,8 @@ mod decoder_tests {
             decoder_ready: true,
             errors: Vec::new(),
             awaiting_picture: None,
+            generation: 0,
+            confirmed: false,
         }
     }
 
@@ -820,21 +889,76 @@ mod decoder_tests {
         assert!(rx.try_recv().is_err(), "no further retry once given up");
     }
 
+    /// The decoder merely accepting input is never, on its own, proof that a
+    /// picture came out of it: that is exactly the bug a decoder that stalls
+    /// after accepting a first access unit would otherwise hide behind.
     #[test]
-    fn a_picture_leaves_no_evidence_against_the_resolution() {
+    fn reaching_the_decoder_alone_proves_nothing_against_the_resolution() {
         let (remote, _rx) = remote();
         let mut v = ready();
+        v.generation = 9;
         v.fail(&remote, "one bad moment".into());
         assert!(!v.errors.is_empty());
-        v.decoder_ready = true; // as a fresh CodecConfig would set it
+        // As a fresh CodecConfig would leave things: ready again, and a
+        // deadline running for a first real picture.
+        v.decoder_ready = true;
+        v.awaiting_picture = Some(Instant::now() + Duration::from_secs(60));
         let mut sink = Mute::default();
         for chunk in chunks(true, 1) {
-            if v.on_chunk(&chunk, &mut sink).unwrap() {
-                v.awaiting_picture = None;
-                v.errors.clear();
-            }
+            v.on_chunk(&chunk, &mut sink).unwrap();
         }
-        assert!(v.errors.is_empty(), "a working picture clears the trouble that came before it");
+        assert_eq!(sink.0, 1, "the access unit did reach the decoder");
+        assert!(!v.errors.is_empty(), "but that alone clears no trouble");
+        assert!(v.awaiting_picture.is_some(), "nor does it satisfy the wait for a first picture");
+    }
+
+    /// Real evidence for the decoder currently being waited on clears the
+    /// trouble that came before it.
+    #[test]
+    fn real_evidence_for_the_current_generation_clears_the_trouble() {
+        let (remote, _rx) = remote();
+        let mut v = ready();
+        v.generation = 9;
+        v.fail(&remote, "one bad moment".into());
+        assert!(!v.errors.is_empty());
+        v.absorb(Rendered { generation: 9, confirmed: false });
+        assert!(v.errors.is_empty(), "real evidence clears the trouble that came before it");
+    }
+
+    /// Evidence tagged with a generation that is not the one being waited on
+    /// — a decoder already replaced by a resolution change or a reconnect —
+    /// must never be mistaken for proof that the current one is working.
+    #[test]
+    fn stale_evidence_from_a_replaced_decoder_is_ignored() {
+        let (remote, _rx) = remote();
+        let mut v = ready();
+        v.generation = 9;
+        v.fail(&remote, "one bad moment".into());
+        assert!(!v.errors.is_empty());
+        v.absorb(Rendered { generation: 8, confirmed: true });
+        assert!(!v.errors.is_empty(), "evidence for a decoder that is gone proves nothing about this one");
+        assert!(!v.confirmed);
+    }
+
+    #[test]
+    fn confirmed_evidence_is_remembered_once_seen() {
+        let mut v = ready();
+        v.generation = 1;
+        assert!(!v.confirmed);
+        v.absorb(Rendered { generation: 1, confirmed: true });
+        assert!(v.confirmed);
+        // A later, weaker signal for the same generation does not retract it.
+        v.absorb(Rendered { generation: 1, confirmed: false });
+        assert!(v.confirmed, "once confirmed, a plain released-to-the-screen signal does not downgrade it");
+    }
+
+    #[test]
+    fn every_configured_decoder_gets_its_own_generation() {
+        let a = next_generation();
+        let b = next_generation();
+        assert_ne!(a, b, "no two decoders, anywhere in the process, ever share one");
+        assert_ne!(a, 0, "0 is reserved for a sink that never calls back");
+        assert_ne!(b, 0);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use sidescreen_diagnostics::Diagnostics;
 use sidescreen_protocol::{
     codec_config_payload, json_payload, parse_json, read_frame_limited, split_video_payload, write_frame,
     AudioState, DeviceInfo, DisplayState, Hello, HelloAck, HostInfo, InputEvent, MessageKind, ProtocolErrorMessage,
-    StreamLimit, TrustAnswer, VideoConfig, VideoFrameHeader, Wishes, PROTOCOL_VERSION,
+    StreamLimit, StreamResetMessage, TrustAnswer, VideoConfig, VideoFrameHeader, Wishes, PROTOCOL_VERSION,
 };
 use sidescreen_security::trust::{commitment, Comparison, Nonce, Side, PASSES};
 use sidescreen_security::{generate_nonce, handshake, Identity, PublicKey, Secured, TrustStore};
@@ -57,6 +57,9 @@ pub trait VideoStream {
     fn display(&self) -> Option<DisplayState> {
         None
     }
+    /// The phone's own reason for asking for a fresh stream, for a platform
+    /// that wants to show it. Ignored by default.
+    fn phone_reset(&self, _reason: &str) {}
 }
 
 /// A running capture of the computer's sound. Dropping it stops the capture.
@@ -185,7 +188,8 @@ enum Event {
     VideoFailed(String),
     /// The phone received everything up to this sequence number.
     Ack(u64),
-    ResetRequested,
+    /// Why the phone asked for a fresh stream, for whoever shows status.
+    ResetRequested(String),
     // Always
     Pong(Vec<u8>),
     /// The reading side ended: `Ok` after a Goodbye.
@@ -851,7 +855,11 @@ fn read_loop(mut receiver: Receiver, mut input: Box<dyn InputSink>, tx: &Queue<E
                 continue;
             }
             MessageKind::Ping if payload.len() <= PING_LIMIT => Event::Pong(payload),
-            MessageKind::StreamReset => Event::ResetRequested,
+            // A reason the phone did not send, or sent malformed, still ends
+            // the stream reset in the same way; only the Mac's note is poorer.
+            MessageKind::StreamReset => {
+                Event::ResetRequested(parse_json::<StreamResetMessage>(&payload).map_or_else(|_| String::new(), |m| m.reason))
+            }
             MessageKind::StreamLimit => limit(&payload)?,
             MessageKind::Wishes => Event::Wishes(parse_json(&payload)?),
             MessageKind::FrameAck => match payload.as_slice().try_into() {
@@ -951,10 +959,11 @@ fn stream_loop(
             }
             Ok(Event::Sound(capture, packet)) => sound.send(sender, capture, &packet)?,
             Ok(Event::SoundFailed(capture, reason)) => sound.failed(sender, capture, reason)?,
-            Ok(Event::ResetRequested) => {
-                info!("Phone asked for a fresh stream");
+            Ok(Event::ResetRequested(reason)) => {
+                info!("Phone asked for a fresh stream: {reason}");
                 config_sent = false;
                 video.request_keyframe();
+                video.phone_reset(&reason);
             }
             Ok(Event::CodecConfig(c)) => {
                 codec_config = Some(c);
