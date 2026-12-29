@@ -72,6 +72,11 @@ impl Choice {
         (w, h, self.fps())
     }
 
+    /// What to make, and where to put it back: taken in one go under the lock.
+    fn extended_request(&self) -> (Spec, Option<(i32, i32)>) {
+        (self.extended_spec(), self.preferences.origin)
+    }
+
     fn fps(&self) -> u16 {
         if self.wishes.fps == 0 { self.preferences.fps } else { self.wishes.fps }
     }
@@ -165,7 +170,11 @@ impl Selection {
     pub fn switch(&self, source: Source) -> Result<()> {
         let mut screen = self.screen();
         if source == Source::Extra {
-            make(&mut screen, self.lock().extended_spec(), self.preferences().origin)?;
+            // Copied out under one lock, and released before `make`, which
+            // must never run while the choice is locked: taking it twice on
+            // one thread blocks forever.
+            let (spec, origin) = self.lock().extended_request();
+            make(&mut screen, spec, origin)?;
             self.set(source);
         } else {
             // Leave the extended display before it disappears. The capture
@@ -196,7 +205,8 @@ impl Selection {
             choice.save();
         }
         if self.preferences().size != size && screen.id().is_some() && !screen.is_in_use() {
-            make(&mut screen, self.lock().extended_spec(), self.preferences().origin)?;
+            let (spec, origin) = self.lock().extended_request();
+            make(&mut screen, spec, origin)?;
         }
         Ok(())
     }
@@ -228,7 +238,19 @@ impl Selection {
 
 fn make(screen: &mut Screen<NativeDisplayBackend>, spec: Spec, origin: Option<(i32, i32)>) -> Result<()> {
     let before = screen.id().map(str::to_owned);
-    for warning in screen.make(spec, origin)? {
+    info!("Making the extended display: {} x {} at {} Hz", spec.0, spec.1, spec.2);
+    let result = screen.make(spec, origin);
+    for step in screen.take_steps() {
+        info!("Extended display: {step}");
+    }
+    let warnings = match result {
+        Ok(warnings) => warnings,
+        Err(e) => {
+            warn!("The extended display was not made: {e}");
+            return Err(e.into());
+        }
+    };
+    for warning in warnings {
         warn!("{warning}");
     }
     if let Some(id) = screen.id().filter(|id| before.as_deref() != Some(*id)) {
@@ -378,4 +400,28 @@ fn computer_name() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Mac".into())
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    /// Regression test. `switch(Extra)` once took the choice lock twice on
+    /// the same thread (once for the size, once for the origin, both alive
+    /// during the call), which blocks forever: the Mac then never streams.
+    /// Off macOS the display backend reports itself unavailable, so the call
+    /// must return an error promptly, never hang.
+    #[test]
+    fn switching_to_the_extended_display_returns() {
+        let selection = Selection::default();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = selection.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(worker.switch(Source::Extra).is_err());
+        });
+        let failed = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("switch(Extra) did not return: the choice lock is taken twice");
+        assert!(failed, "without a macOS display backend, creating a display must fail");
+    }
 }

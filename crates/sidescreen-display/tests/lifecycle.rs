@@ -482,3 +482,16 @@ fn an_orphaned_display_of_the_wrong_size_is_replaced_once() {
     assert_eq!(fake.world().created, 1);
     assert_eq!(fake.extras(), 1, "never two at once");
 }
+
+#[test]
+fn making_the_display_logs_each_step_in_order() {
+    let fake = Fake::new();
+    let mut screen = screen(&fake);
+    screen.make(HD, Some((0, 0))).unwrap();
+    let steps = screen.take_steps();
+    let asked = steps.iter().position(|s| s.starts_with("asking macOS")).expect("asked");
+    let made = steps.iter().position(|s| s.starts_with("macOS created")).expect("created");
+    let listed = steps.iter().position(|s| s.contains("listed after")).expect("listed");
+    assert!(asked < made && made < listed, "steps out of order: {steps:?}");
+    assert!(screen.take_steps().is_empty(), "steps are taken once");
+}

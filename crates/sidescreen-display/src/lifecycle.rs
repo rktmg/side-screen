@@ -139,6 +139,8 @@ pub struct Screen<B> {
     blocked_since: Option<Instant>,
     idle: Idle,
     users: Arc<AtomicUsize>,
+    /// What the last changes did, step by step, for the log. Taken by the owner.
+    steps: Vec<String>,
 }
 
 impl<B: DisplayBackend + Default> Default for Screen<B> {
@@ -158,7 +160,17 @@ impl<B: DisplayBackend> Screen<B> {
             blocked_since: None,
             idle: Idle::default(),
             users: Arc::default(),
+            steps: Vec::new(),
         }
+    }
+
+    /// The steps taken since the last call, for the log.
+    pub fn take_steps(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.steps)
+    }
+
+    fn step(&mut self, text: impl Into<String>) {
+        self.steps.push(text.into());
     }
 
     /// The ID of the extended display, while there is one.
@@ -202,7 +214,9 @@ impl<B: DisplayBackend> Screen<B> {
 
         let before = self.places(None);
         let (w, h, fps) = spec;
+        self.step(format!("asking macOS for a {w} x {h} display at {fps} Hz"));
         let id = self.backend.create_virtual(w, h, fps, false)?.id;
+        self.step(format!("macOS created display {id}"));
         self.held = Some(Held {
             id: id.clone(),
             spec,
@@ -210,9 +224,11 @@ impl<B: DisplayBackend> Screen<B> {
             after: Vec::new(),
         });
         // The new display takes a moment to come up.
-        let deadline = Instant::now() + self.timeout;
+        let started = Instant::now();
+        let deadline = started + self.timeout;
         while !self.is_listed(&id).unwrap_or(false) {
             if Instant::now() >= deadline {
+                self.step(format!("display {id} not listed after {:?}, releasing it", self.timeout));
                 self.release()?;
                 self.settle();
                 return Err(DisplayError::VirtualDisplayFailed(
@@ -221,16 +237,19 @@ impl<B: DisplayBackend> Screen<B> {
             }
             self.pause();
         }
+        self.step(format!("display {id} listed after {:?}", started.elapsed()));
 
         let mut warnings = Vec::new();
         if let Ok(number) = id.parse() {
             // macOS may remember an old "mirror" arrangement for it.
-            if let Err(e) = self.backend.set_mode(number, DisplayMode::Extended) {
-                warnings.push(format!("arranging the extended display: {e}"));
+            match self.backend.set_mode(number, DisplayMode::Extended) {
+                Ok(()) => self.step(format!("display {id} arranged as extended")),
+                Err(e) => warnings.push(format!("arranging the extended display: {e}")),
             }
             if let Some(origin) = origin {
-                if let Err(e) = self.backend.move_to(number, origin) {
-                    warnings.push(format!("putting the extended display back: {e}"));
+                match self.backend.move_to(number, origin) {
+                    Ok(()) => self.step(format!("display {id} moved to {origin:?}")),
+                    Err(e) => warnings.push(format!("putting the extended display back: {e}")),
                 }
             }
         }
