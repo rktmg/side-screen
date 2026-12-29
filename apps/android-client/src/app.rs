@@ -662,6 +662,9 @@ impl App {
         self.sound = Controls::new(self.settings.volume, self.settings.muted);
         let sound = Arc::clone(&self.sound);
         let (tx, me) = (self.tx.clone(), Arc::clone(&self.me));
+        // Read once, on this thread, while `self.activity` is known valid;
+        // only the plain number crosses to the session thread.
+        let sdk = unsafe { (*self.activity).sdk_version };
         let spawned = std::thread::Builder::new().name("sidescreen-session".into()).spawn(move || {
             let Shared(looper) = { looper };
             let send = |event| {
@@ -671,7 +674,7 @@ impl App {
             let address = ([127, 0, 0, 1], DEFAULT_PORT).into();
             let result = connect(address, &me, &cancel).and_then(|c| {
                 send(Event::Found(c.remote.clone(), c.key, c.host.clone()));
-                let mut player = Player::new(looper.0, sound, |source| send(Event::Video(source)));
+                let mut player = Player::new(looper.0, sound, sdk, |source| send(Event::Video(source)));
                 let result = c.run(&mut player, &mut |news| send(Event::News(news)));
                 match &result {
                     Ok(()) => info!("Session ended"),

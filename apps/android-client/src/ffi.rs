@@ -112,7 +112,18 @@ extern "C" {
     pub fn timerfd_settime(fd: i32, flags: i32, new: *const TimerSpec, old: *mut TimerSpec) -> i32;
     pub fn read(fd: i32, buffer: *mut c_void, size: usize) -> isize;
     pub fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    /// Looks a symbol up in whatever is already loaded. Used instead of a
+    /// hard `#[link]` import for the handful of `libmediandk` entry points
+    /// that do not exist on every Android version this app supports:
+    /// linking directly against one of those would keep the whole native
+    /// library from loading at all on an older phone, not just that call
+    /// from failing.
+    pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
+
+/// Search every library already loaded into the process, not one in
+/// particular: `libmediandk` is already linked in by this very binary.
+pub const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
 
 /// `struct tm` of 64-bit Android and Linux.
 #[repr(C)]
@@ -207,6 +218,18 @@ extern "C" {
     pub fn AImage_getCropRect(i: *const AImage, out: *mut AImageCropRect) -> i32;
     pub fn AImage_getHardwareBuffer(i: *const AImage, out: *mut *mut AHardwareBuffer) -> i32;
 }
+
+/// `AMediaCodecOnFrameRendered`. Added to the NDK in API 33 (Android 13): not
+/// declared in the `mediandk` block above, and only ever called through a
+/// pointer found with [`dlsym`], so that linking this binary does not itself
+/// require the symbol to exist.
+pub type AMediaCodecOnFrameRendered =
+    unsafe extern "C" fn(codec: *mut AMediaCodec, userdata: *mut c_void, media_time_us: i64, system_nano: i64);
+
+/// Signature of `AMediaCodec_setOnFrameRenderedCallback`, looked up with
+/// [`dlsym`] rather than linked, for the same reason.
+pub type AMediaCodecSetOnFrameRenderedCallback =
+    unsafe extern "C" fn(codec: *mut AMediaCodec, callback: Option<AMediaCodecOnFrameRendered>, userdata: *mut c_void) -> i32;
 
 // ── libaaudio (API 26) ────────────────────────────────────────────────────
 

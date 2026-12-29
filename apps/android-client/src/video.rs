@@ -7,17 +7,60 @@ use crate::sound::{now_micros, Controls, Speaker};
 use sidescreen_audio::{Packet, VideoClock};
 use sidescreen_base::{bail, info, warn, Context, Result};
 use sidescreen_protocol::VideoConfig;
-use sidescreen_session::client::VideoSink;
+use sidescreen_session::client::{Rendered, VideoSink};
 use sidescreen_video::{mediacodec_csd, Codec};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Images the reader may hand out: up to two are held by the renderer.
 const MAX_IMAGES: i32 = 5;
+
+/// The lowest Android version whose NDK declares a callback that reports a
+/// picture as rendered onto the output surface (`AMediaCodec_setOnFrameRenderedCallback`, `__INTRODUCED_IN(__ANDROID_API_T__)`,
+/// that is Android 13). Below it — this app's
+/// floor is API 28 — the best evidence available is that releasing a decoded
+/// output buffer to the surface succeeded.
+const FIRST_API_WITH_FRAME_RENDERED_CALLBACK: i32 = 33;
+
+/// Where frame-rendered evidence goes, if anyone currently wants it. Android
+/// calls the NDK callback back on its own internal thread, which has no safe
+/// way to reach a particular `Decoder` except through something of static
+/// duration; the `userdata` it is given is only ever the plain generation
+/// number, never a pointer, so nothing here is ever freed while a callback
+/// could still be in flight. Replaced, never leaked, each time a `Player` is
+/// built: exactly one is ever current.
+static EVIDENCE_TX: Mutex<Option<SyncSender<Rendered>>> = Mutex::new(None);
+
+unsafe extern "C" fn on_frame_rendered(_codec: *mut AMediaCodec, userdata: *mut c_void, _media_time_us: i64, _system_nano: i64) {
+    let generation = userdata as usize as u64;
+    if let Some(tx) = EVIDENCE_TX.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        // Full only if nobody has polled in a very long time; losing one more
+        // piece of evidence that a generation that already has plenty of it
+        // is alive changes nothing.
+        let _ = tx.try_send(Rendered { generation, confirmed: true });
+    }
+}
+
+/// `AMediaCodec_setOnFrameRenderedCallback`, found once and kept: looking a
+/// symbol up is not expensive, but there is no reason to repeat it for every
+/// decoder a long session creates.
+fn frame_rendered_setter() -> Option<AMediaCodecSetOnFrameRenderedCallback> {
+    static CACHED: Mutex<Option<Option<usize>>> = Mutex::new(None);
+    let mut cached = CACHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = *cached.get_or_insert_with(|| {
+        let name = c"AMediaCodec_setOnFrameRenderedCallback";
+        let ptr = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
+        (!ptr.is_null()).then_some(ptr as usize)
+    });
+    // Safety: `dlsym` found this exact name, which the NDK documents with
+    // this exact signature from the API level that introduced it onward.
+    found.map(|addr| unsafe { std::mem::transmute::<usize, AMediaCodecSetOnFrameRenderedCallback>(addr) })
+}
 
 // ── Decoded pictures ──────────────────────────────────────────────────────
 
@@ -122,6 +165,9 @@ struct Decoder {
     output: Option<JoinHandle<()>>,
     /// Released only after the codec stopped drawing into it.
     source: Arc<FrameSource>,
+    /// Set once Android's own callback is registered, so it can be cleared
+    /// again before this decoder is torn down.
+    confirmed_rendering: Option<AMediaCodecSetOnFrameRenderedCallback>,
 }
 
 impl Drop for Decoder {
@@ -129,6 +175,14 @@ impl Drop for Decoder {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.output.take() {
             let _ = t.join();
+        }
+        // Ask Android to stop calling back into this decoder before it is
+        // stopped and freed: once this returns, no further use of `self` can
+        // reach the callback, whatever is already in flight on its own
+        // internal thread (which is why the callback itself only ever reads
+        // a plain integer out of `userdata`, never a pointer into here).
+        if let Some(setter) = self.confirmed_rendering.take() {
+            unsafe { setter(self.codec.0, None, null_mut()) };
         }
         unsafe {
             AMediaCodec_stop(self.codec.0);
@@ -138,7 +192,11 @@ impl Drop for Decoder {
 }
 
 impl Decoder {
-    fn new(codec: Codec, width: u32, height: u32, annexb: &[u8], looper: *mut ALooper, clock: Arc<Mutex<VideoClock>>) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        codec: Codec, width: u32, height: u32, annexb: &[u8], looper: *mut ALooper, clock: Arc<Mutex<VideoClock>>,
+        generation: u64, sdk: i32, evidence: SyncSender<Rendered>,
+    ) -> Result<Self> {
         let (csd0, csd1) = mediacodec_csd(codec, annexb);
         if csd0.is_empty() {
             bail!("the Mac sent no decoder parameters");
@@ -164,6 +222,7 @@ impl Decoder {
             failed: Arc::new(AtomicBool::new(false)),
             output: None,
             source,
+            confirmed_rendering: None,
         };
 
         unsafe {
@@ -188,11 +247,33 @@ impl Decoder {
             }
         }
 
+        // Android's own word that a picture was rendered onto the surface, where this
+        // version of it can give one. `userdata` is the generation number
+        // itself, not a pointer: see `EVIDENCE_TX`.
+        if sdk >= FIRST_API_WITH_FRAME_RENDERED_CALLBACK {
+            if let Some(setter) = frame_rendered_setter() {
+                let userdata = generation as usize as *mut c_void;
+                let st = unsafe { setter(ptr, Some(on_frame_rendered), userdata) };
+                if st == 0 {
+                    decoder.confirmed_rendering = Some(setter);
+                    info!("Frame-rendered confirmation: available");
+                } else {
+                    warn!("could not ask for frame-rendered confirmation: {st}");
+                }
+            }
+        }
+        if decoder.confirmed_rendering.is_none() {
+            // Every supported API still has the weaker, decoder-output-side
+            // evidence (see `output_loop`); this is only about the stronger,
+            // platform-confirmed signal added in API 33.
+            info!("Frame-rendered confirmation: not available (API {sdk})");
+        }
+
         let (codec_ptr, stop, failed) = (CodecPtr(ptr), Arc::clone(&decoder.stop), Arc::clone(&decoder.failed));
         decoder.output = Some(
             std::thread::Builder::new()
                 .name("sidescreen-video".into())
-                .spawn(move || output_loop(&codec_ptr, &stop, &failed, &clock))?,
+                .spawn(move || output_loop(&codec_ptr, &stop, &failed, &clock, generation, &evidence))?,
         );
         info!("Decoder ready: {}x{height} {}", width, codec.as_str());
         Ok(decoder)
@@ -231,14 +312,24 @@ impl Decoder {
     }
 }
 
-/// Pass every decoded picture on to the image reader right away, and tell the
-/// sound which moment of the Mac's time is on the screen.
-fn output_loop(codec: &CodecPtr, stop: &AtomicBool, failed: &AtomicBool, clock: &Mutex<VideoClock>) {
+/// Pass every decoded picture on to the image reader right away, tell the
+/// sound which moment of the Mac's time is on the screen, and report real
+/// evidence that a picture actually came out of the decoder and was handed
+/// to the screen successfully — never merely that input was accepted.
+fn output_loop(codec: &CodecPtr, stop: &AtomicBool, failed: &AtomicBool, clock: &Mutex<VideoClock>, generation: u64, evidence: &SyncSender<Rendered>) {
     while !stop.load(Ordering::Acquire) {
         let mut info = AMediaCodecBufferInfo::default();
         match unsafe { AMediaCodec_dequeueOutputBuffer(codec.0, &mut info, 100_000) } {
             i if i >= 0 => {
-                unsafe { AMediaCodec_releaseOutputBuffer(codec.0, i as usize, info.size > 0) };
+                let released = unsafe { AMediaCodec_releaseOutputBuffer(codec.0, i as usize, info.size > 0) };
+                if info.size > 0 && released == 0 {
+                    // The best evidence available where Android cannot yet
+                    // confirm the picture was actually composited: a real
+                    // decoded picture existed and handing it to the surface
+                    // succeeded. A stronger, confirmed signal may follow
+                    // through `on_frame_rendered`; this one never retracts.
+                    let _ = evidence.try_send(Rendered { generation, confirmed: false });
+                }
                 if info.size > 0 && info.presentation_time_us >= 0 {
                     let mut clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
                     clock.observe(info.presentation_time_us as u64, now_micros());
@@ -256,6 +347,12 @@ fn output_loop(codec: &CodecPtr, stop: &AtomicBool, failed: &AtomicBool, clock: 
 
 // ── VideoSink ─────────────────────────────────────────────────────────────
 
+/// How many pieces of render evidence may wait to be polled at once. Several
+/// times what one `VideoFrame` round-trip could plausibly produce before the
+/// session thread gets back to polling; past it, more evidence for a
+/// generation already proven alive is simply not worth keeping.
+const EVIDENCE_QUEUE: usize = 32;
+
 /// Owned by the session thread.
 pub struct Player<F: Fn(Arc<FrameSource>)> {
     pub looper: *mut ALooper,
@@ -265,20 +362,37 @@ pub struct Player<F: Fn(Arc<FrameSource>)> {
     /// Shared by the decoder, which sets it, and the speaker.
     clock: Arc<Mutex<VideoClock>>,
     speaker: Speaker,
+    /// The phone's Android API level, read once from the activity: decides
+    /// whether a stronger, platform-confirmed rendering signal is even worth
+    /// looking for.
+    sdk: i32,
+    /// Set by `VideoSink::generation` right before `configure` creates the
+    /// decoder it is for.
+    generation: u64,
+    evidence_tx: SyncSender<Rendered>,
+    evidence_rx: Receiver<Rendered>,
 }
 
 impl<F: Fn(Arc<FrameSource>)> Player<F> {
-    pub fn new(looper: *mut ALooper, sound: Arc<Controls>, on_source: F) -> Self {
+    pub fn new(looper: *mut ALooper, sound: Arc<Controls>, sdk: i32, on_source: F) -> Self {
         let clock = Arc::new(Mutex::new(VideoClock::default()));
         let speaker = Speaker::new(crate::Looper(looper), Arc::clone(&clock), sound);
-        Self { looper, on_source, decoder: None, clock, speaker }
+        let (evidence_tx, evidence_rx) = sync_channel(EVIDENCE_QUEUE);
+        // Replaces whatever a previous session's Player left here: harmless,
+        // since evidence is only ever matched by generation, never by which
+        // channel it arrived on.
+        *EVIDENCE_TX.lock().unwrap_or_else(PoisonError::into_inner) = Some(evidence_tx.clone());
+        Self { looper, on_source, decoder: None, clock, speaker, sdk, generation: 0, evidence_tx, evidence_rx }
     }
 }
 
 impl<F: Fn(Arc<FrameSource>)> VideoSink for Player<F> {
     fn configure(&mut self, config: &VideoConfig, codec: Codec, annexb: &[u8]) -> Result<()> {
         self.decoder = None; // free the old hardware codec first
-        let decoder = Decoder::new(codec, config.width, config.height, annexb, self.looper, Arc::clone(&self.clock))?;
+        let decoder = Decoder::new(
+            codec, config.width, config.height, annexb, self.looper, Arc::clone(&self.clock),
+            self.generation, self.sdk, self.evidence_tx.clone(),
+        )?;
         (self.on_source)(Arc::clone(&decoder.source));
         self.decoder = Some(decoder);
         Ok(())
@@ -290,5 +404,13 @@ impl<F: Fn(Arc<FrameSource>)> VideoSink for Player<F> {
 
     fn sound(&mut self, packet: Packet) {
         self.speaker.play(&packet);
+    }
+
+    fn generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    fn rendered(&mut self) -> Vec<Rendered> {
+        std::iter::from_fn(|| self.evidence_rx.try_recv().ok()).collect()
     }
 }
