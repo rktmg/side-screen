@@ -6,7 +6,7 @@
 use sidescreen_base::Result;
 use sidescreen_protocol::{InputEvent, PointerAction, VideoConfig, DEFAULT_PORT};
 use sidescreen_security::Identity;
-use sidescreen_session::client::{connect, Cancel, Me, VideoSink};
+use sidescreen_session::client::{connect, Cancel, Me, Rendered, VideoSink};
 use sidescreen_video::Codec;
 use std::fs::File;
 use std::io::Write;
@@ -19,6 +19,10 @@ struct Recorder {
     keyframes: usize,
     bytes: usize,
     configs: usize,
+    /// The decoder generation most recently configured, and the evidence that
+    /// its pictures came out, for the connection to read.
+    generation: u64,
+    rendered: Vec<Rendered>,
 }
 
 impl VideoSink for Recorder {
@@ -28,12 +32,22 @@ impl VideoSink for Recorder {
         self.file.write_all(annexb)?;
         Ok(())
     }
+    fn generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
     fn decode(&mut self, unit: &[u8], _: u64, keyframe: bool) -> Result<()> {
         self.frames += 1;
         self.keyframes += usize::from(keyframe);
         self.bytes += unit.len();
         self.file.write_all(unit)?;
+        // This stands in for a phone whose output works: writing a picture
+        // out is its rendering. Without this, the connection would take the
+        // picture as missing and ask for a fresh stream every few seconds.
+        self.rendered.push(Rendered { generation: self.generation, confirmed: false });
         Ok(())
+    }
+    fn rendered(&mut self) -> Vec<Rendered> {
+        std::mem::take(&mut self.rendered)
     }
 }
 
@@ -57,7 +71,7 @@ fn main() -> Result<()> {
     println!("found {}, trusted {}", connection.host.name, connection.host.trusted);
     let remote = connection.remote.clone();
     remote.start();
-    let mut sink = Recorder { file: File::create(path)?, start: Instant::now(), frames: 0, keyframes: 0, bytes: 0, configs: 0 };
+    let mut sink = Recorder { file: File::create(path)?, start: Instant::now(), frames: 0, keyframes: 0, bytes: 0, configs: 0, generation: 0, rendered: Vec::new() };
     std::thread::spawn(move || {
         let end = Instant::now() + duration;
         let mut t = 0f32;

@@ -7,17 +7,30 @@
 use sidescreen_base::Result;
 use sidescreen_protocol::{InputEvent, PointerAction, VideoConfig, DEFAULT_PORT};
 use sidescreen_security::Identity;
-use sidescreen_session::client::{connect, Cancel, Me, Remote, VideoSink};
+use sidescreen_session::client::{connect, Cancel, Me, Remote, Rendered, VideoSink};
 use sidescreen_video::Codec;
 use std::time::Duration;
 
-struct Ignore;
+/// Drops the pictures, but counts each one as rendered, as a phone whose
+/// output works does: otherwise the connection would ask for a fresh stream.
+#[derive(Default)]
+struct Ignore {
+    generation: u64,
+    rendered: Vec<Rendered>,
+}
 impl VideoSink for Ignore {
     fn configure(&mut self, _: &VideoConfig, _: Codec, _: &[u8]) -> Result<()> {
         Ok(())
     }
+    fn generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
     fn decode(&mut self, _: &[u8], _: u64, _: bool) -> Result<()> {
+        self.rendered.push(Rendered { generation: self.generation, confirmed: false });
         Ok(())
+    }
+    fn rendered(&mut self) -> Vec<Rendered> {
+        std::mem::take(&mut self.rendered)
     }
 }
 
@@ -102,5 +115,5 @@ fn main() -> Result<()> {
     let remote = connection.remote.clone();
     remote.start();
     std::thread::spawn(move || gestures(&remote));
-    Ok(connection.run(&mut Ignore, &mut |_| {})?)
+    Ok(connection.run(&mut Ignore::default(), &mut |_| {})?)
 }
