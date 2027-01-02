@@ -9,6 +9,6 @@ if grep -q '^source = ' Cargo.lock; then
 fi
 # Style lints change with every Rust release, so only real problems are fatal.
 cargo clippy --workspace --all-targets --locked -- -D unused -D clippy::correctness -D clippy::suspicious
-TEST=(--workspace --exclude sidescreen-android-client)
-[[ "$(uname -s)" == "Darwin" ]] || TEST+=(--exclude sidescreen-macos-host)
-cargo test --locked "${TEST[@]}"
+# The Mac app's tests call nothing of macOS, so they run on Linux, too. One of
+# them runs only there.
+cargo test --locked --workspace --exclude sidescreen-android-client

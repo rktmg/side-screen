@@ -15,6 +15,7 @@
   may play at the same time. It is quiet while the app is not on screen.
 - **Installing adb** takes Google's newest Platform-Tools. SideScreen checks that
   it runs before keeping it, but cannot offer an older one if it does not.
+  Version 37.0.3 is built for macOS 11 and newer; a later one may need more.
 - **Deprecated API.** Screen capture uses `CGDisplayStream`. It works on macOS 11
   to 15. Apple has announced its replacement (ScreenCaptureKit, macOS 12.3+).
 - **Signing.** The DMG is signed ad hoc and not notarized. The APK built in CI is
@@ -27,6 +28,9 @@
 - One cable leads to one Mac, so only one Mac can be *Available* at a time. Other
   trusted Macs are listed as *Disconnected*.
 - The phone looks for a Mac only while the app is open.
+- In the background a connection goes on, without sound. The app has no foreground
+  service, so Android may end it there to free memory. The user then opens it and
+  chooses the Mac again.
 - The phone cannot tell a Mac app that is not open from a missing `adb` or from a
   question about USB debugging that waits or was refused. It then lists every
   step; the Mac's window names the reason.

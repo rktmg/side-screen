@@ -104,12 +104,46 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 // ── Pipeline ──────────────────────────────────────────────────────────────
 
+/// When a picture that has not changed is sent again.
+struct Repeats {
+    encoded_at: Instant,
+    count: u32,
+}
+
+impl Repeats {
+    fn new(now: Instant) -> Self {
+        Self { encoded_at: now, count: 0 }
+    }
+
+    /// The screen has changed.
+    fn changed(&mut self) {
+        self.count = 0;
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        let still = now.saturating_duration_since(self.encoded_at);
+        still >= SLOW_INTERVAL || (self.count < QUICK_REPEATS && still >= QUICK_INTERVAL)
+    }
+
+    fn repeated(&mut self) {
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// A keyframe begins a fresh stream, often for a new decoder on the phone.
+    /// It needs the quick repeats as much as the first one did.
+    fn encoded(&mut self, now: Instant, keyframe: bool) {
+        self.encoded_at = now;
+        if keyframe {
+            self.count = 0;
+        }
+    }
+}
+
 struct Pacing {
     last: Option<Arc<Surface>>,
     /// `last` has not been encoded yet because the cable was busy.
     pending: bool,
-    encoded_at: Instant,
-    repeats: u32,
+    repeats: Repeats,
     last_pts: u64,
 }
 
@@ -128,7 +162,7 @@ impl Inner {
     fn new_picture(&self, s: Arc<Surface>) {
         let mut p = lock(&self.pacing);
         p.last = Some(s);
-        p.repeats = 0;
+        p.repeats.changed();
         p.pending = true;
         if !self.out.congested() {
             self.encode(&mut p);
@@ -140,7 +174,7 @@ impl Inner {
         let keyframe = self.keyframe.swap(false, Ordering::AcqRel);
         p.last_pts = now_micros().max(p.last_pts + 1);
         p.pending = false;
-        p.encoded_at = Instant::now();
+        p.repeats.encoded(Instant::now(), keyframe);
         if let Err(e) = self.encoder.encode(&s, p.last_pts, keyframe) {
             self.out.failed(e.to_string());
         }
@@ -152,13 +186,8 @@ impl Inner {
             return;
         }
         let mut p = lock(&self.pacing);
-        let still = p.encoded_at.elapsed();
-        let due = p.pending
-            || self.keyframe.load(Ordering::Acquire)
-            || still >= SLOW_INTERVAL
-            || (p.repeats < QUICK_REPEATS && still >= QUICK_INTERVAL);
-        if due {
-            p.repeats = p.repeats.saturating_add(1);
+        if p.pending || self.keyframe.load(Ordering::Acquire) || p.repeats.is_due(Instant::now()) {
+            p.repeats.repeated();
             self.encode(&mut p);
         }
     }
@@ -234,8 +263,7 @@ impl Capture {
             pacing: Mutex::new(Pacing {
                 last: None,
                 pending: false,
-                encoded_at: Instant::now(),
-                repeats: 0,
+                repeats: Repeats::new(Instant::now()),
                 last_pts: 0,
             }),
             keyframe: AtomicBool::new(true),
@@ -332,5 +360,43 @@ impl Drop for Capture {
             dispatch_release(self.queue);
             drop(Box::from_raw(self.block));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many pictures a still screen gives in `time`, and when the pacer
+    /// asks every 8 ms. `keyframe`: the phone asks for one at the beginning.
+    fn pictures(r: &mut Repeats, now: &mut Instant, time: Duration, keyframe: bool) -> u32 {
+        let (end, mut wanted, mut n) = (*now + time, keyframe, 0);
+        while *now < end {
+            if wanted || r.is_due(*now) {
+                r.repeated();
+                r.encoded(*now, std::mem::take(&mut wanted));
+                n += 1;
+            }
+            *now += Duration::from_millis(8);
+        }
+        n
+    }
+
+    /// Decoders hold back the newest pictures until more arrive. A new decoder
+    /// on the phone therefore needs several soon, also if nothing moves.
+    #[test]
+    fn a_fresh_stream_of_a_still_screen_begins_quickly_every_time() {
+        let mut now = Instant::now();
+        let mut r = Repeats::new(now);
+        let soon = Duration::from_millis(500);
+        // The first picture of the capture, and then nothing moves.
+        r.changed();
+        r.encoded(now, true);
+        assert_eq!(pictures(&mut r, &mut now, soon, false), QUICK_REPEATS, "after the first picture");
+        // Nothing moves for a while: only a slow heartbeat.
+        assert!(pictures(&mut r, &mut now, Duration::from_secs(10), false) <= 10);
+        // The phone had trouble and asks for a fresh stream.
+        assert_eq!(pictures(&mut r, &mut now, soon, true), 1 + QUICK_REPEATS, "after the phone asked");
+        assert!(pictures(&mut r, &mut now, Duration::from_secs(10), false) <= 10);
     }
 }
