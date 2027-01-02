@@ -460,8 +460,10 @@ int __system_property_get(const char *n, char *v) {
     CHECK(!strcmp(n, "ro.build.version.sdk")); return sprintf(v, "%d", api);
 }
 
+/* Before the app has drawn anything, a picture without pixels: the test waits for the right one, and fails if it never comes. */
 static void save(const char *path) {
-    pthread_mutex_lock(&lock); FILE *f = fopen(path, "wb"); CHECK(f && front); fprintf(f, "P6 %d %d 255\n", fw, fh); fwrite(front, 3, (size_t)fw * fh, f); fclose(f); pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock); FILE *f = fopen(path, "wb"); CHECK(f); int w = front ? fw : 0, h = front ? fh : 0;
+    fprintf(f, "P6 %d %d 255\n", w, h); if (front) fwrite(front, 3, (size_t)w * h, f); fclose(f); pthread_mutex_unlock(&lock);
 }
 
 int main(int argc, char **argv) {
