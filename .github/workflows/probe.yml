@@ -1,0 +1,43 @@
+name: probe
+on:
+  push:
+    branches: [audit/macos11-probe]
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Google adb versions
+        shell: bash
+        run: |
+          set +e; set +o pipefail
+          SDK=$(xcrun --show-sdk-path)
+          grep -n -B3 -A4 'kIOMainPortDefault' $SDK/System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h | head -24
+          for v in platform-tools-latest platform-tools_r37.0.0 platform-tools_r36.0.2 platform-tools_r36.0.0 platform-tools_r35.0.2 platform-tools_r35.0.1 platform-tools_r35.0.0 platform-tools_r34.0.5 platform-tools_r34.0.4 platform-tools_r33.0.3; do
+            d=/tmp/a/$v; mkdir -p $d
+            code=$(curl -sS -L --max-time 120 -o $d/z.zip -w '%{http_code}' "https://dl.google.com/android/repository/$v-darwin.zip")
+            echo "=== $v http=$code bytes=$(stat -f %z $d/z.zip) sha256=$(shasum -a 256 $d/z.zip | cut -c1-64)"
+            [ "$code" = 200 ] || continue
+            ditto -x -k $d/z.zip $d
+            A=$d/platform-tools/adb
+            grep Revision $d/platform-tools/source.properties
+            for arch in $(lipo -archs $A); do echo "[$arch] $(otool -arch $arch -l $A | grep -A5 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' | grep -E 'minos|version|sdk' | tr '\n' ' ')"; done
+            codesign -dv $A 2>&1 | grep TeamIdentifier
+            $A version | head -2
+            nm -arch x86_64 -m -u $A > $d/u.txt
+            echo "strong: $(grep -vc weak $d/u.txt) weak: $(grep -c weak $d/u.txt)"
+            grep -E 'kIOMainPort|kIOMasterPort' $d/u.txt
+          done
+          echo "##### latest weak"; grep weak /tmp/a/platform-tools-latest/u.txt
+          echo "##### latest strong"; grep -v weak /tmp/a/platform-tools-latest/u.txt | sed 's/.*external //' | sort
+          for v in platform-tools_r36.0.0 platform-tools_r35.0.2 platform-tools_r34.0.5; do
+          echo "##### latest minus $v"; comm -23 <(sed 's/.*external //' /tmp/a/platform-tools-latest/u.txt | sort -u) <(sed 's/.*external //' /tmp/a/$v/u.txt | sort -u); done
+          brew info --cask --json=v2 android-platform-tools | python3 -c 'import json,sys;c=json.load(sys.stdin)["casks"][0];print("BREW",c["version"],c["depends_on"],c["url"])'
+      - name: SideScreen itself
+        env: {MACOSX_DEPLOYMENT_TARGET: "11.0"}
+        run: |
+          cargo build --release --locked -p sidescreen-macos-host
+          B=target/release/sidescreen-macos-host
+          otool -l $B | grep -A5 LC_BUILD_VERSION; otool -L $B
+          nm -m -u $B | sed 's/^ *//' | sort
